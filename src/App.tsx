@@ -1,8 +1,1019 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FilePlus2, Layers, Plus, SlidersHorizontal } from 'lucide-react';
+import { CanvasStage } from './components/CanvasStage';
+import { ExportModal } from './components/ExportModal';
+import { LayerContent } from './components/LayerContent';
+import { LeftSidebar, type LeftTab } from './components/LeftSidebar';
+import { PreviewView } from './components/PreviewView';
+import { RightInspector } from './components/RightInspector';
+import { TemplatesView } from './components/TemplatesView';
+import { TopBar, type WorkspaceMode } from './components/TopBar';
+import { alignLayer, snapToPage, type AlignMode } from './core/geometry';
+import {
+  cloneValue,
+  createId,
+  type BookDocument,
+  type BookPage,
+  type CustomTemplate,
+  type Layer,
+  type ShapeKind,
+  type StarterAsset,
+  type UploadedFont,
+} from './core/model';
+import { createStarterBook } from './core/templates';
+import { isValidBook, validateBook } from './core/validation';
+import { computeLayoutProfile, type LayoutPreference } from './core/viewport';
+import { useViewportMetrics } from './hooks/useViewportMetrics';
+
+const BOOK_STORAGE_KEY = 'storyforge-studio-book-v3';
+const TEMPLATES_STORAGE_KEY = 'storyforge-custom-templates-v3';
+const THEME_STORAGE_KEY = 'storyforge-theme-v3';
+const LAYOUT_STORAGE_KEY = 'storyforge-layout-pref-v1';
+
+function loadLayoutPreference(): LayoutPreference {
+  try {
+    const saved = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (saved === 'auto' || saved === 'portrait' || saved === 'landscape') return saved;
+  } catch {
+    // ignore
+  }
+  return 'auto';
+}
+
+function loadInitialBook(): BookDocument {
+  try {
+    const raw = localStorage.getItem(BOOK_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const candidate = parsed?.book || parsed;
+      if (isValidBook(candidate)) return candidate;
+    }
+  } catch {
+    // ignore storage errors and fall back to starter book
+  }
+  return createStarterBook();
+}
+
+function loadCustomTemplates(): CustomTemplate[] {
+  try {
+    const raw = localStorage.getItem(TEMPLATES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function compressImageFile(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!file.type.startsWith('image/')) {
+      reject(new Error('Please choose a PNG, JPEG, or WebP image file.'));
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      reject(new Error('Image exceeds 20 MB. Please choose a smaller file.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read the selected image.'));
+    reader.onload = () => {
+      const src = String(reader.result);
+      const img = new Image();
+      img.onerror = () => reject(new Error('Browser could not open this image format.'));
+      img.onload = () => {
+        const maxSide = 1800;
+        if (file.size <= 900_000 && Math.max(img.naturalWidth, img.naturalHeight) <= maxSide) {
+          resolve(src);
+          return;
+        }
+        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(src);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressed = canvas.toDataURL('image/webp', 0.88);
+        resolve(compressed.startsWith('data:image/webp') ? compressed : src);
+      };
+      img.src = src;
+    };
+    reader.readAsDataURL(file);
+  });
+}
 
 export default function App() {
-  return <div></div>;
+  const [book, setBook] = useState<BookDocument>(loadInitialBook);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [history, setHistory] = useState<BookDocument[]>([]);
+  const [future, setFuture] = useState<BookDocument[]>([]);
+  const [mode, setMode] = useState<WorkspaceMode>('studio');
+  const [leftTab, setLeftTab] = useState<LeftTab>('create');
+  const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
+  const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  const [zoom, setZoom] = useState(100);
+  const [showGuides, setShowGuides] = useState(true);
+  const [gridSnap, setGridSnap] = useState(false);
+  const [showStrip, setShowStrip] = useState(true);
+  const [drawMode, setDrawMode] = useState(false);
+  const [brush, setBrush] = useState({ color: '#d9a45b', width: 4 });
+  const [exportOpen, setExportOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [savedLabel, setSavedLabel] = useState('Saved on this device');
+  const [customTemplates, setCustomTemplates] = useState<CustomTemplate[]>(loadCustomTemplates);
+  const [uploadedAssets, setUploadedAssets] = useState<StarterAsset[]>([]);
+  const [uploadedFonts, setUploadedFonts] = useState<UploadedFont[]>([]);
+  const [layoutPreference, setLayoutPreference] = useState<LayoutPreference>(loadLayoutPreference);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [dark, setDark] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      return saved !== 'light';
+    } catch {
+      return true;
+    }
+  });
+
+  const viewportMetrics = useViewportMetrics();
+  const layoutProfile = computeLayoutProfile({
+    width: viewportMetrics.width,
+    height: viewportMetrics.height,
+    fullHeight: viewportMetrics.fullHeight,
+    preference: layoutPreference,
+  });
+
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const projectInputRef = useRef<HTMLInputElement | null>(null);
+  const fontInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceImageTargetRef = useRef<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const page: BookPage = book.pages[pageIndex] || book.pages[0];
+  const selectedLayer: Layer | null = page.layers.find((l) => l.id === selectedId) || null;
+
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Sync dark mode class onto <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, dark ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  }, [dark]);
+
+  // Persist user layout mode preference
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, layoutPreference);
+    } catch {
+      // ignore
+    }
+  }, [layoutPreference]);
+
+  // Auto-hide page thumbnail strip when entering compact phone-landscape so the page fills the screen
+  useEffect(() => {
+    if (layoutProfile.isCompactLandscape) {
+      setShowStrip(false);
+    }
+  }, [layoutProfile.isCompactLandscape]);
+
+  // Autosave book changes cleanly to localStorage
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(BOOK_STORAGE_KEY, JSON.stringify({ version: 3, book }));
+        setSavedLabel('Saved on this device');
+      } catch {
+        setSavedLabel('Storage full — download a JSON backup');
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [book]);
+
+  const pushHistory = useCallback(() => {
+    setHistory((prev) => [...prev.slice(-59), cloneValue(book)]);
+    setFuture([]);
+  }, [book]);
+
+  const handleUndo = useCallback(() => {
+    setHistory((prev) => {
+      if (prev.length === 0) return prev;
+      const previous = prev[prev.length - 1];
+      setFuture((f) => [cloneValue(book), ...f.slice(0, 59)]);
+      setBook(previous);
+      setPageIndex((i) => Math.min(i, Math.max(0, previous.pages.length - 1)));
+      setSelectedId(null);
+      return prev.slice(0, -1);
+    });
+  }, [book]);
+
+  const handleRedo = useCallback(() => {
+    setFuture((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[0];
+      setHistory((h) => [...h.slice(-59), cloneValue(book)]);
+      setBook(next);
+      setPageIndex((i) => Math.min(i, Math.max(0, next.pages.length - 1)));
+      setSelectedId(null);
+      return prev.slice(1);
+    });
+  }, [book]);
+
+  const mutatePage = useCallback(
+    (updater: (p: BookPage) => BookPage, recordUndo = true) => {
+      if (recordUndo) pushHistory();
+      setBook((prev) => ({
+        ...prev,
+        pages: prev.pages.map((p, i) => (i === pageIndex ? updater(p) : p)),
+      }));
+    },
+    [pageIndex, pushHistory],
+  );
+
+  const handleUpdateLayer = useCallback(
+    (id: string, patch: Partial<Layer>, recordUndo = true) => {
+      mutatePage(
+        (p) => ({
+          ...p,
+          layers: p.layers.map((l) => (l.id === id ? { ...l, ...patch } : l)),
+        }),
+        recordUndo,
+      );
+    },
+    [mutatePage],
+  );
+
+  const handleAddLayer = useCallback(
+    (layer: Layer) => {
+      mutatePage((p) => ({ ...p, layers: [...p.layers, layer] }), true);
+      setSelectedId(layer.id);
+      setDrawMode(false);
+    },
+    [mutatePage],
+  );
+
+  const handleAddText = (variant: 'heading' | 'body') => {
+    const isDarkBg = ['#141c28', '#131d2d', '#1b2333', '#17202c', '#23201e'].includes(
+      page.background.toLowerCase(),
+    );
+    const layer: Layer =
+      variant === 'heading'
+        ? {
+            id: createId(),
+            type: 'text',
+            name: `Heading ${page.layers.length + 1}`,
+            x: 12,
+            y: 16,
+            w: 76,
+            h: 12,
+            text: 'Chapter Heading',
+            fontFamily: '"Fraunces", Georgia, serif',
+            fontSize: 38,
+            lineHeight: 1.12,
+            bold: true,
+            align: 'center',
+            fill: isDarkBg ? '#f7f1e6' : '#1d2028',
+            opacity: 1,
+            visible: true,
+          }
+        : {
+            id: createId(),
+            type: 'text',
+            name: `Text ${page.layers.length + 1}`,
+            x: 14,
+            y: 36,
+            w: 72,
+            h: 18,
+            text: 'Double-click to edit your story text right on the page.',
+            fontFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
+            fontSize: 18,
+            lineHeight: 1.55,
+            align: 'left',
+            fill: isDarkBg ? '#ece6da' : '#2a2d34',
+            opacity: 1,
+            visible: true,
+          };
+    handleAddLayer(layer);
+    setMobileLeftOpen(false);
+  };
+
+  const handleAddShape = (kind: ShapeKind, is3D?: boolean) => {
+    handleAddLayer({
+      id: createId(),
+      type: is3D ? '3d' : 'shape',
+      name: kind[0].toUpperCase() + kind.slice(1),
+      shape: kind,
+      x: 32,
+      y: 34,
+      w: 36,
+      h: 26,
+      fill: '#d9a45b',
+      stroke: 'none',
+      strokeWidth: 0,
+      radius: kind === 'rect' ? 4 : 0,
+      opacity: 1,
+      visible: true,
+    });
+    setMobileLeftOpen(false);
+  };
+
+  const handleAddPanel = () => {
+    handleAddLayer({
+      id: createId(),
+      type: 'panel',
+      name: `Panel ${page.layers.length + 1}`,
+      x: 10,
+      y: 12,
+      w: 80,
+      h: 36,
+      fill: '#e9e1d5',
+      stroke: '#2c2722',
+      strokeWidth: 2,
+      radius: 2,
+      opacity: 1,
+      visible: true,
+    });
+    setMobileLeftOpen(false);
+  };
+
+  const handleInsertAsset = (asset: StarterAsset) => {
+    handleAddLayer({
+      id: createId(),
+      type: 'image',
+      name: asset.title,
+      x: 15,
+      y: 18,
+      w: 70,
+      h: 52,
+      src: asset.src,
+      fit: 'cover',
+      alt: asset.alt,
+      radius: 2,
+      opacity: 1,
+      visible: true,
+    });
+    setMobileLeftOpen(false);
+    notify(`Added "${asset.title}" to Page ${pageIndex + 1}.`);
+  };
+
+  const handleDuplicateLayer = useCallback(
+    (id: string) => {
+      const target = page.layers.find((l) => l.id === id);
+      if (!target) return;
+      const copy: Layer = {
+        ...cloneValue(target),
+        id: createId(),
+        name: `${target.name} copy`,
+        x: Math.min(92, target.x + 3),
+        y: Math.min(92, target.y + 3),
+      };
+      mutatePage((p) => ({ ...p, layers: [...p.layers, copy] }), true);
+      setSelectedId(copy.id);
+    },
+    [page.layers, mutatePage],
+  );
+
+  const handleDeleteLayer = useCallback(
+    (id: string) => {
+      mutatePage((p) => ({ ...p, layers: p.layers.filter((l) => l.id !== id) }), true);
+      setSelectedId((cur) => (cur === id ? null : cur));
+      setEditingTextId((cur) => (cur === id ? null : cur));
+    },
+    [mutatePage],
+  );
+
+  const handleReorderLayer = (id: string, dir: 'up' | 'down') => {
+    mutatePage((p) => {
+      const arr = [...p.layers];
+      const idx = arr.findIndex((l) => l.id === id);
+      const next = dir === 'up' ? idx + 1 : idx - 1;
+      if (idx === -1 || next < 0 || next >= arr.length) return p;
+      [arr[idx], arr[next]] = [arr[next], arr[idx]];
+      return { ...p, layers: arr };
+    }, true);
+  };
+
+  const handleAlignLayer = (id: string, align: AlignMode) => {
+    const target = page.layers.find((l) => l.id === id);
+    if (!target) return;
+    const next = alignLayer(target, align, align === 'left' || align === 'right' || align === 'top' || align === 'bottom' ? 7 : 0);
+    handleUpdateLayer(id, { x: next.x, y: next.y }, true);
+  };
+
+  const handleAddPage = () => {
+    pushHistory();
+    const newPage: BookPage = {
+      id: createId(),
+      name: `Page ${book.pages.length + 1}`,
+      background: '#fffdf8',
+      layers: [],
+    };
+    setBook((prev) => ({ ...prev, pages: [...prev.pages, newPage] }));
+    setPageIndex(book.pages.length);
+    setSelectedId(null);
+    notify(`Added Page ${book.pages.length + 1}.`);
+  };
+
+  const handleDuplicatePage = (idx: number) => {
+    pushHistory();
+    const source = book.pages[idx];
+    const copy: BookPage = {
+      ...cloneValue(source),
+      id: createId(),
+      name: `${source.name} copy`,
+      layers: source.layers.map((l) => ({ ...cloneValue(l), id: createId() })),
+    };
+    setBook((prev) => {
+      const pages = [...prev.pages];
+      pages.splice(idx + 1, 0, copy);
+      return { ...prev, pages };
+    });
+    setPageIndex(idx + 1);
+    setSelectedId(null);
+  };
+
+  const handleMovePage = (idx: number, dir: 'up' | 'down') => {
+    const target = dir === 'up' ? idx - 1 : idx + 1;
+    if (target < 0 || target >= book.pages.length) return;
+    pushHistory();
+    setBook((prev) => {
+      const pages = [...prev.pages];
+      [pages[idx], pages[target]] = [pages[target], pages[idx]];
+      return { ...prev, pages };
+    });
+    setPageIndex(target);
+  };
+
+  const handleDeletePage = (idx: number) => {
+    if (book.pages.length <= 1) return;
+    pushHistory();
+    setBook((prev) => ({
+      ...prev,
+      pages: prev.pages.filter((_, i) => i !== idx),
+    }));
+    setPageIndex((cur) => Math.max(0, cur >= idx ? cur - 1 : cur));
+    setSelectedId(null);
+    notify('Page deleted.');
+  };
+
+  const handleSaveAsTemplate = (name: string) => {
+    const tpl: CustomTemplate = {
+      id: createId(),
+      name,
+      category: 'Custom',
+      savedAt: new Date().toISOString(),
+      book: cloneValue(book),
+    };
+    const next = [tpl, ...customTemplates];
+    setCustomTemplates(next);
+    try {
+      localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(next));
+      notify(`Saved template "${name}".`);
+    } catch {
+      notify('Could not save template — browser storage may be full.');
+    }
+  };
+
+  const handleDeleteCustomTemplate = (id: string) => {
+    const next = customTemplates.filter((t) => t.id !== id);
+    setCustomTemplates(next);
+    try {
+      localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    notify('Template removed.');
+  };
+
+  const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageFile(file);
+      const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Uploaded image';
+      if (replaceImageTargetRef.current) {
+        handleUpdateLayer(replaceImageTargetRef.current, { src: dataUrl, name: cleanName }, true);
+        replaceImageTargetRef.current = null;
+        notify(`Replaced image with "${cleanName}".`);
+      } else {
+        setUploadedAssets((prev) => [
+          { id: createId(), title: cleanName, category: 'Upload', src: dataUrl, alt: '' },
+          ...prev,
+        ]);
+        handleAddLayer({
+          id: createId(),
+          type: 'image',
+          name: cleanName,
+          x: 15,
+          y: 16,
+          w: 70,
+          h: 52,
+          src: dataUrl,
+          fit: 'contain',
+          alt: '',
+          opacity: 1,
+          visible: true,
+        });
+        notify(`Uploaded "${cleanName}". Remember to add alt text in the Inspector.`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Image upload failed.');
+    }
+  };
+
+  const handleProjectImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result));
+        const candidate = parsed?.book || parsed;
+        const issues = validateBook(candidate);
+        if (issues.some((i) => i.severity === 'error')) {
+          notify(`Invalid project: ${issues[0].message}`);
+          return;
+        }
+        pushHistory();
+        setBook(candidate);
+        setPageIndex(0);
+        setSelectedId(null);
+        setMode('studio');
+        notify(`Opened "${candidate.title || 'Project'}".`);
+      } catch {
+        notify('Could not parse this project backup file.');
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleFontUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const dataUrl = String(reader.result);
+        const cleanName = file.name.replace(/\.[^.]+$/, '');
+        const family = `SF_${cleanName.replace(/[^a-z0-9]/gi, '_')}`;
+        const face = new FontFace(family, `url(${dataUrl})`);
+        await face.load();
+        document.fonts.add(face);
+        setUploadedFonts((prev) => [...prev, { name: cleanName, family, dataUrl }]);
+        if (selectedLayer?.type === 'text') {
+          handleUpdateLayer(selectedLayer.id, { fontFamily: `"${family}", serif` }, true);
+        }
+        notify(`Imported font "${cleanName}".`);
+      } catch {
+        notify('Could not load this font file.');
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Global keyboard shortcuts inside Studio mode
+  useEffect(() => {
+    if (mode !== 'studio') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+
+      if (inInput || editingTextId !== null) {
+        if (e.key === 'Escape' && editingTextId !== null) {
+          setEditingTextId(null);
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setDrawMode(false);
+        setSelectedId(null);
+        setExportOpen(false);
+        return;
+      }
+
+      if (!selectedId) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        handleDuplicateLayer(selectedId);
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        handleDeleteLayer(selectedId);
+        return;
+      }
+      const step = e.shiftKey ? 5 : 1;
+      const layerObj = page.layers.find((l) => l.id === selectedId);
+      if (!layerObj || layerObj.locked) return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { x: Math.max(-40, layerObj.x - step) }, true);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { x: Math.min(100, layerObj.x + step) }, true);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { y: Math.max(-40, layerObj.y - step) }, true);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { y: Math.min(100, layerObj.y + step) }, true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, selectedId, editingTextId, page.layers, handleUndo, handleRedo, handleDuplicateLayer, handleDeleteLayer, handleUpdateLayer]);
+
+  const hideMobileNav = layoutProfile.isKeyboardOpen || editingTextId !== null;
+  const rootStyle: React.CSSProperties = {
+    height: layoutProfile.isKeyboardOpen ? `${viewportMetrics.height}px` : '100dvh',
+    transform:
+      layoutProfile.isKeyboardOpen && viewportMetrics.offsetTop > 0
+        ? `translateY(${viewportMetrics.offsetTop}px)`
+        : undefined,
+  };
+
+  return (
+    <div
+      style={rootStyle}
+      className="flex flex-col overflow-hidden bg-[#f4f2ee] text-[#17191f] dark:bg-[#0f1116] dark:text-[#f2f0ec]"
+    >
+      <TopBar
+        title={book.title}
+        onTitleChange={(nextTitle) => setBook((prev) => ({ ...prev, title: nextTitle }))}
+        mode={mode}
+        onModeChange={(nextMode) => {
+          setMode(nextMode);
+          setDrawMode(false);
+          setEditingTextId(null);
+        }}
+        canUndo={history.length > 0}
+        canRedo={future.length > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        dark={dark}
+        onToggleTheme={() => setDark((d) => !d)}
+        onOpenExport={() => setExportOpen(true)}
+        savedLabel={savedLabel}
+        compact={layoutProfile.chromeCompact}
+      />
+
+      {mode === 'studio' && (
+        <main className="flex min-h-0 flex-1 overflow-hidden">
+          <LeftSidebar
+            activeTab={leftTab}
+            mobileOpen={mobileLeftOpen}
+            compactLandscape={layoutProfile.isCompactLandscape}
+            onTabChange={setLeftTab}
+            onCloseMobile={() => setMobileLeftOpen(false)}
+            book={book}
+            pageIndex={pageIndex}
+            selectedId={selectedId}
+            uploadedAssets={uploadedAssets}
+            uploadedFonts={uploadedFonts}
+            onAddText={handleAddText}
+            onAddShape={handleAddShape}
+            onAddPanel={handleAddPanel}
+            onStartDraw={() => {
+              setDrawMode(true);
+              setSelectedId(null);
+              setMobileLeftOpen(false);
+              notify('Drawing mode active — drag across the page to draw.');
+            }}
+            onTriggerImageUpload={() => {
+              replaceImageTargetRef.current = null;
+              imageInputRef.current?.click();
+            }}
+            onTriggerFontUpload={() => fontInputRef.current?.click()}
+            onInsertAsset={handleInsertAsset}
+            onSelectLayer={(id) => {
+              setSelectedId(id);
+              setMobileLeftOpen(false);
+            }}
+            onToggleVisible={(id) => {
+              const target = page.layers.find((l) => l.id === id);
+              if (target) handleUpdateLayer(id, { visible: target.visible === false ? true : false });
+            }}
+            onToggleLock={(id) => {
+              const target = page.layers.find((l) => l.id === id);
+              if (target) handleUpdateLayer(id, { locked: !target.locked });
+            }}
+            onReorderLayer={handleReorderLayer}
+            onDuplicateLayer={handleDuplicateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onSelectPage={(idx) => {
+              setPageIndex(idx);
+              setSelectedId(null);
+            }}
+            onAddPage={handleAddPage}
+            onDuplicatePage={handleDuplicatePage}
+            onMovePage={handleMovePage}
+            onDeletePage={handleDeletePage}
+            onUpdateBookMeta={(patch) =>
+              setBook((prev) => ({ ...prev, meta: { ...prev.meta, ...patch } }))
+            }
+            onUpdateBookTitle={(title) => setBook((prev) => ({ ...prev, title }))}
+            onUpdatePageSize={(width, height) => {
+              pushHistory();
+              setBook((prev) => ({ ...prev, pageSize: { width, height, unit: 'in' } }));
+            }}
+            onJumpToIssue={(idx, lId) => {
+              setPageIndex(idx);
+              if (lId) {
+                setSelectedId(lId);
+                setMobileLeftOpen(false);
+              }
+            }}
+            onSaveAsTemplate={() => {
+              setMode('templates');
+              setMobileLeftOpen(false);
+            }}
+            onOpenProjectImport={() => projectInputRef.current?.click()}
+          />
+
+          <CanvasStage
+            book={book}
+            pageIndex={pageIndex}
+            selectedId={selectedId}
+            zoom={zoom}
+            showGuides={showGuides}
+            gridSnap={gridSnap}
+            drawMode={drawMode}
+            brush={brush}
+            showStrip={showStrip}
+            layoutPreference={layoutPreference}
+            layoutProfile={layoutProfile}
+            editingTextId={editingTextId}
+            onLayoutPreferenceChange={(pref) => {
+              setLayoutPreference(pref);
+              if (pref === 'landscape') {
+                setShowStrip(false);
+              }
+            }}
+            onEditingTextIdChange={setEditingTextId}
+            onZoomChange={setZoom}
+            onToggleGuides={() => setShowGuides((g) => !g)}
+            onToggleGridSnap={() => setGridSnap((s) => !s)}
+            onToggleStrip={() => setShowStrip((s) => !s)}
+            onExitDrawMode={() => setDrawMode(false)}
+            onBrushChange={setBrush}
+            onSelectLayer={setSelectedId}
+            onSelectPage={(idx) => {
+              setPageIndex(idx);
+              setSelectedId(null);
+              setEditingTextId(null);
+            }}
+            onAddPage={handleAddPage}
+            onBeginInteraction={pushHistory}
+            onUpdateLayer={handleUpdateLayer}
+            onCommitDrawing={({ x, y, w, h, path }) => {
+              handleAddLayer({
+                id: createId(),
+                type: 'drawing',
+                name: `Brush stroke`,
+                x,
+                y,
+                w,
+                h,
+                path,
+                fill: brush.color,
+                strokeWidth: brush.width,
+                opacity: 1,
+                visible: true,
+              });
+              setDrawMode(true); // Stay in draw mode until user clicks Done or Esc
+            }}
+            onSnapSelectedToPage={() => {
+              if (!selectedLayer) return;
+              const fitted = snapToPage(selectedLayer);
+              handleUpdateLayer(
+                selectedLayer.id,
+                { x: fitted.x, y: fitted.y, w: fitted.w, h: fitted.h },
+                true,
+              );
+              notify('Snapped layer cleanly inside the page.');
+            }}
+          />
+
+          <RightInspector
+            mobileOpen={mobileRightOpen}
+            compactLandscape={layoutProfile.isCompactLandscape}
+            onCloseMobile={() => setMobileRightOpen(false)}
+            book={book}
+            page={page}
+            selectedLayer={selectedLayer}
+            uploadedFonts={uploadedFonts}
+            onUpdatePage={(patch) => mutatePage((p) => ({ ...p, ...patch }), true)}
+            onUpdatePageSize={(width, height) => {
+              pushHistory();
+              setBook((prev) => ({ ...prev, pageSize: { width, height, unit: 'in' } }));
+            }}
+            onUpdateLayer={handleUpdateLayer}
+            onAlignLayer={handleAlignLayer}
+            onReorderLayer={handleReorderLayer}
+            onDuplicateLayer={handleDuplicateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onReplaceImage={() => {
+              if (!selectedLayer) return;
+              replaceImageTargetRef.current = selectedLayer.id;
+              imageInputRef.current?.click();
+            }}
+            onQuickAddText={() => handleAddText('heading')}
+            onQuickAddImage={() => {
+              replaceImageTargetRef.current = null;
+              imageInputRef.current?.click();
+            }}
+            onClearPage={() => {
+              mutatePage((p) => ({ ...p, layers: [] }), true);
+              setSelectedId(null);
+              notify('Cleared all layers from this page.');
+            }}
+          />
+        </main>
+      )}
+
+      {mode === 'templates' && (
+        <TemplatesView
+          customTemplates={customTemplates}
+          currentBookTitle={book.title}
+          onStartBook={(nextBook) => {
+            pushHistory();
+            setBook(nextBook);
+            setPageIndex(0);
+            setSelectedId(null);
+            setMode('studio');
+            notify(`Opened "${nextBook.title}".`);
+          }}
+          onDeleteCustomTemplate={handleDeleteCustomTemplate}
+          onSaveCurrentAsTemplate={handleSaveAsTemplate}
+        />
+      )}
+
+      {mode === 'preview' && (
+        <PreviewView
+          book={book}
+          initialPageIndex={pageIndex}
+          onPrint={() => window.print()}
+          onBackToStudio={() => setMode('studio')}
+        />
+      )}
+
+      {/* Mobile Bottom Navigation Bar (Studio mode only; hidden while soft keyboard or text editor is open) */}
+      {mode === 'studio' && !hideMobileNav && (
+        <nav
+          aria-label="Mobile studio controls"
+          className={`flex shrink-0 items-center justify-around border-t border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] lg:hidden ${
+            layoutProfile.isCompactLandscape ? 'h-11' : 'h-14'
+          }`}
+        >
+          {(
+            [
+              { id: 'create', label: 'Create', icon: Plus },
+              { id: 'layers', label: 'Layers', icon: Layers },
+              { id: 'pages', label: 'Pages', icon: FilePlus2 },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setLeftTab(id);
+                setMobileRightOpen(false);
+                setMobileLeftOpen(true);
+              }}
+              className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium ${
+                mobileLeftOpen && leftTab === id
+                  ? 'text-[#d9a45b]'
+                  : 'text-neutral-600 dark:text-neutral-400'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{label}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              setMobileLeftOpen(false);
+              setMobileRightOpen(true);
+            }}
+            className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium ${
+              mobileRightOpen ? 'text-[#d9a45b]' : 'text-neutral-600 dark:text-neutral-400'
+            }`}
+          >
+            <SlidersHorizontal className="h-4 w-4" />
+            <span>Inspect</span>
+          </button>
+        </nav>
+      )}
+
+      <ExportModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        book={book}
+        pageIndex={pageIndex}
+        onPrint={() => window.print()}
+        onTriggerImport={() => projectInputRef.current?.click()}
+        onNotify={notify}
+      />
+
+      {/* Clean toast notification banner (replaces alert) */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-16 lg:bottom-5 left-1/2 z-[60] -translate-x-1/2 rounded-lg border border-neutral-200 dark:border-white/15 bg-neutral-900 px-4 py-2 text-xs font-medium text-white shadow-xl"
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Hidden native file inputs */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleImageFile}
+        className="hidden"
+      />
+      <input
+        ref={projectInputRef}
+        type="file"
+        accept=".json,.storyforge,application/json"
+        onChange={handleProjectImport}
+        className="hidden"
+      />
+      <input
+        ref={fontInputRef}
+        type="file"
+        accept=".ttf,.otf,.woff,.woff2"
+        onChange={handleFontUpload}
+        className="hidden"
+      />
+
+      {/* Native Print / Save as PDF Container */}
+      <div id="storyforge-print-root">
+        {book.pages.map((p) => (
+          <section
+            key={p.id}
+            className="storyforge-print-page"
+            style={{
+              width: `${book.pageSize.width}in`,
+              height: `${book.pageSize.height}in`,
+              background: p.background || '#fffdf8',
+            }}
+          >
+            {p.layers.map((l) =>
+              l.visible === false ? null : (
+                <div
+                  key={l.id}
+                  style={{
+                    position: 'absolute',
+                    left: `${l.x}%`,
+                    top: `${l.y}%`,
+                    width: `${l.w}%`,
+                    height: `${l.h}%`,
+                    opacity: l.opacity ?? 1,
+                    filter: l.blur ? `blur(${l.blur}px)` : undefined,
+                    mixBlendMode: l.blend || 'normal',
+                    transform: l.rotate ? `rotate(${l.rotate}deg)` : undefined,
+                  }}
+                >
+                  <LayerContent layer={l} scale={(book.pageSize.width * 96) / 620} />
+                </div>
+              ),
+            )}
+          </section>
+        ))}
+      </div>
+    </div>
+  );
 }

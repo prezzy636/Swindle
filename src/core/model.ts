@@ -1,0 +1,128 @@
+/** Core document types shared by the art editor, templates, and book exporter. */
+
+export type LayerKind = 'text' | 'image' | 'shape' | 'drawing' | 'panel' | '3d';
+
+export type ShapeKind =
+  | 'rect'
+  | 'ellipse'
+  | 'triangle'
+  | 'star'
+  | 'diamond'
+  | 'heart'
+  | 'bubble'
+  | 'cube'
+  | 'sphere'
+  | 'cylinder';
+
+export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten';
+
+export interface Layer {
+  id: string;
+  type: LayerKind | (string & {});
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rotate?: number;
+  skewX?: number;
+  skewY?: number;
+  radius?: number;
+  opacity?: number;
+  blur?: number;
+  shadow?: boolean;
+  blend?: BlendMode;
+  flipX?: boolean;
+  flipY?: boolean;
+  locked?: boolean;
+  visible?: boolean;
+  groupId?: string;
+  // Text properties
+  text?: string;
+  fontFamily?: string;
+  fontSize?: number;
+  lineHeight?: number;
+  letterSpacing?: number;
+  bold?: boolean;
+  italic?: boolean;
+  align?: 'left' | 'center' | 'right';
+  // Image properties
+  src?: string;
+  fit?: 'cover' | 'contain' | 'fill';
+  alt?: string;
+  decorative?: boolean;
+  // Shape & drawing properties
+  shape?: ShapeKind;
+  fill?: string;
+  stroke?: string;
+  strokeWidth?: number;
+  path?: string;
+  [property: string]: unknown;
+}
+
+export interface PageSize {
+  width: number;
+  height: number;
+  unit: 'px' | 'in' | 'mm';
+}
+
+export interface BookMetadata {
+  author?: string;
+  language?: string;
+  description?: string;
+  rights?: string;
+  [property: string]: unknown;
+}
+
+export interface BookPage {
+  id: string;
+  name: string;
+  background: string;
+  layers: Layer[];
+  [property: string]: unknown;
+}
+
+export interface BookDocument {
+  title: string;
+  pageSize: PageSize;
+  pages: BookPage[];
+  meta: BookMetadata;
+  [property: string]: unknown;
+}
+
+export interface ProjectBackup {
+  format?: string;
+  version: number;
+  exportedAt: string;
+  book: BookDocument;
+}
+
+export interface CustomTemplate {
+  id: string;
+  name: string;
+  category: string;
+  savedAt: string;
+  book: BookDocument;
+}
+
+export interface UploadedFont {
+  name: string;
+  family: string;
+  dataUrl: string;
+}
+
+export interface StarterAsset {
+  id: string;
+  title: string;
+  category: string;
+  src: string;
+  alt: string;
+}
+
+export function createId(): string {
+  return Math.random().toString(36).slice(2, 10);
+}
+
+export function cloneValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}

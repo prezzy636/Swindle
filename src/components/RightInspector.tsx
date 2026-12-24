@@ -1,0 +1,664 @@
+import {
+  AlignCenter,
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignLeft,
+  AlignRight,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  ArrowDown,
+  ArrowUp,
+  Bold,
+  Copy,
+  FlipHorizontal2,
+  FlipVertical2,
+  ImagePlus,
+  Italic,
+  Trash2,
+  Type,
+  X,
+} from 'lucide-react';
+import type { AlignMode } from '../core/geometry';
+import type { BlendMode, BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
+import { BACKGROUND_SWATCHES, FONT_OPTIONS, PAGE_SIZE_PRESETS } from '../core/templates';
+
+interface RightInspectorProps {
+  mobileOpen: boolean;
+  compactLandscape?: boolean;
+  onCloseMobile: () => void;
+  book: BookDocument;
+  page: BookPage;
+  selectedLayer: Layer | null;
+  uploadedFonts: UploadedFont[];
+  onUpdatePage: (patch: Partial<BookPage>) => void;
+  onUpdatePageSize: (width: number, height: number) => void;
+  onUpdateLayer: (id: string, patch: Partial<Layer>, recordUndo?: boolean) => void;
+  onAlignLayer: (id: string, mode: AlignMode) => void;
+  onReorderLayer: (id: string, dir: 'up' | 'down') => void;
+  onDuplicateLayer: (id: string) => void;
+  onDeleteLayer: (id: string) => void;
+  onReplaceImage: () => void;
+  onQuickAddText: () => void;
+  onQuickAddImage: () => void;
+  onClearPage: () => void;
+}
+
+const BLEND_MODES: BlendMode[] = ['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten'];
+
+export function RightInspector({
+  mobileOpen,
+  compactLandscape = false,
+  onCloseMobile,
+  book,
+  page,
+  selectedLayer,
+  uploadedFonts,
+  onUpdatePage,
+  onUpdatePageSize,
+  onUpdateLayer,
+  onAlignLayer,
+  onReorderLayer,
+  onDuplicateLayer,
+  onDeleteLayer,
+  onReplaceImage,
+  onQuickAddText,
+  onQuickAddImage,
+  onClearPage,
+}: RightInspectorProps) {
+  const fontOptions = [
+    ...FONT_OPTIONS,
+    ...uploadedFonts.map((f) => ({ label: `${f.name} (Custom)`, value: `"${f.family}", serif` })),
+  ];
+
+  return (
+    <>
+      {mobileOpen && (
+        <div
+          aria-hidden="true"
+          onClick={onCloseMobile}
+          className="fixed inset-0 z-40 bg-black/20 lg:hidden"
+        />
+      )}
+
+      <aside
+        aria-label="Inspector"
+        className={`fixed z-50 flex shrink-0 flex-col border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:h-auto lg:max-h-none lg:w-[272px] lg:translate-x-0 lg:translate-y-0 lg:rounded-none lg:border-l lg:border-t-0 lg:shadow-none ${
+          compactLandscape
+            ? `inset-y-0 bottom-11 right-0 w-[240px] max-w-[44vw] border-l ${
+                mobileOpen ? 'translate-x-0 shadow-2xl' : 'translate-x-full pointer-events-none lg:pointer-events-auto'
+              }`
+            : `inset-x-0 bottom-14 max-h-[44dvh] w-full rounded-t-2xl border-t ${
+                mobileOpen ? 'translate-y-0 shadow-2xl' : 'translate-y-[120%] pointer-events-none lg:pointer-events-auto'
+              }`
+        }`}
+      >
+        {!compactLandscape && (
+          <div aria-hidden="true" className="flex shrink-0 justify-center pt-1.5 pb-0.5 lg:hidden">
+            <span className="h-1 w-9 rounded-full bg-neutral-300 dark:bg-white/20" />
+          </div>
+        )}
+        <div className="flex h-10 shrink-0 items-center justify-between border-b border-neutral-200/80 dark:border-white/[0.06] px-4 lg:h-11">
+          <h2 className="truncate text-xs font-semibold tracking-wide text-neutral-900 dark:text-neutral-100">
+            {selectedLayer ? selectedLayer.name : 'Page settings'}
+          </h2>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Close inspector"
+            className="flex h-7 w-7 items-center justify-center rounded text-neutral-500 hover:bg-neutral-100 dark:hover:bg-white/[0.08] lg:hidden"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-5">
+          {!selectedLayer ? (
+            /* PAGE PROPERTIES WHEN NOTHING IS SELECTED */
+            <>
+              <div className="space-y-2.5">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                    Page name
+                  </span>
+                  <input
+                    type="text"
+                    value={page.name}
+                    onChange={(e) => onUpdatePage({ name: e.target.value })}
+                    className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                    Dimensions
+                  </span>
+                  <select
+                    value={`${book.pageSize.width}x${book.pageSize.height}`}
+                    onChange={(e) => {
+                      const preset = PAGE_SIZE_PRESETS.find(
+                        (p) => `${p.size.width}x${p.size.height}` === e.target.value,
+                      );
+                      if (preset) onUpdatePageSize(preset.size.width, preset.size.height);
+                    }}
+                    className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                  >
+                    {PAGE_SIZE_PRESETS.map((p) => (
+                      <option key={p.id} value={`${p.size.width}x${p.size.height}`}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-4 space-y-2.5">
+                <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                  Page background
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {BACKGROUND_SWATCHES.map((swatch) => (
+                    <button
+                      key={swatch}
+                      type="button"
+                      aria-label={`Set background ${swatch}`}
+                      onClick={() => onUpdatePage({ background: swatch })}
+                      style={{ background: swatch }}
+                      className={`h-7 w-7 rounded-md border transition-transform hover:scale-105 ${
+                        page.background.toLowerCase() === swatch.toLowerCase()
+                          ? 'border-[#d9a45b] ring-2 ring-[#d9a45b]/40'
+                          : 'border-neutral-300 dark:border-white/20'
+                      }`}
+                    />
+                  ))}
+                  <label
+                    aria-label="Custom background color"
+                    className="relative h-7 w-7 cursor-pointer overflow-hidden rounded-md border border-neutral-300 dark:border-white/20"
+                  >
+                    <input
+                      type="color"
+                      value={page.background.startsWith('#') ? page.background : '#fffdf8'}
+                      onChange={(e) => onUpdatePage({ background: e.target.value })}
+                      className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+                    />
+                    <span
+                      style={{ background: page.background }}
+                      className="flex h-full w-full items-center justify-center text-[10px] font-bold mix-blend-difference text-white"
+                    >
+                      +
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-4 space-y-2">
+                <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                  Quick add
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={onQuickAddText}
+                    className="flex items-center justify-center gap-1.5 rounded-md border border-neutral-200 dark:border-white/10 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b]"
+                  >
+                    <Type className="h-3.5 w-3.5 text-[#d9a45b]" />
+                    <span>Text</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onQuickAddImage}
+                    className="flex items-center justify-center gap-1.5 rounded-md border border-neutral-200 dark:border-white/10 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b]"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5 text-[#d9a45b]" />
+                    <span>Image</span>
+                  </button>
+                </div>
+                {page.layers.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearPage}
+                    className="mt-2 w-full rounded-md border border-neutral-200 dark:border-white/10 py-1.5 text-[11px] font-medium text-neutral-500 hover:border-red-400 hover:text-red-500 transition-colors"
+                  >
+                    Clear page layers
+                  </button>
+                )}
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400 pt-2">
+                Click any object on the canvas to inspect its layout, typography, or image
+                accessibility. Double-click text to edit in place.
+              </p>
+            </>
+          ) : (
+            /* SELECTED LAYER INSPECTOR */
+            <>
+              <div className="space-y-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
+                    Layer name
+                  </span>
+                  <input
+                    type="text"
+                    value={selectedLayer.name}
+                    onChange={(e) => onUpdateLayer(selectedLayer.id, { name: e.target.value })}
+                    className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                  />
+                </label>
+
+                {/* Alignment toolbar */}
+                <div className="grid grid-cols-6 gap-1 pt-1">
+                  {(
+                    [
+                      { mode: 'left', icon: AlignStartVertical, label: 'Align left' },
+                      { mode: 'centerX', icon: AlignCenterHorizontal, label: 'Center horizontally' },
+                      { mode: 'right', icon: AlignEndVertical, label: 'Align right' },
+                      { mode: 'top', icon: AlignStartHorizontal, label: 'Align top' },
+                      { mode: 'centerY', icon: AlignCenterVertical, label: 'Center vertically' },
+                      { mode: 'bottom', icon: AlignEndHorizontal, label: 'Align bottom' },
+                    ] as const
+                  ).map(({ mode, icon: Icon, label }) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-label={label}
+                      title={label}
+                      onClick={() => onAlignLayer(selectedLayer.id, mode)}
+                      className="flex h-7 items-center justify-center rounded border border-neutral-200/80 dark:border-white/[0.08] text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b] hover:text-[#d9a45b]"
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                    </button>
+                  ))}
+                </div>
+
+                {/* Quick actions */}
+                <div className="grid grid-cols-5 gap-1">
+                  <button
+                    type="button"
+                    aria-label="Flip horizontally"
+                    title="Flip horizontally"
+                    onClick={() => onUpdateLayer(selectedLayer.id, { flipX: !selectedLayer.flipX })}
+                    className={`flex h-7 items-center justify-center rounded border text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b] ${
+                      selectedLayer.flipX
+                        ? 'border-[#d9a45b] text-[#d9a45b]'
+                        : 'border-neutral-200/80 dark:border-white/[0.08]'
+                    }`}
+                  >
+                    <FlipHorizontal2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Flip vertically"
+                    title="Flip vertically"
+                    onClick={() => onUpdateLayer(selectedLayer.id, { flipY: !selectedLayer.flipY })}
+                    className={`flex h-7 items-center justify-center rounded border text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b] ${
+                      selectedLayer.flipY
+                        ? 'border-[#d9a45b] text-[#d9a45b]'
+                        : 'border-neutral-200/80 dark:border-white/[0.08]'
+                    }`}
+                  >
+                    <FlipVertical2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Bring forward"
+                    title="Bring forward"
+                    onClick={() => onReorderLayer(selectedLayer.id, 'up')}
+                    className="flex h-7 items-center justify-center rounded border border-neutral-200/80 dark:border-white/[0.08] text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Send backward"
+                    title="Send backward"
+                    onClick={() => onReorderLayer(selectedLayer.id, 'down')}
+                    className="flex h-7 items-center justify-center rounded border border-neutral-200/80 dark:border-white/[0.08] text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+                  >
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Duplicate layer"
+                    title="Duplicate (Ctrl+D)"
+                    onClick={() => onDuplicateLayer(selectedLayer.id)}
+                    className="flex h-7 items-center justify-center rounded border border-neutral-200/80 dark:border-white/[0.08] text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Transform */}
+              <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3.5 space-y-2.5">
+                <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                  Transform
+                </h3>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { key: 'x', label: 'X %', val: selectedLayer.x },
+                      { key: 'y', label: 'Y %', val: selectedLayer.y },
+                      { key: 'w', label: 'W %', val: selectedLayer.w },
+                      { key: 'h', label: 'H %', val: selectedLayer.h },
+                      { key: 'rotate', label: 'Rotate °', val: selectedLayer.rotate ?? 0 },
+                      { key: 'radius', label: 'Radius', val: selectedLayer.radius ?? 0 },
+                    ] as const
+                  ).map(({ key, label, val }) => (
+                    <label key={key} className="block space-y-1">
+                      <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                        {label}
+                      </span>
+                      <input
+                        type="number"
+                        step={key === 'rotate' || key === 'radius' ? 1 : 0.5}
+                        value={Number(val.toFixed(1))}
+                        onChange={(e) =>
+                          onUpdateLayer(selectedLayer.id, { [key]: Number(e.target.value) })
+                        }
+                        className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#d9a45b] focus:outline-none"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              {/* Text Controls */}
+              {selectedLayer.type === 'text' && (
+                <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3.5 space-y-2.5">
+                  <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                    Typography
+                  </h3>
+                  <textarea
+                    rows={3}
+                    aria-label="Text content"
+                    value={selectedLayer.text ?? ''}
+                    onChange={(e) => onUpdateLayer(selectedLayer.id, { text: e.target.value })}
+                    className="w-full resize-y rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                  />
+                  <select
+                    aria-label="Typeface"
+                    value={selectedLayer.fontFamily || '"Fraunces", Georgia, serif'}
+                    onChange={(e) =>
+                      onUpdateLayer(selectedLayer.id, { fontFamily: e.target.value })
+                    }
+                    className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                  >
+                    {fontOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="block space-y-1">
+                      <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                        Size (px)
+                      </span>
+                      <input
+                        type="number"
+                        min={8}
+                        max={140}
+                        value={selectedLayer.fontSize ?? 24}
+                        onChange={(e) =>
+                          onUpdateLayer(selectedLayer.id, { fontSize: Number(e.target.value) })
+                        }
+                        className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#d9a45b] focus:outline-none"
+                      />
+                    </label>
+                    <label className="block space-y-1">
+                      <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                        Line height
+                      </span>
+                      <input
+                        type="number"
+                        min={0.8}
+                        max={3}
+                        step={0.05}
+                        value={selectedLayer.lineHeight ?? 1.25}
+                        onChange={(e) =>
+                          onUpdateLayer(selectedLayer.id, { lineHeight: Number(e.target.value) })
+                        }
+                        className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#d9a45b] focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1">
+                    <button
+                      type="button"
+                      aria-label="Bold"
+                      onClick={() => onUpdateLayer(selectedLayer.id, { bold: !selectedLayer.bold })}
+                      className={`flex h-7 items-center justify-center rounded border ${
+                        selectedLayer.bold
+                          ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                          : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+                      }`}
+                    >
+                      <Bold className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Italic"
+                      onClick={() =>
+                        onUpdateLayer(selectedLayer.id, { italic: !selectedLayer.italic })
+                      }
+                      className={`flex h-7 items-center justify-center rounded border ${
+                        selectedLayer.italic
+                          ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                          : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+                      }`}
+                    >
+                      <Italic className="h-3.5 w-3.5" />
+                    </button>
+                    {(
+                      [
+                        { a: 'left', icon: AlignLeft },
+                        { a: 'center', icon: AlignCenter },
+                        { a: 'right', icon: AlignRight },
+                      ] as const
+                    ).map(({ a, icon: Icon }) => (
+                      <button
+                        key={a}
+                        type="button"
+                        aria-label={`Align text ${a}`}
+                        onClick={() => onUpdateLayer(selectedLayer.id, { align: a })}
+                        className={`flex h-7 items-center justify-center rounded border ${
+                          (selectedLayer.align || 'left') === a
+                            ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                            : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Image Controls */}
+              {selectedLayer.type === 'image' && (
+                <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3.5 space-y-2.5">
+                  <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                    Image &amp; accessibility
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={onReplaceImage}
+                    className="w-full rounded-md border border-neutral-200 dark:border-white/10 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b]"
+                  >
+                    Replace image file
+                  </button>
+                  <label className="block space-y-1">
+                    <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                      Image fit
+                    </span>
+                    <select
+                      value={selectedLayer.fit || 'cover'}
+                      onChange={(e) =>
+                        onUpdateLayer(selectedLayer.id, {
+                          fit: e.target.value as 'cover' | 'contain' | 'fill',
+                        })
+                      }
+                      className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                    >
+                      <option value="cover">Cover (fill frame)</option>
+                      <option value="contain">Contain (show all)</option>
+                      <option value="fill">Stretch</option>
+                    </select>
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                      Alt text description
+                    </span>
+                    <textarea
+                      rows={2}
+                      disabled={Boolean(selectedLayer.decorative)}
+                      placeholder="Describe this image for screen readers..."
+                      value={selectedLayer.alt || ''}
+                      onChange={(e) => onUpdateLayer(selectedLayer.id, { alt: e.target.value })}
+                      className="w-full resize-none rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1.5 text-xs disabled:opacity-45 focus:border-[#d9a45b] focus:outline-none"
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(selectedLayer.decorative)}
+                      onChange={(e) =>
+                        onUpdateLayer(selectedLayer.id, { decorative: e.target.checked })
+                      }
+                      className="rounded border-neutral-300 accent-[#d9a45b]"
+                    />
+                    <span>Mark as decorative</span>
+                  </label>
+                </div>
+              )}
+
+              {/* Appearance */}
+              <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3.5 space-y-3">
+                <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                  Appearance
+                </h3>
+
+                {selectedLayer.type !== 'image' && (
+                  <label className="flex items-center justify-between gap-2 text-xs text-neutral-700 dark:text-neutral-300">
+                    <span>{selectedLayer.type === 'drawing' ? 'Stroke color' : 'Color / fill'}</span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="color"
+                        value={
+                          selectedLayer.fill?.startsWith('#') ? selectedLayer.fill : '#d9a45b'
+                        }
+                        onChange={(e) => onUpdateLayer(selectedLayer.id, { fill: e.target.value })}
+                        className="h-6 w-8 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
+                      />
+                      <span className="font-mono text-[11px] tabular-nums text-neutral-500">
+                        {selectedLayer.fill || '#d9a45b'}
+                      </span>
+                    </div>
+                  </label>
+                )}
+
+                {selectedLayer.type === 'drawing' && (
+                  <label className="block space-y-1">
+                    <div className="flex justify-between text-[10px] text-neutral-500">
+                      <span>Brush width</span>
+                      <span className="font-mono tabular-nums">
+                        {selectedLayer.strokeWidth ?? 3}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={1}
+                      max={18}
+                      value={selectedLayer.strokeWidth ?? 3}
+                      onChange={(e) =>
+                        onUpdateLayer(selectedLayer.id, { strokeWidth: Number(e.target.value) })
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </label>
+                )}
+
+                <label className="block space-y-1">
+                  <div className="flex justify-between text-[10px] text-neutral-500">
+                    <span>Opacity</span>
+                    <span className="font-mono tabular-nums">
+                      {Math.round((selectedLayer.opacity ?? 1) * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={5}
+                    max={100}
+                    value={Math.round((selectedLayer.opacity ?? 1) * 100)}
+                    onChange={(e) =>
+                      onUpdateLayer(selectedLayer.id, { opacity: Number(e.target.value) / 100 })
+                    }
+                    className="studio-slider w-full"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <div className="flex justify-between text-[10px] text-neutral-500">
+                    <span>Blur</span>
+                    <span className="font-mono tabular-nums">{selectedLayer.blur ?? 0}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={20}
+                    value={selectedLayer.blur ?? 0}
+                    onChange={(e) =>
+                      onUpdateLayer(selectedLayer.id, { blur: Number(e.target.value) })
+                    }
+                    className="studio-slider w-full"
+                  />
+                </label>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-neutral-600 dark:text-neutral-300">
+                    Blend mode
+                  </span>
+                  <select
+                    value={selectedLayer.blend || 'normal'}
+                    onChange={(e) =>
+                      onUpdateLayer(selectedLayer.id, { blend: e.target.value as BlendMode })
+                    }
+                    className="rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 text-xs capitalize focus:border-[#d9a45b] focus:outline-none"
+                  >
+                    {BLEND_MODES.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedLayer.shadow)}
+                    onChange={(e) => onUpdateLayer(selectedLayer.id, { shadow: e.target.checked })}
+                    className="rounded border-neutral-300 accent-[#d9a45b]"
+                  />
+                  <span>Soft drop shadow</span>
+                </label>
+              </div>
+
+              <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3.5">
+                <button
+                  type="button"
+                  onClick={() => onDeleteLayer(selectedLayer.id)}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-red-200 dark:border-red-500/30 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>Delete layer</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </aside>
+    </>
+  );
+}

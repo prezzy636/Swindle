@@ -1,0 +1,19 @@
+{
+  "name": "StoryForge Studio",
+  "short_name": "StoryForge",
+  "description": "A local-first illustrated storybook and art studio.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#11131a",
+  "theme_color": "#11131a",
+  "icons": [
+    {
+      "src": "./icons/storyforge.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
