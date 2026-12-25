@@ -1,7 +1,13 @@
 import { useState } from 'react';
-import { BookOpen, FileJson, ImageDown, Printer, Upload, X } from 'lucide-react';
-import { downloadProjectJson, exportBookAsEpub, exportPageAsPng } from '../core/export';
+import { BookOpen, FileJson, FileText, ImageDown, Printer, Upload, X } from 'lucide-react';
+import {
+  downloadProjectJson,
+  exportBookAsEpub,
+  exportBookAsPdf,
+  exportPageAsPng,
+} from '../core/export';
 import type { BookDocument } from '../core/model';
+import { isNativePlatform, type NativeSaveResult } from '../core/nativeBridge';
 
 interface ExportModalProps {
   open: boolean;
@@ -13,6 +19,18 @@ interface ExportModalProps {
   onNotify: (msg: string) => void;
 }
 
+function describeSave(filename: string, save: NativeSaveResult): string {
+  if (save.mode === 'share') {
+    return save.location
+      ? `Saved ${filename} (${save.location}) and opened Save / Share.`
+      : `Choose where to save ${filename} in the Save / Share menu.`;
+  }
+  if (save.mode === 'documents' && save.location) {
+    return `Saved ${filename} to ${save.location}.`;
+  }
+  return `Downloaded ${filename}.`;
+}
+
 export function ExportModal({
   open,
   onClose,
@@ -22,17 +40,20 @@ export function ExportModal({
   onTriggerImport,
   onNotify,
 }: ExportModalProps) {
-  const [busy, setBusy] = useState<'epub' | 'png' | null>(null);
+  const [busy, setBusy] = useState<'epub' | 'png' | 'pdf' | 'json' | null>(null);
+  const [pdfProgress, setPdfProgress] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
 
   if (!open) return null;
+
+  const native = isNativePlatform();
 
   const handleEpub = async () => {
     setBusy('epub');
     setError(null);
     try {
       const res = await exportBookAsEpub(book);
-      onNotify(`Exported ${res.filename} (${res.imageCount} embedded images).`);
+      onNotify(describeSave(res.filename, res.save));
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'EPUB export failed.');
@@ -45,11 +66,43 @@ export function ExportModal({
     setBusy('png');
     setError(null);
     try {
-      const filename = await exportPageAsPng(book.pages[pageIndex], book, pageIndex + 1);
-      onNotify(`Saved ${filename}.`);
+      const res = await exportPageAsPng(book.pages[pageIndex], book, pageIndex + 1);
+      onNotify(describeSave(res.filename, res.save));
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PNG export failed.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handlePdf = async () => {
+    setBusy('pdf');
+    setError(null);
+    setPdfProgress(`Rendering page 1 of ${book.pages.length}...`);
+    try {
+      const res = await exportBookAsPdf(book, (cur, total) => {
+        setPdfProgress(`Rendering page ${cur} of ${total}...`);
+      });
+      onNotify(describeSave(res.filename, res.save));
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'PDF export failed.');
+    } finally {
+      setBusy(null);
+      setPdfProgress('');
+    }
+  };
+
+  const handleJson = async () => {
+    setBusy('json');
+    setError(null);
+    try {
+      const res = await downloadProjectJson(book);
+      onNotify(describeSave(res.filename, res.save));
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Backup export failed.');
     } finally {
       setBusy(null);
     }
@@ -62,7 +115,7 @@ export function ExportModal({
       aria-label="Export and backup options"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && busy === null) onClose();
       }}
     >
       <div className="w-full max-w-lg rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#161922] shadow-2xl overflow-hidden">
@@ -107,7 +160,26 @@ export function ExportModal({
                 {busy === 'epub' ? 'Building EPUB 3 package...' : 'Export Accessible EPUB 3'}
               </div>
               <div className="text-xs text-neutral-600 dark:text-neutral-400">
-                Packages all pages, navigation, metadata, and alt text offline.
+                {native
+                  ? 'Saves to Documents/Swindle and lets you pick a folder or app.'
+                  : 'Packages all pages, navigation, metadata, and alt text offline.'}
+              </div>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={handlePdf}
+            className="flex w-full items-center gap-3.5 rounded-lg border border-neutral-200 dark:border-white/[0.08] p-3.5 text-left hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
+          >
+            <FileText className="h-5 w-5 shrink-0 text-neutral-600 dark:text-neutral-300" />
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
+                {busy === 'pdf' ? pdfProgress || 'Building PDF...' : 'Export Book as PDF'}
+              </div>
+              <div className="text-xs text-neutral-500 dark:text-neutral-400">
+                Builds a real multi-page PDF file offline—works on Android &amp; desktop.
               </div>
             </div>
           </button>
@@ -131,46 +203,40 @@ export function ExportModal({
             </div>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onNotify('Opening print / PDF dialog…');
-              onPrint();
-            }}
-            className="flex w-full items-center gap-3.5 rounded-lg border border-neutral-200 dark:border-white/[0.08] p-3.5 text-left hover:border-[#d9a45b] transition-colors"
-          >
-            <Printer className="h-5 w-5 shrink-0 text-neutral-600 dark:text-neutral-300" />
-            <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-                Print / Save as PDF
-              </div>
-              <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                Uses your browser print dialog with clean full-page margins.
-              </div>
-            </div>
-          </button>
+          {!native && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => {
+                onClose();
+                onNotify('Opening print dialog…');
+                onPrint();
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-neutral-200/80 dark:border-white/[0.08] py-2 text-xs text-neutral-600 dark:text-neutral-400 hover:border-[#d9a45b] hover:text-neutral-900 dark:hover:text-neutral-200 disabled:opacity-50 transition-colors"
+            >
+              <Printer className="h-3.5 w-3.5" />
+              <span>Open browser print dialog</span>
+            </button>
+          )}
 
           <div className="grid grid-cols-2 gap-2.5 pt-2">
             <button
               type="button"
-              onClick={() => {
-                downloadProjectJson(book);
-                onNotify('Project backup downloaded.');
-                onClose();
-              }}
-              className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] transition-colors"
+              disabled={busy !== null}
+              onClick={handleJson}
+              className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
             >
               <FileJson className="h-4 w-4" />
-              <span>Save JSON backup</span>
+              <span>{busy === 'json' ? 'Saving...' : 'Save JSON backup'}</span>
             </button>
             <button
               type="button"
+              disabled={busy !== null}
               onClick={() => {
                 onClose();
                 onTriggerImport();
               }}
-              className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] transition-colors"
+              className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
             >
               <Upload className="h-4 w-4" />
               <span>Open JSON backup</span>

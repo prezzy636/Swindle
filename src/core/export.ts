@@ -1,5 +1,7 @@
 import JSZip from 'jszip';
 import { createId, type BookDocument, type BookPage, type Layer } from './model';
+import { isNativePlatform, saveExportBlob, type NativeSaveResult } from './nativeBridge';
+import { buildPdfFromJpegs, dataUrlToBytes, type PdfJpegPage } from './pdf';
 import { computeObjectFitRect, computeScaledBlur } from './renderStyle';
 import { buildStyledSegments } from './richText';
 import { buildShapeInnerSvg } from './shapes';
@@ -13,28 +15,23 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function triggerDownload(filename: string, blob: Blob): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
-
 function safeSlug(title: string): string {
   return (title || 'storyforge-book').replace(/[^a-z0-9-_]+/gi, '_').replace(/^_|_$/g, '') || 'storyforge-book';
 }
 
-export function downloadProjectJson(book: BookDocument): void {
+export async function downloadProjectJson(
+  book: BookDocument,
+): Promise<{ filename: string; save: NativeSaveResult }> {
   const payload = {
     format: 'storyforge',
     version: 2,
     exportedAt: new Date().toISOString(),
     book,
   };
+  const filename = `${safeSlug(book.title)}.storyforge.json`;
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-  triggerDownload(`${safeSlug(book.title)}.storyforge.json`, blob);
+  const save = await saveExportBlob(filename, blob, 'application/json');
+  return { filename, save };
 }
 
 async function resolveImageBinary(src: string): Promise<{ data: Uint8Array; ext: string; mime: string } | null> {
@@ -62,7 +59,9 @@ async function resolveImageBinary(src: string): Promise<{ data: Uint8Array; ext:
 }
 
 /** Generate an accessible EPUB 3 archive locally using JSZip (no CDN required). */
-export async function exportBookAsEpub(book: BookDocument): Promise<{ filename: string; imageCount: number }> {
+export async function exportBookAsEpub(
+  book: BookDocument,
+): Promise<{ filename: string; imageCount: number; save: NativeSaveResult }> {
   const zip = new JSZip();
   zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
   zip
@@ -188,23 +187,90 @@ export async function exportBookAsEpub(book: BookDocument): Promise<{ filename: 
 
   const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
   const filename = `${safeSlug(book.title)}.epub`;
-  triggerDownload(filename, blob);
-  return { filename, imageCount };
+  const save = await saveExportBlob(filename, blob, 'application/epub+zip');
+  return { filename, imageCount, save };
 }
 
-function loadImage(src: string): Promise<HTMLImageElement> {
+function loadImage(src: string, timeoutMs = 6000): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Image load timed out'));
+    }, timeoutMs);
+
+    const finishOk = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(img);
+    };
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      reject(err);
+    };
+
     if (/^https?:/i.test(src) && !src.startsWith(window.location.origin)) {
       img.crossOrigin = 'anonymous';
     }
-    img.onload = () => resolve(img);
-    img.onerror = reject;
+    img.onload = finishOk;
+    img.onerror = finishErr;
     img.src = src;
   });
 }
 
-function waitForFontsSafe(timeoutMs = 1200): Promise<void> {
+function svgToDataUrl(svgMarkup: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+}
+
+function canvasToBlobSafe(canvas: HTMLCanvasElement, mime: string, quality?: number): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fallbackToDataUrl = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        const dataUrl = canvas.toDataURL(mime, quality);
+        const bytes = dataUrlToBytes(dataUrl);
+        resolve(new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: mime }));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Could not encode exported image.'));
+      }
+    };
+
+    const timer = window.setTimeout(fallbackToDataUrl, 2500);
+    if (typeof canvas.toBlob !== 'function') {
+      window.clearTimeout(timer);
+      fallbackToDataUrl();
+      return;
+    }
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (settled) return;
+          window.clearTimeout(timer);
+          if (blob) {
+            settled = true;
+            resolve(blob);
+          } else {
+            fallbackToDataUrl();
+          }
+        },
+        mime,
+        quality,
+      );
+    } catch {
+      window.clearTimeout(timer);
+      fallbackToDataUrl();
+    }
+  });
+}
+
+function waitForFontsSafe(timeoutMs = 900): Promise<void> {
   if (!document.fonts?.ready) return Promise.resolve();
   return Promise.race([
     document.fonts.ready.then(() => undefined).catch(() => undefined),
@@ -406,17 +472,13 @@ function drawWrappedText(
   ctx.restore();
 }
 
-/** Rasterize a single page with full visual parity (z-order, blur, blend, fit, transforms, shadows) to PNG. */
-export async function exportPageAsPng(
+async function renderPageToCanvas(
   page: BookPage,
   book: BookDocument,
-  pageNumber: number,
-): Promise<string> {
-  await waitForFontsSafe();
-
-  const width = 1275;
+  width: number,
+): Promise<HTMLCanvasElement> {
   const aspect = (book.pageSize.height || 11) / (book.pageSize.width || 8.5);
-  const height = Math.round(width * aspect);
+  const height = Math.max(1, Math.round(width * aspect));
   const scaleFactor = width / 620;
 
   const canvas = document.createElement('canvas');
@@ -495,13 +557,11 @@ export async function exportPageAsPng(
       }
     } else if (layer.type === 'shape' || layer.type === '3d') {
       const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">${buildShapeInnerSvg(layer)}</svg>`;
-      const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
       try {
-        const img = await loadImage(url);
+        const img = await loadImage(svgToDataUrl(svgMarkup), 3000);
         ctx.drawImage(img, px, py, pw, ph);
-      } finally {
-        URL.revokeObjectURL(url);
+      } catch {
+        // skip shape if WebView fails to decode SVG
       }
     } else if (layer.type === 'panel') {
       traceRoundedRect(ctx, px, py, pw, ph, layer.radius ?? 0);
@@ -514,13 +574,11 @@ export async function exportPageAsPng(
       }
     } else if (layer.type === 'drawing' && layer.path) {
       const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${layer.path}" fill="none" stroke="${layer.fill || '#20232a'}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-      const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
       try {
-        const img = await loadImage(url);
+        const img = await loadImage(svgToDataUrl(svgMarkup), 3000);
         ctx.drawImage(img, px, py, pw, ph);
-      } finally {
-        URL.revokeObjectURL(url);
+      } catch {
+        // skip drawing if WebView fails to decode SVG
       }
     } else if (layer.type === 'text') {
       drawWrappedText(ctx, layer, px, py, pw, ph, scaleFactor);
@@ -529,15 +587,56 @@ export async function exportPageAsPng(
     ctx.restore();
   }
 
-  return new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (!blob) {
-        reject(new Error('Could not generate PNG image.'));
-        return;
-      }
-      const filename = `${safeSlug(book.title)}_page_${pageNumber}.png`;
-      triggerDownload(filename, blob);
-      resolve(filename);
-    }, 'image/png');
+  return canvas;
+}
+
+/** Rasterize a single page with full visual parity (z-order, blur, blend, fit, transforms, shadows) to PNG. */
+export async function exportPageAsPng(
+  page: BookPage,
+  book: BookDocument,
+  pageNumber: number,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  await waitForFontsSafe();
+  const width = isNativePlatform() ? 1020 : 1275;
+  const canvas = await renderPageToCanvas(page, book, width);
+  const blob = await canvasToBlobSafe(canvas, 'image/png');
+  const filename = `${safeSlug(book.title)}_page_${pageNumber}.png`;
+  const save = await saveExportBlob(filename, blob, 'image/png');
+  return { filename, save };
+}
+
+/** Generate a real multi-page PDF 1.4 file offline — works inside Android APKs where window.print() is unavailable. */
+export async function exportBookAsPdf(
+  book: BookDocument,
+  onProgress?: (current: number, total: number) => void,
+): Promise<{ filename: string; pageCount: number; save: NativeSaveResult }> {
+  await waitForFontsSafe();
+  const targetWidth = isNativePlatform() ? 980 : 1200;
+  const pageWidthPt = (book.pageSize.width || 8.5) * 72;
+  const pageHeightPt = (book.pageSize.height || 11) * 72;
+  const pdfPages: PdfJpegPage[] = [];
+
+  for (let i = 0; i < book.pages.length; i++) {
+    onProgress?.(i + 1, book.pages.length);
+    const canvas = await renderPageToCanvas(book.pages[i], book, targetWidth);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    pdfPages.push({
+      jpegBytes: dataUrlToBytes(dataUrl),
+      pixelWidth: canvas.width,
+      pixelHeight: canvas.height,
+      pageWidthPt,
+      pageHeightPt,
+    });
+    // Free canvas memory promptly on lower-RAM mobile devices
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+
+  const pdfBytes = buildPdfFromJpegs(pdfPages);
+  const pdfBlob = new Blob([pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer], {
+    type: 'application/pdf',
   });
+  const filename = `${safeSlug(book.title)}.pdf`;
+  const save = await saveExportBlob(filename, pdfBlob, 'application/pdf');
+  return { filename, pageCount: pdfPages.length, save };
 }

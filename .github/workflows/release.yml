@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.0.0)"
+        description: "Release version tag (e.g. v1.0.2)"
         required: true
-        default: "v1.0.0"
+        default: "v1.0.2"
 
 permissions:
   contents: write
@@ -62,18 +62,66 @@ jobs:
           (cd dist && zip -r "../release_assets/Swindle-web-app-${SAFE_TAG}.zip" .)
           tar -czf "release_assets/Swindle-web-app-${SAFE_TAG}.tar.gz" -C dist .
 
-      - name: Install Capacitor Android wrapper
+      - name: Install Capacitor Android wrapper & native plugins
         run: |
           npm install --no-save --legacy-peer-deps \
             @capacitor/core@7 \
             @capacitor/cli@7 \
-            @capacitor/android@7
+            @capacitor/android@7 \
+            @capacitor/camera@7 \
+            @capacitor/filesystem@7 \
+            @capacitor/share@7
 
       - name: Generate and sync Android project
         run: |
           rm -rf android
           npx cap add android
           npx cap sync android
+
+      - name: Patch AndroidManifest permissions and largeHeap
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest_path = Path("android/app/src/main/AndroidManifest.xml")
+          xml = manifest_path.read_text(encoding="utf-8")
+
+          if 'xmlns:tools=' not in xml:
+              xml = xml.replace(
+                  '<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
+                  '<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">',
+              )
+
+          perms = [
+              '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
+              '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+              '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
+          ]
+          missing = [p for p in perms if p.split('"')[1] not in xml]
+          if missing:
+              xml = xml.replace("</manifest>", "    " + "\n    ".join(missing) + "\n</manifest>")
+
+          if 'android:largeHeap=' not in xml:
+              xml = xml.replace("<application", '<application\n        android:largeHeap="true"', 1)
+
+          if "com.google.android.gms.metadata.ModuleDependencies" not in xml:
+              service = """
+        <service
+            android:name="com.google.android.gms.metadata.ModuleDependencies"
+            android:enabled="false"
+            android:exported="false"
+            tools:ignore="MissingClass">
+            <intent-filter>
+                <action android:name="com.google.android.gms.metadata.MODULE_DEPENDENCIES" />
+            </intent-filter>
+            <meta-data android:name="photopicker_activity:required" android:value="true" />
+        </service>"""
+              xml = xml.replace("</application>", service + "\n    </application>", 1)
+
+          manifest_path.write_text(xml, encoding="utf-8")
+          print("Patched AndroidManifest.xml:")
+          print(xml)
+          PY
 
       - name: Build Android APK
         shell: bash

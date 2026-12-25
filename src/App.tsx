@@ -20,6 +20,7 @@ import {
   type StarterAsset,
   type UploadedFont,
 } from './core/model';
+import { pickImageViaNative } from './core/nativeBridge';
 import { buildLayerVisualStyle } from './core/renderStyle';
 import { createStarterBook } from './core/templates';
 import { isValidBook, validateBook } from './core/validation';
@@ -619,6 +620,50 @@ export default function App() {
     notify('Template removed.');
   };
 
+  const commitImageDataUrl = (dataUrl: string, cleanName: string) => {
+    if (replaceImageTargetRef.current) {
+      handleUpdateLayer(replaceImageTargetRef.current, { src: dataUrl, name: cleanName }, true);
+      replaceImageTargetRef.current = null;
+      notify(`Replaced image with "${cleanName}".`);
+    } else {
+      setUploadedAssets((prev) => [
+        { id: createId(), title: cleanName, category: 'Upload', src: dataUrl, alt: '' },
+        ...prev,
+      ]);
+      handleAddLayer({
+        id: createId(),
+        type: 'image',
+        name: cleanName,
+        x: 15,
+        y: 16,
+        w: 70,
+        h: 52,
+        src: dataUrl,
+        fit: 'contain',
+        alt: '',
+        opacity: 1,
+        visible: true,
+      });
+      setMobileLeftOpen(false);
+      notify(`Uploaded "${cleanName}". Remember to add alt text in the Inspector.`);
+    }
+  };
+
+  const triggerImagePicker = async (replaceLayerId: string | null) => {
+    replaceImageTargetRef.current = replaceLayerId;
+    const nativePick = await pickImageViaNative();
+    if (nativePick === 'cancelled') {
+      replaceImageTargetRef.current = null;
+      return;
+    }
+    if (nativePick) {
+      const cleanName = nativePick.name.replace(/\.[^.]+$/, '') || 'Photo';
+      commitImageDataUrl(nativePick.dataUrl, cleanName);
+      return;
+    }
+    imageInputRef.current?.click();
+  };
+
   const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const input = e.target;
     const file = input.files?.[0];
@@ -629,31 +674,7 @@ export default function App() {
     try {
       const dataUrl = await compressImageFile(file);
       const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Uploaded image';
-      if (replaceImageTargetRef.current) {
-        handleUpdateLayer(replaceImageTargetRef.current, { src: dataUrl, name: cleanName }, true);
-        replaceImageTargetRef.current = null;
-        notify(`Replaced image with "${cleanName}".`);
-      } else {
-        setUploadedAssets((prev) => [
-          { id: createId(), title: cleanName, category: 'Upload', src: dataUrl, alt: '' },
-          ...prev,
-        ]);
-        handleAddLayer({
-          id: createId(),
-          type: 'image',
-          name: cleanName,
-          x: 15,
-          y: 16,
-          w: 70,
-          h: 52,
-          src: dataUrl,
-          fit: 'contain',
-          alt: '',
-          opacity: 1,
-          visible: true,
-        });
-        notify(`Uploaded "${cleanName}". Remember to add alt text in the Inspector.`);
-      }
+      commitImageDataUrl(dataUrl, cleanName);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Image upload failed.');
     } finally {
@@ -852,8 +873,7 @@ export default function App() {
               notify('Drawing mode active — drag across the page to draw.');
             }}
             onTriggerImageUpload={() => {
-              replaceImageTargetRef.current = null;
-              imageInputRef.current?.click();
+              void triggerImagePicker(null);
             }}
             onTriggerFontUpload={() => fontInputRef.current?.click()}
             onInsertAsset={handleInsertAsset}
@@ -992,14 +1012,12 @@ export default function App() {
             onDeleteLayer={handleDeleteLayer}
             onReplaceImage={() => {
               if (!selectedLayer) return;
-              replaceImageTargetRef.current = selectedLayer.id;
-              imageInputRef.current?.click();
+              void triggerImagePicker(selectedLayer.id);
             }}
             onTriggerFontUpload={() => fontInputRef.current?.click()}
             onQuickAddText={() => handleAddText('heading')}
             onQuickAddImage={() => {
-              replaceImageTargetRef.current = null;
-              imageInputRef.current?.click();
+              void triggerImagePicker(null);
             }}
             onClearPage={() => {
               mutatePage((p) => ({ ...p, layers: [] }), true);

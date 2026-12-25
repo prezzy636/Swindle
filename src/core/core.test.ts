@@ -20,6 +20,7 @@ import {
   TEMPLATE_SPECS,
 } from './templates';
 import { computeFitPageWidth, computeLayoutProfile } from './viewport';
+import { buildPdfFromJpegs } from './pdf';
 import {
   buildLayerTransform,
   computeObjectFitRect,
@@ -353,6 +354,33 @@ test('richText spans support overlapping selection styles, font overrides, clear
     { word: 'brave', start: 6, end: 11 },
     { word: 'world', start: 12, end: 17 },
   ]);
+});
+
+test('buildPdfFromJpegs outputs valid PDF 1.4 binary with accurate multi-page xref table', () => {
+  const dummyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  const pdf = buildPdfFromJpegs([
+    { jpegBytes: dummyJpeg, pixelWidth: 850, pixelHeight: 1100, pageWidthPt: 612, pageHeightPt: 792 },
+    { jpegBytes: dummyJpeg, pixelWidth: 850, pixelHeight: 1100, pageWidthPt: 612, pageHeightPt: 792 },
+  ]);
+  const text = new TextDecoder('latin1').decode(pdf);
+  assert.ok(text.startsWith('%PDF-1.4\n'));
+  assert.ok(text.includes('/Count 2'));
+  assert.ok(text.includes('/MediaBox [0 0 612 792]'));
+  assert.ok(text.includes('/Filter /DCTDecode'));
+  assert.ok(text.endsWith('%%EOF\n'));
+
+  // Verify xref points exactly to the start of object 1 ("1 0 obj")
+  const match = text.match(/xref\n0 (\d+)\n0000000000 65535 f \n(\d{10}) 00000 n /);
+  assert.ok(match);
+  assert.equal(Number(match[1]), 9); // 2 root + 2 pages * 3 objects + 1 free entry
+  const obj1Offset = Number(match[2]);
+  assert.equal(text.slice(obj1Offset, obj1Offset + 7), '1 0 obj');
+
+  // Verify startxref points exactly to "xref"
+  const sxMatch = text.match(/startxref\n(\d+)\n%%EOF/);
+  assert.ok(sxMatch);
+  const xrefOffset = Number(sxMatch[1]);
+  assert.equal(text.slice(xrefOffset, xrefOffset + 4), 'xref');
 });
 
 
