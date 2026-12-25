@@ -89,45 +89,124 @@ function loadCustomTemplates(): CustomTemplate[] {
   return [];
 }
 
-function compressImageFile(file: File): Promise<string> {
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)$/i;
+
+function inferImageMime(file: File): string {
+  if (file.type && file.type.startsWith('image/')) return file.type;
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'svg') return 'image/svg+xml';
+  if (ext === 'bmp') return 'image/bmp';
+  if (ext === 'avif') return 'image/avif';
+  if (ext === 'heic') return 'image/heic';
+  if (ext === 'heif') return 'image/heif';
+  return 'image/jpeg';
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (!file.type.startsWith('image/')) {
-      reject(new Error('Please choose a PNG, JPEG, or WebP image file.'));
-      return;
-    }
-    if (file.size > 20 * 1024 * 1024) {
-      reject(new Error('Image exceeds 20 MB. Please choose a smaller file.'));
-      return;
-    }
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Could not read the selected image.'));
-    reader.onload = () => {
-      const src = String(reader.result);
-      const img = new Image();
-      img.onerror = () => reject(new Error('Browser could not open this image format.'));
-      img.onload = () => {
-        const maxSide = 1800;
-        if (file.size <= 900_000 && Math.max(img.naturalWidth, img.naturalHeight) <= maxSide) {
-          resolve(src);
-          return;
-        }
-        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(src);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const compressed = canvas.toDataURL('image/webp', 0.88);
-        resolve(compressed.startsWith('data:image/webp') ? compressed : src);
-      };
-      img.src = src;
-    };
-    reader.readAsDataURL(file);
+    reader.onerror = () => reject(reader.error || new Error('Could not read the selected file.'));
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsDataURL(blob);
   });
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onerror = () => reject(new Error('Could not decode this image format.'));
+    img.onload = () => resolve(img);
+    img.src = src;
+  });
+}
+
+async function detachFileToBlob(file: File, fallbackMime?: string): Promise<Blob> {
+  // Detaching into an in-memory Blob avoids Android WebView content:// URI revocation
+  // when reading selected gallery/document files inside Capacitor APKs.
+  const mime = fallbackMime || file.type || 'application/octet-stream';
+  try {
+    const buffer = await file.arrayBuffer();
+    if (buffer.byteLength > 0) {
+      return new Blob([buffer], { type: mime });
+    }
+  } catch {
+    // Fall back to direct File reference below
+  }
+  return file;
+}
+
+async function compressImageFile(file: File): Promise<string> {
+  const looksLikeImage = file.type.startsWith('image/') || IMAGE_EXT_RE.test(file.name);
+  if (!looksLikeImage) {
+    throw new Error('Please choose a PNG, JPEG, or WebP image file.');
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    throw new Error('Image exceeds 20 MB. Please choose a smaller file.');
+  }
+
+  const mime = inferImageMime(file);
+  const blob = await detachFileToBlob(file, mime);
+
+  if (mime === 'image/svg+xml') {
+    return blobToDataUrl(blob);
+  }
+
+  let objectUrl: string | null = null;
+  let dataUrlFallback: string | null = null;
+
+  try {
+    let img: HTMLImageElement;
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        objectUrl = URL.createObjectURL(blob);
+        img = await loadImageElement(objectUrl);
+      } catch {
+        if (objectUrl) {
+          URL.revokeObjectURL(objectUrl);
+          objectUrl = null;
+        }
+        dataUrlFallback = await blobToDataUrl(blob);
+        img = await loadImageElement(dataUrlFallback);
+      }
+    } else {
+      dataUrlFallback = await blobToDataUrl(blob);
+      img = await loadImageElement(dataUrlFallback);
+    }
+
+    const maxSide = 1800;
+    if (blob.size <= 900_000 && Math.max(img.naturalWidth, img.naturalHeight) <= maxSide) {
+      return dataUrlFallback ?? (await blobToDataUrl(blob));
+    }
+
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return dataUrlFallback ?? (await blobToDataUrl(blob));
+    }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    const compressed = canvas.toDataURL('image/webp', 0.88);
+    if (compressed.startsWith('data:image/webp')) {
+      return compressed;
+    }
+    return dataUrlFallback ?? (await blobToDataUrl(blob));
+  } catch (err) {
+    // If decoding failed but FileReader works, surface a clear error
+    if (err instanceof Error && /Could not decode/i.test(err.message)) {
+      throw new Error('Could not open this image format. Try PNG, JPEG, or WebP.');
+    }
+    throw new Error('Could not read the selected image.');
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
 }
 
 export default function App() {
@@ -541,9 +620,12 @@ export default function App() {
   };
 
   const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
     try {
       const dataUrl = await compressImageFile(file);
       const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Uploaded image';
@@ -574,75 +656,82 @@ export default function App() {
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Image upload failed.');
+    } finally {
+      input.value = '';
     }
   };
 
-  const handleProjectImport = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(String(reader.result));
-        const candidate = parsed?.book || parsed;
-        const issues = validateBook(candidate);
-        if (issues.some((i) => i.severity === 'error')) {
-          notify(`Invalid project: ${issues[0].message}`);
-          return;
-        }
-        pushHistory();
-        setBook(candidate);
-        setPageIndex(0);
-        setSelectedId(null);
-        setMode('studio');
-        notify(`Opened "${candidate.title || 'Project'}".`);
-      } catch {
-        notify('Could not parse this project backup file.');
+  const handleProjectImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
+    try {
+      const blob = await detachFileToBlob(file, 'application/json');
+      const text = await blob.text();
+      const parsed = JSON.parse(text);
+      const candidate = parsed?.book || parsed;
+      const issues = validateBook(candidate);
+      if (issues.some((i) => i.severity === 'error')) {
+        notify(`Invalid project: ${issues[0].message}`);
+        return;
       }
-    };
-    reader.readAsText(file);
+      pushHistory();
+      setBook(candidate);
+      setPageIndex(0);
+      setSelectedId(null);
+      setMode('studio');
+      notify(`Opened "${candidate.title || 'Project'}".`);
+    } catch {
+      notify('Could not parse this project backup file.');
+    } finally {
+      input.value = '';
+    }
   };
 
-  const handleFontUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const handleFontUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
     if (file.size > 2.5 * 1024 * 1024) {
+      input.value = '';
       notify('Font file exceeds 2.5 MB. Please choose a smaller .ttf, .otf, or .woff2 file.');
       return;
     }
-    const reader = new FileReader();
-    reader.onerror = () => notify('Could not read the selected font file.');
-    reader.onload = async () => {
-      try {
-        const dataUrl = String(reader.result);
-        const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Font';
-        const family = `SF_${cleanName.replace(/[^a-z0-9]/gi, '_')}_${Date.now().toString(36).slice(-4)}`;
-        const face = new FontFace(family, `url(${dataUrl})`);
-        await face.load();
-        document.fonts.add(face);
-        const nextFont: UploadedFont = { name: cleanName, family, dataUrl };
-        setUploadedFonts((prev) => {
-          const next = [...prev.filter((f) => f.name !== cleanName), nextFont];
-          try {
-            localStorage.setItem(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(next));
-          } catch {
-            // font stays usable for this session even if storage is full
-          }
-          return next;
-        });
-        if (selectedLayer?.type === 'text') {
-          handleUpdateLayer(selectedLayer.id, { fontFamily: `"${family}", serif` }, true);
-          notify(`Imported and applied font "${cleanName}".`);
-        } else {
-          notify(`Imported font "${cleanName}". Select any text layer to use it.`);
+    try {
+      const blob = await detachFileToBlob(file, file.type || 'font/ttf');
+      const dataUrl = await blobToDataUrl(blob);
+      const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Font';
+      const family = `SF_${cleanName.replace(/[^a-z0-9]/gi, '_')}_${Date.now().toString(36).slice(-4)}`;
+      const face = new FontFace(family, `url(${dataUrl})`);
+      await face.load();
+      document.fonts.add(face);
+      const nextFont: UploadedFont = { name: cleanName, family, dataUrl };
+      setUploadedFonts((prev) => {
+        const next = [...prev.filter((f) => f.name !== cleanName), nextFont];
+        try {
+          localStorage.setItem(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // font stays usable for this session even if storage is full
         }
-      } catch {
-        notify('Could not load this font file. Try a valid .ttf, .otf, .woff, or .woff2 file.');
+        return next;
+      });
+      if (selectedLayer?.type === 'text') {
+        handleUpdateLayer(selectedLayer.id, { fontFamily: `"${family}", serif` }, true);
+        notify(`Imported and applied font "${cleanName}".`);
+      } else {
+        notify(`Imported font "${cleanName}". Select any text layer to use it.`);
       }
-    };
-    reader.readAsDataURL(file);
+    } catch {
+      notify('Could not load this font file. Try a valid .ttf, .otf, .woff, or .woff2 file.');
+    } finally {
+      input.value = '';
+    }
   };
 
   // Global keyboard shortcuts inside Studio mode
