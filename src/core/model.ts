@@ -16,6 +16,16 @@ export type ShapeKind =
 
 export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten';
 
+export interface TextSpan {
+  start: number;
+  end: number;
+  fill?: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  fontFamily?: string;
+}
+
 export interface Layer {
   id: string;
   type: LayerKind | (string & {});
@@ -45,7 +55,9 @@ export interface Layer {
   letterSpacing?: number;
   bold?: boolean;
   italic?: boolean;
+  underline?: boolean;
   align?: 'left' | 'center' | 'right';
+  textSpans?: TextSpan[];
   // Image properties
   src?: string;
   fit?: 'cover' | 'contain' | 'fill';

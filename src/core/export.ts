@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { createId, type BookDocument, type BookPage, type Layer } from './model';
 import { computeObjectFitRect, computeScaledBlur } from './renderStyle';
+import { buildStyledSegments } from './richText';
 import { buildShapeInnerSvg } from './shapes';
 
 function escapeXml(value: string): string {
@@ -90,8 +91,34 @@ export async function exportBookAsEpub(book: BookDocument): Promise<{ filename: 
     for (const layer of page.layers) {
       if (layer.visible === false) continue;
       if (layer.type === 'text') {
-        const style = `color:${escapeXml(layer.fill || '#1e2028')};font-size:${Math.round(layer.fontSize || 18)}px;text-align:${layer.align || 'left'};font-weight:${layer.bold ? 'bold' : 'normal'};font-style:${layer.italic ? 'italic' : 'normal'};line-height:${layer.lineHeight || 1.4};margin:0 0 1em 0;`;
-        parts.push(`<p style="${style}">${escapeXml(layer.text || '')}</p>`);
+        const baseFill = layer.fill || '#1e2028';
+        const baseBold = Boolean(layer.bold);
+        const baseItalic = Boolean(layer.italic);
+        const baseUnderline = Boolean(layer.underline);
+        const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+        const style = `color:${escapeXml(baseFill)};font-family:${escapeXml(baseFontFamily)};font-size:${Math.round(layer.fontSize || 18)}px;text-align:${layer.align || 'left'};font-weight:${baseBold ? 'bold' : 'normal'};font-style:${baseItalic ? 'italic' : 'normal'};text-decoration:${baseUnderline ? 'underline' : 'none'};line-height:${layer.lineHeight || 1.4};margin:0 0 1em 0;`;
+        const segments = buildStyledSegments(String(layer.text || ''), layer.textSpans, {
+          fill: baseFill,
+          bold: baseBold,
+          italic: baseItalic,
+          underline: baseUnderline,
+          fontFamily: baseFontFamily,
+        });
+        const innerHtml = segments
+          .map((seg) => {
+            const hasDiff =
+              seg.fill !== baseFill ||
+              seg.bold !== baseBold ||
+              seg.italic !== baseItalic ||
+              seg.underline !== baseUnderline ||
+              seg.fontFamily !== baseFontFamily;
+            const safe = escapeXml(seg.text).replace(/\n/g, '<br/>');
+            if (!hasDiff) return safe;
+            const spanStyle = `color:${escapeXml(seg.fill)};font-family:${escapeXml(seg.fontFamily)};font-weight:${seg.bold ? 'bold' : 'normal'};font-style:${seg.italic ? 'italic' : 'normal'};text-decoration:${seg.underline ? 'underline' : 'none'};`;
+            return `<span style="${spanStyle}">${safe}</span>`;
+          })
+          .join('');
+        parts.push(`<p style="${style}">${innerHtml}</p>`);
       } else if (layer.type === 'image' && layer.src) {
         const resolved = await resolveImageBinary(layer.src);
         if (resolved) {
@@ -239,12 +266,14 @@ function drawWrappedText(
 ): void {
   const fontSize = Math.max(2, (layer.fontSize ?? 24) * scaleFactor);
   const lineHeight = fontSize * (layer.lineHeight ?? 1.25);
-  const weight = layer.bold ? '700' : '400';
-  const style = layer.italic ? 'italic' : 'normal';
-  ctx.font = `${style} ${weight} ${fontSize}px ${layer.fontFamily || '"Fraunces", Georgia, serif'}`;
-  ctx.fillStyle = layer.fill || '#1e2028';
+  const fontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+  const baseFill = layer.fill || '#1e2028';
+  const baseBold = Boolean(layer.bold);
+  const baseItalic = Boolean(layer.italic);
+  const baseUnderline = Boolean(layer.underline);
+
   ctx.textBaseline = 'top';
-  ctx.textAlign = layer.align || 'left';
+  ctx.textAlign = 'left';
 
   if ('letterSpacing' in ctx && typeof layer.letterSpacing === 'number' && layer.letterSpacing !== 0) {
     (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing =
@@ -263,27 +292,117 @@ function drawWrappedText(
   ctx.rect(px, py, pw, ph);
   ctx.clip();
 
-  const anchorX =
-    layer.align === 'center' ? px + pw / 2 : layer.align === 'right' ? px + pw : px;
+  const segments = buildStyledSegments(String(layer.text || ''), layer.textSpans, {
+    fill: baseFill,
+    bold: baseBold,
+    italic: baseItalic,
+    underline: baseUnderline,
+    fontFamily,
+  });
 
-  const paragraphs = String(layer.text || '').split('\n');
-  let cursorY = py;
-  for (const para of paragraphs) {
-    const words = para.split(' ');
-    let line = '';
-    for (const word of words) {
-      const test = line ? `${line} ${word}` : word;
-      if (ctx.measureText(test).width > pw && line) {
-        ctx.fillText(line, anchorX, cursorY);
-        line = word;
-        cursorY += lineHeight;
-      } else {
-        line = test;
+  interface StyledToken {
+    text: string;
+    fill: string;
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    fontFamily: string;
+    width: number;
+    isNewline: boolean;
+    isSpace: boolean;
+  }
+
+  const makeFont = (bold: boolean, italic: boolean, family: string) =>
+    `${italic ? 'italic' : 'normal'} ${bold ? '700' : '400'} ${fontSize}px ${family}`;
+
+  // Tokenize preserving whitespace and explicit newlines so styled runs wrap smoothly.
+  const tokens: StyledToken[] = [];
+  for (const seg of segments) {
+    ctx.font = makeFont(seg.bold, seg.italic, seg.fontFamily);
+    const parts = seg.text.split(/(\n|[ \t]+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part === '\n') {
+        tokens.push({
+          text: '',
+          fill: seg.fill,
+          bold: seg.bold,
+          italic: seg.italic,
+          underline: seg.underline,
+          fontFamily: seg.fontFamily,
+          width: 0,
+          isNewline: true,
+          isSpace: false,
+        });
+        continue;
       }
+      const isSpace = /^[ \t]+$/.test(part);
+      tokens.push({
+        text: part,
+        fill: seg.fill,
+        bold: seg.bold,
+        italic: seg.italic,
+        underline: seg.underline,
+        fontFamily: seg.fontFamily,
+        width: ctx.measureText(part).width,
+        isNewline: false,
+        isSpace,
+      });
     }
-    ctx.fillText(line, anchorX, cursorY);
+  }
+
+  // Group tokens into wrapped visual lines.
+  const lines: StyledToken[][] = [[]];
+  let lineWidth = 0;
+  for (const tok of tokens) {
+    if (tok.isNewline) {
+      lines.push([]);
+      lineWidth = 0;
+      continue;
+    }
+    const currentLine = lines[lines.length - 1];
+    if (tok.isSpace && currentLine.length === 0) continue;
+    if (!tok.isSpace && currentLine.length > 0 && lineWidth + tok.width > pw) {
+      while (currentLine.length > 0 && currentLine[currentLine.length - 1].isSpace) {
+        currentLine.pop();
+      }
+      lines.push([tok]);
+      lineWidth = tok.width;
+    } else {
+      currentLine.push(tok);
+      lineWidth += tok.width;
+    }
+  }
+
+  // Render each visual line with left/center/right alignment and per-token styling.
+  let cursorY = py;
+  const underlineOffset = Math.round(fontSize * 1.02);
+  const underlineThickness = Math.max(1, fontSize * 0.065);
+
+  for (const line of lines) {
+    while (line.length > 0 && line[line.length - 1].isSpace) {
+      line.pop();
+    }
+    const totalWidth = line.reduce((sum, t) => sum + t.width, 0);
+    let cursorX =
+      layer.align === 'center'
+        ? px + (pw - totalWidth) / 2
+        : layer.align === 'right'
+          ? px + (pw - totalWidth)
+          : px;
+
+    for (const tok of line) {
+      ctx.font = makeFont(tok.bold, tok.italic, tok.fontFamily);
+      ctx.fillStyle = tok.fill;
+      ctx.fillText(tok.text, cursorX, cursorY);
+      if (tok.underline) {
+        ctx.fillRect(cursorX, cursorY + underlineOffset, tok.width, underlineThickness);
+      }
+      cursorX += tok.width;
+    }
     cursorY += lineHeight;
   }
+
   ctx.restore();
 }
 

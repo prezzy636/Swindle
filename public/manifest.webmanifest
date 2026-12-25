@@ -1,6 +1,6 @@
 {
-  "name": "StoryForge Studio",
-  "short_name": "StoryForge",
+  "name": "Swindle — StoryForge Studio",
+  "short_name": "Swindle",
   "description": "A local-first illustrated storybook and art studio.",
   "start_url": "./",
   "scope": "./",

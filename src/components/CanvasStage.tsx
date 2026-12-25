@@ -174,11 +174,21 @@ export function CanvasStage({
   const hudRef = useRef<HTMLDivElement | null>(null);
   const pendingPatchRef = useRef<{ id: string; patch: Partial<Layer> } | null>(null);
   const rafRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
   const guidesRef = useRef({ v: false, h: false });
   const [canvasWidth, setCanvasWidth] = useState(560);
   const [interaction, setInteraction] = useState<InteractionState | null>(null);
   const [guides, setGuides] = useState({ v: false, h: false });
   const [drawPoints, setDrawPoints] = useState<Array<[number, number]>>([]);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const page: BookPage = book.pages[pageIndex] || book.pages[0];
   const aspect = (book.pageSize.width || 8.5) / (book.pageSize.height || 11);
@@ -354,6 +364,14 @@ export function CanvasStage({
     };
 
     const handleMove = (e: PointerEvent) => {
+      if (
+        longPressTimerRef.current !== null &&
+        interaction.kind === 'move' &&
+        Math.hypot(e.clientX - interaction.startX, e.clientY - interaction.startY) > 8
+      ) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
       latestEvent = e;
       if (rafRef.current === null) {
         rafRef.current = window.requestAnimationFrame(applyFrame);
@@ -361,6 +379,10 @@ export function CanvasStage({
     };
 
     const handleUp = () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -444,6 +466,25 @@ export function CanvasStage({
     }
     onBeginInteraction();
     pendingPatchRef.current = null;
+
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    if (layer.type === 'text') {
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        pendingPatchRef.current = null;
+        setInteraction(null);
+        try {
+          navigator.vibrate?.(18);
+        } catch {
+          // ignore if unsupported
+        }
+        onEditingTextIdChange(layer.id);
+      }, 420);
+    }
+
     setInteraction({
       kind: 'move',
       id: layer.id,

@@ -1,6 +1,7 @@
 import { memo, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import type { Layer } from '../core/model';
+import { buildStyledSegments } from '../core/richText';
 import { buildShapeInnerSvg } from '../core/shapes';
 
 interface LayerContentProps {
@@ -25,14 +26,20 @@ export const LayerContent = memo(function LayerContent({
   if (layer.type === 'text') {
     const fontSize = Math.max(2, (layer.fontSize ?? 24) * scale);
     const letterSpacing = (layer.letterSpacing ?? 0) * scale;
+    const baseFill = layer.fill || '#1e2028';
+    const baseBold = Boolean(layer.bold);
+    const baseItalic = Boolean(layer.italic);
+    const baseUnderline = Boolean(layer.underline);
+    const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
     const textStyle: React.CSSProperties = {
-      color: layer.fill || '#1e2028',
-      fontFamily: layer.fontFamily || '"Fraunces", Georgia, serif',
+      color: baseFill,
+      fontFamily: baseFontFamily,
       fontSize: `${fontSize}px`,
       lineHeight: layer.lineHeight ?? 1.25,
       letterSpacing: `${letterSpacing}px`,
-      fontWeight: layer.bold ? 700 : 400,
-      fontStyle: layer.italic ? 'italic' : 'normal',
+      fontWeight: baseBold ? 700 : 400,
+      fontStyle: baseItalic ? 'italic' : 'normal',
+      textDecoration: baseUnderline ? 'underline' : undefined,
       textAlign: layer.align || 'left',
       textShadow: layer.shadow ? '0 2px 12px rgba(0, 0, 0, 0.45)' : 'none',
     };
@@ -58,13 +65,40 @@ export const LayerContent = memo(function LayerContent({
       );
     }
 
+    const rawText = layer.text ?? '';
+    const hasSpans = Array.isArray(layer.textSpans) && layer.textSpans.length > 0;
+    const segments = hasSpans
+      ? buildStyledSegments(rawText, layer.textSpans, {
+          fill: baseFill,
+          bold: baseBold,
+          italic: baseItalic,
+          underline: baseUnderline,
+          fontFamily: baseFontFamily,
+        })
+      : null;
+
     return (
       <div
         data-layer-text=""
         style={textStyle}
         className="h-full w-full overflow-hidden whitespace-pre-wrap break-words select-none"
       >
-        {layer.text ?? ''}
+        {segments
+          ? segments.map((seg) => (
+              <span
+                key={`${seg.start}-${seg.end}`}
+                style={{
+                  color: seg.fill,
+                  fontWeight: seg.bold ? 700 : 400,
+                  fontStyle: seg.italic ? 'italic' : 'normal',
+                  textDecoration: seg.underline ? 'underline' : 'none',
+                  fontFamily: seg.fontFamily,
+                }}
+              >
+                {seg.text}
+              </span>
+            ))
+          : rawText}
       </div>
     );
   }

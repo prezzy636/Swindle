@@ -1,0 +1,374 @@
+import type { TextSpan } from './model';
+
+export interface TextStyleDefaults {
+  fill: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  fontFamily: string;
+}
+
+export interface TextStylePatch {
+  fill?: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  fontFamily?: string;
+}
+
+export interface StyledSegment {
+  start: number;
+  end: number;
+  text: string;
+  fill: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  fontFamily: string;
+}
+
+export interface WordToken {
+  word: string;
+  start: number;
+  end: number;
+}
+
+export const TEXT_COLOR_SWATCHES = [
+  '#1e2028',
+  '#ffffff',
+  '#d9a45b',
+  '#c94a38',
+  '#2f7d57',
+  '#2563eb',
+  '#7c3aed',
+  '#db2777',
+] as const;
+
+export const DEFAULT_TEXT_FONT = '"Fraunces", Georgia, serif';
+
+function sameSpanStyle(a: TextSpan, b: TextSpan): boolean {
+  return (
+    a.fill === b.fill &&
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.underline === b.underline &&
+    a.fontFamily === b.fontFamily
+  );
+}
+
+function isEmptySpanStyle(span: TextSpan): boolean {
+  return (
+    span.fill === undefined &&
+    span.bold === undefined &&
+    span.italic === undefined &&
+    span.underline === undefined &&
+    span.fontFamily === undefined
+  );
+}
+
+/** Extract clickable word ranges for effortless touch word-selection on mobile. */
+export function extractWordTokens(text: string, maxWords = 24): WordToken[] {
+  if (!text) return [];
+  const tokens: WordToken[] = [];
+  const regex = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null && tokens.length < maxWords) {
+    tokens.push({
+      word: match[0],
+      start: match.index,
+      end: match.index + match[0].length,
+    });
+  }
+  return tokens;
+}
+
+/** Clamp, deduplicate boundaries, strip empty styles, and merge adjacent identical spans. */
+export function normalizeSpans(spans: TextSpan[] | undefined, textLength: number): TextSpan[] {
+  if (!spans || spans.length === 0 || textLength <= 0) return [];
+  const valid = spans
+    .map((s) => ({
+      start: Math.max(0, Math.min(textLength, Math.floor(s.start))),
+      end: Math.max(0, Math.min(textLength, Math.floor(s.end))),
+      ...(s.fill !== undefined ? { fill: s.fill } : {}),
+      ...(s.bold !== undefined ? { bold: s.bold } : {}),
+      ...(s.italic !== undefined ? { italic: s.italic } : {}),
+      ...(s.underline !== undefined ? { underline: s.underline } : {}),
+      ...(s.fontFamily !== undefined ? { fontFamily: s.fontFamily } : {}),
+    }))
+    .filter((s) => s.end > s.start && !isEmptySpanStyle(s));
+
+  if (valid.length === 0) return [];
+
+  const points = new Set<number>();
+  for (const s of valid) {
+    points.add(s.start);
+    points.add(s.end);
+  }
+  const sorted = Array.from(points).sort((a, b) => a - b);
+
+  const merged: TextSpan[] = [];
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const start = sorted[i];
+    const end = sorted[i + 1];
+    if (end <= start) continue;
+
+    const composed: TextSpan = { start, end };
+    // Later spans take precedence on overlapping ranges.
+    for (const s of valid) {
+      if (s.start <= start && s.end >= end) {
+        if (s.fill !== undefined) composed.fill = s.fill;
+        if (s.bold !== undefined) composed.bold = s.bold;
+        if (s.italic !== undefined) composed.italic = s.italic;
+        if (s.underline !== undefined) composed.underline = s.underline;
+        if (s.fontFamily !== undefined) composed.fontFamily = s.fontFamily;
+      }
+    }
+
+    if (isEmptySpanStyle(composed)) continue;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.end === start && sameSpanStyle(prev, composed)) {
+      prev.end = end;
+    } else {
+      merged.push(composed);
+    }
+  }
+  return merged;
+}
+
+/** Apply a partial style override to character range [start, end). */
+export function applyStyleToRange(
+  text: string,
+  spans: TextSpan[] | undefined,
+  rawStart: number,
+  rawEnd: number,
+  patch: TextStylePatch,
+): TextSpan[] {
+  const start = Math.max(0, Math.min(text.length, Math.min(rawStart, rawEnd)));
+  const end = Math.max(0, Math.min(text.length, Math.max(rawStart, rawEnd)));
+  const base = normalizeSpans(spans, text.length);
+  if (end <= start) return base;
+
+  const added: TextSpan = {
+    start,
+    end,
+    ...(patch.fill !== undefined ? { fill: patch.fill } : {}),
+    ...(patch.bold !== undefined ? { bold: patch.bold } : {}),
+    ...(patch.italic !== undefined ? { italic: patch.italic } : {}),
+    ...(patch.underline !== undefined ? { underline: patch.underline } : {}),
+    ...(patch.fontFamily !== undefined ? { fontFamily: patch.fontFamily } : {}),
+  };
+  return normalizeSpans([...base, added], text.length);
+}
+
+/** Clear all style overrides intersecting [start, end). */
+export function clearStyleInRange(
+  text: string,
+  spans: TextSpan[] | undefined,
+  rawStart: number,
+  rawEnd: number,
+): TextSpan[] {
+  const start = Math.max(0, Math.min(text.length, Math.min(rawStart, rawEnd)));
+  const end = Math.max(0, Math.min(text.length, Math.max(rawStart, rawEnd)));
+  const base = normalizeSpans(spans, text.length);
+  if (end <= start) return base;
+
+  const next: TextSpan[] = [];
+  for (const s of base) {
+    if (s.end <= start || s.start >= end) {
+      next.push(s);
+      continue;
+    }
+    if (s.start < start) {
+      next.push({ ...s, end: start });
+    }
+    if (s.end > end) {
+      next.push({ ...s, start: end });
+    }
+  }
+  return normalizeSpans(next, text.length);
+}
+
+/** Remove one specific override key (e.g. fill or fontFamily) from all spans when applying globally. */
+export function stripSpanProp(
+  spans: TextSpan[] | undefined,
+  prop: 'fill' | 'fontFamily' | 'bold' | 'italic' | 'underline',
+): TextSpan[] {
+  if (!spans || spans.length === 0) return [];
+  return spans
+    .map((s) => {
+      const copy: TextSpan = { ...s };
+      delete copy[prop];
+      return copy;
+    })
+    .filter((s) => !isEmptySpanStyle(s));
+}
+
+/** Adjust span character indices cleanly when text is inserted or deleted. */
+export function shiftSpansForTextEdit(
+  prevText: string,
+  nextText: string,
+  spans: TextSpan[] | undefined,
+): TextSpan[] {
+  if (!spans || spans.length === 0) return [];
+  if (prevText === nextText) return normalizeSpans(spans, nextText.length);
+  if (nextText.length === 0) return [];
+
+  let prefix = 0;
+  const minLen = Math.min(prevText.length, nextText.length);
+  while (prefix < minLen && prevText[prefix] === nextText[prefix]) {
+    prefix++;
+  }
+
+  let prevSuffix = prevText.length;
+  let nextSuffix = nextText.length;
+  while (
+    prevSuffix > prefix &&
+    nextSuffix > prefix &&
+    prevText[prevSuffix - 1] === nextText[nextSuffix - 1]
+  ) {
+    prevSuffix--;
+    nextSuffix--;
+  }
+
+  const delta = nextText.length - prevText.length;
+  const adjusted: TextSpan[] = [];
+
+  for (const s of spans) {
+    let start = s.start;
+    let end = s.end;
+
+    if (end <= prefix) {
+      adjusted.push(s);
+      continue;
+    }
+    if (start >= prevSuffix) {
+      adjusted.push({ ...s, start: start + delta, end: end + delta });
+      continue;
+    }
+    if (start < prefix && end <= prevSuffix) {
+      end = Math.max(start, Math.min(nextSuffix, prefix));
+    } else if (start >= prefix && end > prevSuffix) {
+      start = Math.min(end + delta, nextSuffix);
+      end = end + delta;
+    } else if (start < prefix && end > prevSuffix) {
+      end = end + delta;
+    } else {
+      continue;
+    }
+
+    if (end > start) {
+      adjusted.push({ ...s, start, end });
+    }
+  }
+
+  return normalizeSpans(adjusted, nextText.length);
+}
+
+/** Split text into contiguous rendered segments combining layer defaults and span overrides. */
+export function buildStyledSegments(
+  text: string,
+  spans: TextSpan[] | undefined,
+  defaults: TextStyleDefaults,
+): StyledSegment[] {
+  if (!text) return [];
+  const norm = normalizeSpans(spans, text.length);
+  if (norm.length === 0) {
+    return [
+      {
+        start: 0,
+        end: text.length,
+        text,
+        fill: defaults.fill,
+        bold: defaults.bold,
+        italic: defaults.italic,
+        underline: defaults.underline,
+        fontFamily: defaults.fontFamily,
+      },
+    ];
+  }
+
+  const segments: StyledSegment[] = [];
+  let cursor = 0;
+
+  for (const s of norm) {
+    if (s.start > cursor) {
+      segments.push({
+        start: cursor,
+        end: s.start,
+        text: text.slice(cursor, s.start),
+        fill: defaults.fill,
+        bold: defaults.bold,
+        italic: defaults.italic,
+        underline: defaults.underline,
+        fontFamily: defaults.fontFamily,
+      });
+    }
+    segments.push({
+      start: s.start,
+      end: s.end,
+      text: text.slice(s.start, s.end),
+      fill: s.fill ?? defaults.fill,
+      bold: s.bold ?? defaults.bold,
+      italic: s.italic ?? defaults.italic,
+      underline: s.underline ?? defaults.underline,
+      fontFamily: s.fontFamily ?? defaults.fontFamily,
+    });
+    cursor = s.end;
+  }
+
+  if (cursor < text.length) {
+    segments.push({
+      start: cursor,
+      end: text.length,
+      text: text.slice(cursor),
+      fill: defaults.fill,
+      bold: defaults.bold,
+      italic: defaults.italic,
+      underline: defaults.underline,
+      fontFamily: defaults.fontFamily,
+    });
+  }
+
+  return segments;
+}
+
+/** Compute effective style flags across [start, end) so toolbar buttons reflect active selection. */
+export function getRangeStyleSummary(
+  text: string,
+  spans: TextSpan[] | undefined,
+  rawStart: number,
+  rawEnd: number,
+  defaults: TextStyleDefaults,
+): {
+  fill: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  fontFamily: string;
+  hasOverrides: boolean;
+} {
+  const start = Math.max(0, Math.min(text.length, Math.min(rawStart, rawEnd)));
+  const end = Math.max(0, Math.min(text.length, Math.max(rawStart, rawEnd)));
+  const norm = normalizeSpans(spans, text.length);
+
+  if (end <= start) {
+    return { ...defaults, hasOverrides: norm.length > 0 };
+  }
+
+  const segments = buildStyledSegments(text, norm, defaults).filter(
+    (seg) => seg.end > start && seg.start < end,
+  );
+  if (segments.length === 0) {
+    return { ...defaults, hasOverrides: norm.length > 0 };
+  }
+
+  const hasOverrides = norm.some((s) => s.end > start && s.start < end);
+  return {
+    fill: segments[0].fill,
+    bold: segments.every((seg) => seg.bold),
+    italic: segments.every((seg) => seg.italic),
+    underline: segments.every((seg) => seg.underline),
+    fontFamily: segments[0].fontFamily,
+    hasOverrides,
+  };
+}

@@ -26,6 +26,16 @@ import {
   computeScaledBlur,
   computeThumbnailDimensions,
 } from './renderStyle';
+import {
+  applyStyleToRange,
+  buildStyledSegments,
+  clearStyleInRange,
+  DEFAULT_TEXT_FONT,
+  extractWordTokens,
+  getRangeStyleSummary,
+  shiftSpansForTextEdit,
+  stripSpanProp,
+} from './richText';
 
 test('moveLayer translates and clamps within bounds', () => {
   const moved = moveLayer({ x: 10, y: 20, w: 30, h: 40 }, { dx: 15, dy: -80 });
@@ -275,5 +285,75 @@ test('renderStyle helpers compute consistent transforms, blur scaling, object-fi
   assert.ok(Math.abs(portraitThumb.width / portraitThumb.height - 8.5 / 11) < 0.03);
   assert.equal(portraitThumb.scale, portraitThumb.width / 620);
 });
+
+test('richText spans support overlapping selection styles, font overrides, clearing, edit shifting, and word tokens', () => {
+  const text = 'Hello brave world';
+  let spans = applyStyleToRange(text, [], 6, 11, {
+    fill: '#c94a38',
+    bold: true,
+    fontFamily: '"Bangers", sans-serif',
+  });
+  // Overlay italic on part of "brave" + space + "wo"
+  spans = applyStyleToRange(text, spans, 8, 14, { italic: true });
+
+  const defaults = {
+    fill: '#1e2028',
+    bold: false,
+    italic: false,
+    underline: false,
+    fontFamily: DEFAULT_TEXT_FONT,
+  };
+  const segments = buildStyledSegments(text, spans, defaults);
+  assert.equal(segments.map((s) => s.text).join(''), text);
+  assert.equal(segments.find((s) => s.text === 'br')?.fill, '#c94a38');
+  assert.equal(segments.find((s) => s.text === 'br')?.bold, true);
+  assert.equal(segments.find((s) => s.text === 'br')?.italic, false);
+  assert.equal(segments.find((s) => s.text === 'br')?.fontFamily, '"Bangers", sans-serif');
+  assert.equal(segments.find((s) => s.text === 'ave')?.italic, true);
+  assert.equal(segments.find((s) => s.text === 'ave')?.fill, '#c94a38');
+  assert.equal(segments.find((s) => s.text === ' wo')?.italic, true);
+  assert.equal(segments.find((s) => s.text === ' wo')?.bold, false);
+  assert.equal(segments.find((s) => s.text === ' wo')?.fontFamily, DEFAULT_TEXT_FONT);
+
+  const summary = getRangeStyleSummary(text, spans, 6, 11, defaults);
+  assert.equal(summary.bold, true);
+  assert.equal(summary.fill, '#c94a38');
+  assert.equal(summary.fontFamily, '"Bangers", sans-serif');
+  assert.equal(summary.hasOverrides, true);
+
+  // Strip only fontFamily when applying a global font
+  const strippedFonts = stripSpanProp(spans, 'fontFamily');
+  assert.equal(
+    buildStyledSegments(text, strippedFonts, defaults).find((s) => s.text === 'br')?.fontFamily,
+    DEFAULT_TEXT_FONT,
+  );
+  assert.equal(
+    buildStyledSegments(text, strippedFonts, defaults).find((s) => s.text === 'br')?.fill,
+    '#c94a38',
+  );
+
+  // Typing before styled word shifts spans right
+  const shifted = shiftSpansForTextEdit(text, 'Oh! Hello brave world', spans);
+  const shiftedSegs = buildStyledSegments('Oh! Hello brave world', shifted, defaults);
+  assert.equal(shiftedSegs.find((s) => s.text === 'br')?.fill, '#c94a38');
+
+  // Clear style on substring merges back cleanly with default styles
+  const cleared = clearStyleInRange(text, spans, 6, 11);
+  const clearedSegs = buildStyledSegments(text, cleared, defaults);
+  assert.equal(clearedSegs[0]?.text, 'Hello brave');
+  assert.equal(clearedSegs[0]?.bold, false);
+  assert.equal(clearedSegs[0]?.fill, '#1e2028');
+  assert.equal(clearedSegs[1]?.text, ' wo');
+  assert.equal(clearedSegs[1]?.italic, true);
+
+  // Clickable word tokens for touch selection
+  const words = extractWordTokens(text);
+  assert.deepEqual(words, [
+    { word: 'Hello', start: 0, end: 5 },
+    { word: 'brave', start: 6, end: 11 },
+    { word: 'world', start: 12, end: 17 },
+  ]);
+});
+
 
 

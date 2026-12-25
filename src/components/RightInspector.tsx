@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignCenterHorizontal,
@@ -16,13 +17,25 @@ import {
   FlipVertical2,
   ImagePlus,
   Italic,
+  RemoveFormatting,
   Trash2,
   Type,
+  Underline,
   Upload,
   X,
 } from 'lucide-react';
 import type { AlignMode } from '../core/geometry';
 import type { BlendMode, BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
+import {
+  applyStyleToRange,
+  clearStyleInRange,
+  DEFAULT_TEXT_FONT,
+  extractWordTokens,
+  getRangeStyleSummary,
+  shiftSpansForTextEdit,
+  stripSpanProp,
+  TEXT_COLOR_SWATCHES,
+} from '../core/richText';
 import {
   BACKGROUND_SWATCHES,
   FONT_CATEGORIES,
@@ -75,6 +88,44 @@ export function RightInspector({
   onQuickAddImage,
   onClearPage,
 }: RightInspectorProps) {
+  const textInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const textSelRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const [textSel, setTextSel] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
+
+  useEffect(() => {
+    textSelRef.current = { start: 0, end: 0 };
+    setTextSel({ start: 0, end: 0 });
+  }, [selectedLayer?.id]);
+
+  const syncTextSel = () => {
+    const el = textInputRef.current;
+    if (!el) return;
+    const next = { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 };
+    if (textSelRef.current.start !== next.start || textSelRef.current.end !== next.end) {
+      textSelRef.current = next;
+      setTextSel(next);
+    }
+  };
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      if (document.activeElement === textInputRef.current) {
+        syncTextSel();
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, []);
+
+  const restoreTextSel = (start: number, end: number) => {
+    window.requestAnimationFrame(() => {
+      const el = textInputRef.current;
+      if (!el) return;
+      el.focus();
+      const max = el.value.length;
+      el.setSelectionRange(Math.min(start, max), Math.min(end, max));
+    });
+  };
 
   return (
     <>
@@ -368,149 +419,415 @@ export function RightInspector({
               </div>
 
               {/* Text Controls */}
-              {selectedLayer.type === 'text' && (
-                <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3.5 space-y-2.5">
-                  <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
-                    Typography
-                  </h3>
-                  <textarea
-                    rows={3}
-                    aria-label="Text content"
-                    value={selectedLayer.text ?? ''}
-                    onChange={(e) => onUpdateLayer(selectedLayer.id, { text: e.target.value })}
-                    className="w-full resize-y rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
-                  />
-                  <div className="space-y-1.5">
-                    <select
-                      aria-label="Typeface"
-                      value={selectedLayer.fontFamily || '"Fraunces", Georgia, serif'}
-                      onChange={(e) =>
-                        onUpdateLayer(selectedLayer.id, { fontFamily: e.target.value })
-                      }
-                      style={{
-                        fontFamily: selectedLayer.fontFamily || '"Fraunces", Georgia, serif',
+              {selectedLayer.type === 'text' && (() => {
+                const rawText = selectedLayer.text ?? '';
+                const wordTokens = extractWordTokens(rawText, 24);
+                const selActive = textSel.end > textSel.start;
+                const defaults = {
+                  fill: selectedLayer.fill || '#1e2028',
+                  bold: Boolean(selectedLayer.bold),
+                  italic: Boolean(selectedLayer.italic),
+                  underline: Boolean(selectedLayer.underline),
+                  fontFamily: selectedLayer.fontFamily || DEFAULT_TEXT_FONT,
+                };
+                const activeStyle = getRangeStyleSummary(
+                  rawText,
+                  selectedLayer.textSpans,
+                  textSel.start,
+                  textSel.end,
+                  defaults,
+                );
+                const hasAnySpans =
+                  Array.isArray(selectedLayer.textSpans) && selectedLayer.textSpans.length > 0;
+                const activeColor = activeStyle.fill.startsWith('#') ? activeStyle.fill : '#1e2028';
+
+                const selectWordRange = (start: number, end: number) => {
+                  textSelRef.current = { start, end };
+                  setTextSel({ start, end });
+                  restoreTextSel(start, end);
+                };
+
+                const applyColor = (hex: string, forceWhole = false) => {
+                  const cur = textSelRef.current;
+                  if (!forceWhole && cur.end > cur.start) {
+                    const nextSpans = applyStyleToRange(
+                      rawText,
+                      selectedLayer.textSpans,
+                      cur.start,
+                      cur.end,
+                      { fill: hex },
+                    );
+                    onUpdateLayer(selectedLayer.id, { textSpans: nextSpans }, true);
+                    restoreTextSel(cur.start, cur.end);
+                  } else {
+                    onUpdateLayer(
+                      selectedLayer.id,
+                      { fill: hex, textSpans: stripSpanProp(selectedLayer.textSpans, 'fill') },
+                      true,
+                    );
+                  }
+                };
+
+                const applyFont = (fontFamily: string, forceWhole = false) => {
+                  const cur = textSelRef.current;
+                  if (!forceWhole && cur.end > cur.start) {
+                    const nextSpans = applyStyleToRange(
+                      rawText,
+                      selectedLayer.textSpans,
+                      cur.start,
+                      cur.end,
+                      { fontFamily },
+                    );
+                    onUpdateLayer(selectedLayer.id, { textSpans: nextSpans }, true);
+                    restoreTextSel(cur.start, cur.end);
+                  } else {
+                    onUpdateLayer(
+                      selectedLayer.id,
+                      {
+                        fontFamily,
+                        textSpans: stripSpanProp(selectedLayer.textSpans, 'fontFamily'),
+                      },
+                      true,
+                    );
+                  }
+                };
+
+                const toggleStyle = (prop: 'bold' | 'italic' | 'underline') => {
+                  const cur = textSelRef.current;
+                  if (cur.end > cur.start) {
+                    const summary = getRangeStyleSummary(
+                      rawText,
+                      selectedLayer.textSpans,
+                      cur.start,
+                      cur.end,
+                      defaults,
+                    );
+                    const nextSpans = applyStyleToRange(
+                      rawText,
+                      selectedLayer.textSpans,
+                      cur.start,
+                      cur.end,
+                      { [prop]: !summary[prop] },
+                    );
+                    onUpdateLayer(selectedLayer.id, { textSpans: nextSpans }, true);
+                    restoreTextSel(cur.start, cur.end);
+                  } else {
+                    onUpdateLayer(selectedLayer.id, { [prop]: !defaults[prop] }, true);
+                  }
+                };
+
+                return (
+                  <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                        Typography
+                      </h3>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          selActive
+                            ? 'bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
+                            : 'bg-neutral-100 dark:bg-white/[0.06] text-neutral-500 dark:text-neutral-400'
+                        }`}
+                      >
+                        {selActive ? `${textSel.end - textSel.start} selected` : 'All text'}
+                      </span>
+                    </div>
+                    <textarea
+                      ref={textInputRef}
+                      rows={3}
+                      aria-label="Text content"
+                      value={rawText}
+                      onSelect={syncTextSel}
+                      onKeyUp={syncTextSel}
+                      onMouseUp={syncTextSel}
+                      onTouchEnd={syncTextSel}
+                      onChange={(e) => {
+                        const nextText = e.target.value;
+                        const shiftedSpans = shiftSpansForTextEdit(
+                          rawText,
+                          nextText,
+                          selectedLayer.textSpans,
+                        );
+                        onUpdateLayer(selectedLayer.id, {
+                          text: nextText,
+                          textSpans: shiftedSpans,
+                        });
+                        textSelRef.current = {
+                          start: e.target.selectionStart ?? nextText.length,
+                          end: e.target.selectionEnd ?? nextText.length,
+                        };
+                        setTextSel(textSelRef.current);
                       }}
-                      className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
-                    >
-                      {FONT_CATEGORIES.map((category) => (
-                        <optgroup key={category} label={category}>
-                          {FONT_OPTIONS.filter((opt) => opt.category === category).map((opt) => (
-                            <option
-                              key={opt.value}
-                              value={opt.value}
-                              style={{ fontFamily: opt.value }}
+                      placeholder="Highlight or tap a word below to style it..."
+                      className="w-full resize-y rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                    />
+
+                    {wordTokens.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {wordTokens.map((tok) => {
+                          const activeWord = textSel.start === tok.start && textSel.end === tok.end;
+                          return (
+                            <button
+                              key={`${tok.start}-${tok.end}`}
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => selectWordRange(tok.start, tok.end)}
+                              className={`rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                                activeWord
+                                  ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
+                                  : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]'
+                              }`}
                             >
-                              {opt.label}
-                            </option>
-                          ))}
-                        </optgroup>
-                      ))}
-                      {uploadedFonts.length > 0 && (
-                        <optgroup label="Imported Fonts">
-                          {uploadedFonts.map((f) => {
-                            const val = `"${f.family}", serif`;
-                            return (
-                              <option key={f.family} value={val} style={{ fontFamily: val }}>
-                                {f.name} (Custom)
-                              </option>
-                            );
-                          })}
-                        </optgroup>
+                              {tok.word}
+                            </button>
+                          );
+                        })}
+                        {selActive && (
+                          <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => selectWordRange(rawText.length, rawText.length)}
+                            className="rounded border border-neutral-200 dark:border-white/10 px-1.5 py-0.5 text-[10px] text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200"
+                          >
+                            All
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Whole / selected text color picker + swatches */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
+                        <span>{selActive ? 'Selected color' : 'Text color'}</span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="color"
+                            aria-label={selActive ? 'Selected text color' : 'Whole text color'}
+                            value={activeColor}
+                            onChange={(e) => applyColor(e.target.value, false)}
+                            className="h-6 w-8 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
+                          />
+                          <span className="font-mono text-[10px] tabular-nums text-neutral-500">
+                            {activeColor}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {TEXT_COLOR_SWATCHES.map((swatch) => (
+                          <button
+                            key={swatch}
+                            type="button"
+                            aria-label={`Set ${selActive ? 'selected' : 'whole'} text color ${swatch}`}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => applyColor(swatch, false)}
+                            style={{ backgroundColor: swatch }}
+                            className={`h-5 w-5 rounded-full border transition-transform hover:scale-110 ${
+                              activeColor.toLowerCase() === swatch.toLowerCase()
+                                ? 'border-[#d9a45b] ring-2 ring-[#d9a45b]/50'
+                                : 'border-neutral-300 dark:border-white/25'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      {(selActive || hasAnySpans) && (
+                        <div className="flex items-center gap-1.5 pt-0.5">
+                          {selActive && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => applyColor(activeColor, true)}
+                              className="flex-1 rounded border border-neutral-200 dark:border-white/10 py-1 text-[10px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+                            >
+                              Color all text
+                            </button>
+                          )}
+                          {hasAnySpans && (
+                            <button
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => {
+                                const cur = textSelRef.current;
+                                if (cur.end > cur.start) {
+                                  onUpdateLayer(
+                                    selectedLayer.id,
+                                    {
+                                      textSpans: clearStyleInRange(
+                                        rawText,
+                                        selectedLayer.textSpans,
+                                        cur.start,
+                                        cur.end,
+                                      ),
+                                    },
+                                    true,
+                                  );
+                                  restoreTextSel(cur.start, cur.end);
+                                } else {
+                                  onUpdateLayer(selectedLayer.id, { textSpans: [] }, true);
+                                }
+                              }}
+                              className="inline-flex flex-1 items-center justify-center gap-1 rounded border border-neutral-200 dark:border-white/10 py-1 text-[10px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-red-400 hover:text-red-500"
+                            >
+                              <RemoveFormatting className="h-3 w-3" />
+                              <span>{selActive ? 'Clear selection' : 'Reset styles'}</span>
+                            </button>
+                          )}
+                        </div>
                       )}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={onTriggerFontUpload}
-                      className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-neutral-300 dark:border-white/15 py-1.5 text-[11px] font-medium text-neutral-700 dark:text-neutral-300 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] transition-colors"
-                    >
-                      <Upload className="h-3 w-3" />
-                      <span>Import custom font (.ttf, .otf, .woff2)</span>
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="block space-y-1">
-                      <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
-                        Size (px)
-                      </span>
-                      <input
-                        type="number"
-                        min={8}
-                        max={140}
-                        value={selectedLayer.fontSize ?? 24}
-                        onChange={(e) =>
-                          onUpdateLayer(selectedLayer.id, { fontSize: Number(e.target.value) })
-                        }
-                        className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#d9a45b] focus:outline-none"
-                      />
-                    </label>
-                    <label className="block space-y-1">
-                      <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
-                        Line height
-                      </span>
-                      <input
-                        type="number"
-                        min={0.8}
-                        max={3}
-                        step={0.05}
-                        value={selectedLayer.lineHeight ?? 1.25}
-                        onChange={(e) =>
-                          onUpdateLayer(selectedLayer.id, { lineHeight: Number(e.target.value) })
-                        }
-                        className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#d9a45b] focus:outline-none"
-                      />
-                    </label>
-                  </div>
-                  <div className="grid grid-cols-5 gap-1">
-                    <button
-                      type="button"
-                      aria-label="Bold"
-                      onClick={() => onUpdateLayer(selectedLayer.id, { bold: !selectedLayer.bold })}
-                      className={`flex h-7 items-center justify-center rounded border ${
-                        selectedLayer.bold
-                          ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
-                          : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
-                      }`}
-                    >
-                      <Bold className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Italic"
-                      onClick={() =>
-                        onUpdateLayer(selectedLayer.id, { italic: !selectedLayer.italic })
-                      }
-                      className={`flex h-7 items-center justify-center rounded border ${
-                        selectedLayer.italic
-                          ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
-                          : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
-                      }`}
-                    >
-                      <Italic className="h-3.5 w-3.5" />
-                    </button>
-                    {(
-                      [
-                        { a: 'left', icon: AlignLeft },
-                        { a: 'center', icon: AlignCenter },
-                        { a: 'right', icon: AlignRight },
-                      ] as const
-                    ).map(({ a, icon: Icon }) => (
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <select
+                        aria-label={selActive ? 'Selected text font' : 'Typeface'}
+                        value={activeStyle.fontFamily}
+                        onChange={(e) => applyFont(e.target.value, false)}
+                        style={{
+                          fontFamily: activeStyle.fontFamily,
+                        }}
+                        className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                      >
+                        {FONT_CATEGORIES.map((category) => (
+                          <optgroup key={category} label={category}>
+                            {FONT_OPTIONS.filter((opt) => opt.category === category).map((opt) => (
+                              <option
+                                key={opt.value}
+                                value={opt.value}
+                                style={{ fontFamily: opt.value }}
+                              >
+                                {opt.label}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                        {uploadedFonts.length > 0 && (
+                          <optgroup label="Imported Fonts">
+                            {uploadedFonts.map((f) => {
+                              const val = `"${f.family}", serif`;
+                              return (
+                                <option key={f.family} value={val} style={{ fontFamily: val }}>
+                                  {f.name} (Custom)
+                                </option>
+                              );
+                            })}
+                          </optgroup>
+                        )}
+                      </select>
+                      {selActive && (
+                        <button
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => applyFont(activeStyle.fontFamily, true)}
+                          className="w-full rounded border border-neutral-200 dark:border-white/10 py-1 text-[10px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+                        >
+                          Apply font to all text
+                        </button>
+                      )}
                       <button
-                        key={a}
                         type="button"
-                        aria-label={`Align text ${a}`}
-                        onClick={() => onUpdateLayer(selectedLayer.id, { align: a })}
+                        onClick={onTriggerFontUpload}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-neutral-300 dark:border-white/15 py-1.5 text-[11px] font-medium text-neutral-700 dark:text-neutral-300 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] transition-colors"
+                      >
+                        <Upload className="h-3 w-3" />
+                        <span>Import custom font (.ttf, .otf, .woff2)</span>
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="block space-y-1">
+                        <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                          Size (px)
+                        </span>
+                        <input
+                          type="number"
+                          min={8}
+                          max={140}
+                          value={selectedLayer.fontSize ?? 24}
+                          onChange={(e) =>
+                            onUpdateLayer(selectedLayer.id, { fontSize: Number(e.target.value) })
+                          }
+                          className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#d9a45b] focus:outline-none"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[10px] text-neutral-500 dark:text-neutral-400">
+                          Line height
+                        </span>
+                        <input
+                          type="number"
+                          min={0.8}
+                          max={3}
+                          step={0.05}
+                          value={selectedLayer.lineHeight ?? 1.25}
+                          onChange={(e) =>
+                            onUpdateLayer(selectedLayer.id, { lineHeight: Number(e.target.value) })
+                          }
+                          className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 font-mono text-xs tabular-nums focus:border-[#d9a45b] focus:outline-none"
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-6 gap-1">
+                      <button
+                        type="button"
+                        aria-label={selActive ? 'Bold selection' : 'Bold'}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => toggleStyle('bold')}
                         className={`flex h-7 items-center justify-center rounded border ${
-                          (selectedLayer.align || 'left') === a
+                          activeStyle.bold
                             ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
                             : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
                         }`}
                       >
-                        <Icon className="h-3.5 w-3.5" />
+                        <Bold className="h-3.5 w-3.5" />
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        aria-label={selActive ? 'Italic selection' : 'Italic'}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => toggleStyle('italic')}
+                        className={`flex h-7 items-center justify-center rounded border ${
+                          activeStyle.italic
+                            ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                            : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+                        }`}
+                      >
+                        <Italic className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={selActive ? 'Underline selection' : 'Underline'}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => toggleStyle('underline')}
+                        className={`flex h-7 items-center justify-center rounded border ${
+                          activeStyle.underline
+                            ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                            : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+                        }`}
+                      >
+                        <Underline className="h-3.5 w-3.5" />
+                      </button>
+                      {(
+                        [
+                          { a: 'left', icon: AlignLeft },
+                          { a: 'center', icon: AlignCenter },
+                          { a: 'right', icon: AlignRight },
+                        ] as const
+                      ).map(({ a, icon: Icon }) => (
+                        <button
+                          key={a}
+                          type="button"
+                          aria-label={`Align text ${a}`}
+                          onClick={() => onUpdateLayer(selectedLayer.id, { align: a })}
+                          className={`flex h-7 items-center justify-center rounded border ${
+                            (selectedLayer.align || 'left') === a
+                              ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                              : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5" />
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Image Controls */}
               {selectedLayer.type === 'image' && (
