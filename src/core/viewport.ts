@@ -85,3 +85,20 @@ export function computeFitPageWidth(
   const maxH = Math.max(140, containerHeight - paddingY * 2);
   return Math.round(Math.min(maxW, maxH * safeAspect, 720));
 }
+
+export const MIN_ZOOM = 35;
+export const MAX_ZOOM = 250;
+
+/** Clamp a pinch-to-zoom gesture ratio smoothly between MIN_ZOOM and MAX_ZOOM. */
+export function computePinchZoom(
+  initialZoom: number,
+  initialDistance: number,
+  currentDistance: number,
+  min = MIN_ZOOM,
+  max = MAX_ZOOM,
+): number {
+  if (!Number.isFinite(initialDistance) || initialDistance <= 0) return initialZoom;
+  if (!Number.isFinite(currentDistance) || currentDistance <= 0) return initialZoom;
+  const raw = Math.round(initialZoom * (currentDistance / initialDistance));
+  return Math.max(min, Math.min(max, raw));
+}

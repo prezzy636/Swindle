@@ -142,6 +142,81 @@ export function resizeLayerWithContent({
   return result;
 }
 
+export interface PinchScaleLayerInput {
+  orig: LayerTransform;
+  initialDistance: number;
+  currentDistance: number;
+  layerType: Layer['type'];
+  origFontSize?: number;
+  minSize?: number;
+  maxScale?: number;
+}
+
+export interface PinchScaleLayerResult extends LayerTransform {
+  fontSize?: number;
+  scale: number;
+}
+
+/**
+ * Proportionally scale any layer around its center point from a two-finger pinch gesture.
+ * Keeps center coordinates fixed, clamps size/scale safely, and scales fontSize for text layers.
+ */
+export function scaleLayerFromCenter({
+  orig,
+  initialDistance,
+  currentDistance,
+  layerType,
+  origFontSize,
+  minSize = 3,
+  maxScale = 5,
+}: PinchScaleLayerInput): PinchScaleLayerResult {
+  if (
+    !Number.isFinite(initialDistance) ||
+    initialDistance <= 0 ||
+    !Number.isFinite(currentDistance) ||
+    currentDistance <= 0 ||
+    orig.w <= 0 ||
+    orig.h <= 0
+  ) {
+    return {
+      ...orig,
+      ...(layerType === 'text' && origFontSize !== undefined ? { fontSize: origFontSize } : {}),
+      scale: 1,
+    };
+  }
+
+  const rawScale = currentDistance / initialDistance;
+  const minScale = Math.max(minSize / orig.w, minSize / orig.h);
+  const hardMaxScale = Math.min(maxScale, Math.max(1, 200 / orig.w, 200 / orig.h));
+  const safeScale = clamp(rawScale, minScale, Math.max(minScale, hardMaxScale));
+
+  const cx = orig.x + orig.w / 2;
+  const cy = orig.y + orig.h / 2;
+  const nextW = round1(orig.w * safeScale);
+  const nextH = round1(orig.h * safeScale);
+  const nextX = round1(cx - nextW / 2);
+  const nextY = round1(cy - nextH / 2);
+
+  if (layerType === 'text' && origFontSize !== undefined) {
+    return {
+      x: nextX,
+      y: nextY,
+      w: nextW,
+      h: nextH,
+      fontSize: round1(clamp(origFontSize * safeScale, 8, 160)),
+      scale: Number(safeScale.toFixed(3)),
+    };
+  }
+
+  return {
+    x: nextX,
+    y: nextY,
+    w: nextW,
+    h: nextH,
+    scale: Number(safeScale.toFixed(3)),
+  };
+}
+
 /** Bring a layer fully inside the 0..100% page bounds. */
 export function snapToPage(layer: LayerTransform): LayerTransform {
   const w = round1(clamp(layer.w, MIN_SIZE, 100));

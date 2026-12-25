@@ -8,6 +8,7 @@ import {
   moveLayer,
   resizeLayer,
   resizeLayerWithContent,
+  scaleLayerFromCenter,
   snapToGrid,
   snapToPage,
 } from './geometry';
@@ -19,8 +20,26 @@ import {
   FONT_OPTIONS,
   TEMPLATE_SPECS,
 } from './templates';
-import { computeFitPageWidth, computeLayoutProfile } from './viewport';
-import { buildPdfFromJpegs } from './pdf';
+import {
+  computeFitPageWidth,
+  computeLayoutProfile,
+  computePinchZoom,
+  MAX_ZOOM,
+  MIN_ZOOM,
+} from './viewport';
+import {
+  buildPdfFromJpegs,
+  encodePdfWinAnsiString,
+  extractPdfTextRuns,
+} from './pdf';
+import {
+  createEmptyHistory,
+  pushHistorySnapshot,
+  stepRedo,
+  stepUndo,
+} from './history';
+import { sanitizeSvgMarkup, svgMarkupToDataUrl } from './svgSanitize';
+import { buildPageSvgMarkup, normalizeImageExtension } from './export';
 import {
   buildLayerTransform,
   computeObjectFitRect,
@@ -234,6 +253,55 @@ test('resizeLayerWithContent scales text fontSize and locks image aspect ratio o
   assert.equal(imgScaled.h, 45);
 });
 
+test('scaleLayerFromCenter scales any layer around its center, adjusts text fontSize, and clamps bounds safely', () => {
+  // Scaling a text layer 2x keeps center (50, 40) fixed and doubles fontSize
+  const textUp = scaleLayerFromCenter({
+    orig: { x: 30, y: 30, w: 40, h: 20 },
+    initialDistance: 100,
+    currentDistance: 200,
+    layerType: 'text',
+    origFontSize: 20,
+  });
+  assert.equal(textUp.w, 80);
+  assert.equal(textUp.h, 40);
+  assert.equal(textUp.x, 10);
+  assert.equal(textUp.y, 20);
+  assert.equal(textUp.fontSize, 40);
+  assert.equal(textUp.scale, 2);
+
+  // Scaling an image/SVG layer down clamps to minSize while keeping center fixed
+  const svgDown = scaleLayerFromCenter({
+    orig: { x: 20, y: 20, w: 40, h: 20 },
+    initialDistance: 200,
+    currentDistance: 5,
+    layerType: 'image',
+    minSize: 3,
+  });
+  assert.equal(svgDown.h, 3);
+  assert.equal(svgDown.w, 6);
+  assert.equal(svgDown.x + svgDown.w / 2, 40);
+  assert.equal(svgDown.y + svgDown.h / 2, 30);
+  assert.equal(svgDown.fontSize, undefined);
+
+  // Clamps text fontSize at 160px max and guards invalid pinch distances
+  const textHuge = scaleLayerFromCenter({
+    orig: { x: 10, y: 10, w: 40, h: 20 },
+    initialDistance: 50,
+    currentDistance: 500,
+    layerType: 'text',
+    origFontSize: 80,
+  });
+  assert.equal(textHuge.fontSize, 160);
+
+  const badDist = scaleLayerFromCenter({
+    orig: { x: 10, y: 15, w: 40, h: 20 },
+    initialDistance: 0,
+    currentDistance: 100,
+    layerType: 'shape',
+  });
+  assert.deepEqual(badDist, { x: 10, y: 15, w: 40, h: 20, scale: 1 });
+});
+
 test('FONT_OPTIONS provides a rich categorized list of unique book fonts', () => {
   assert.ok(FONT_OPTIONS.length >= 20);
   const uniqueValues = new Set(FONT_OPTIONS.map((f) => f.value));
@@ -356,10 +424,39 @@ test('richText spans support overlapping selection styles, font overrides, clear
   ]);
 });
 
-test('buildPdfFromJpegs outputs valid PDF 1.4 binary with accurate multi-page xref table', () => {
+test('buildPdfFromJpegs outputs valid PDF 1.4 binary with selectable text layer and accurate multi-page xref table', () => {
   const dummyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  const book = createStarterBook();
+  book.pages[0].layers.push({
+    id: 'rot-text',
+    type: 'text',
+    name: 'Caption',
+    x: 10,
+    y: 70,
+    w: 50,
+    h: 12,
+    text: 'Hello (PDF) — “world”…',
+    fontSize: 16,
+    rotate: 15,
+    align: 'center',
+  });
+  const textRunsPage1 = extractPdfTextRuns(book.pages[0], 612, 792);
+  assert.ok(textRunsPage1.length >= 2);
+  const rotatedRun = textRunsPage1.find((r) => r.text.includes('Hello (PDF)'));
+  assert.ok(rotatedRun);
+  assert.equal(rotatedRun.rotateDeg, 15);
+
+  assert.equal(encodePdfWinAnsiString('“A” (B) \\ C — …'), '"A" \\(B\\) \\\\ C - ...');
+
   const pdf = buildPdfFromJpegs([
-    { jpegBytes: dummyJpeg, pixelWidth: 850, pixelHeight: 1100, pageWidthPt: 612, pageHeightPt: 792 },
+    {
+      jpegBytes: dummyJpeg,
+      pixelWidth: 850,
+      pixelHeight: 1100,
+      pageWidthPt: 612,
+      pageHeightPt: 792,
+      textRuns: textRunsPage1,
+    },
     { jpegBytes: dummyJpeg, pixelWidth: 850, pixelHeight: 1100, pageWidthPt: 612, pageHeightPt: 792 },
   ]);
   const text = new TextDecoder('latin1').decode(pdf);
@@ -367,12 +464,18 @@ test('buildPdfFromJpegs outputs valid PDF 1.4 binary with accurate multi-page xr
   assert.ok(text.includes('/Count 2'));
   assert.ok(text.includes('/MediaBox [0 0 612 792]'));
   assert.ok(text.includes('/Filter /DCTDecode'));
+  assert.ok(text.includes('/BaseFont /Helvetica'));
+  assert.ok(text.includes('/Font << /F1 3 0 R >>'));
+  assert.ok(text.includes('3 Tr\n'));
+  assert.ok(text.includes('(Hello \\(PDF\\) - "world"...) Tj'));
+  // 15 deg CW CSS rotation becomes -15 deg CCW PDF rotation (sin(-15deg) = -0.25882)
+  assert.ok(text.includes('-0.25882 0.25882'));
   assert.ok(text.endsWith('%%EOF\n'));
 
   // Verify xref points exactly to the start of object 1 ("1 0 obj")
   const match = text.match(/xref\n0 (\d+)\n0000000000 65535 f \n(\d{10}) 00000 n /);
   assert.ok(match);
-  assert.equal(Number(match[1]), 9); // 2 root + 2 pages * 3 objects + 1 free entry
+  assert.equal(Number(match[1]), 10); // 2 root + 1 shared font + 2 pages * 3 objects + 1 free entry
   const obj1Offset = Number(match[2]);
   assert.equal(text.slice(obj1Offset, obj1Offset + 7), '1 0 obj');
 
@@ -381,6 +484,90 @@ test('buildPdfFromJpegs outputs valid PDF 1.4 binary with accurate multi-page xr
   assert.ok(sxMatch);
   const xrefOffset = Number(sxMatch[1]);
   assert.equal(text.slice(xrefOffset, xrefOffset + 4), 'xref');
+});
+
+test('computePinchZoom scales smoothly, clamps bounds, and ignores invalid distances', () => {
+  assert.equal(computePinchZoom(100, 100, 200), 200);
+  assert.equal(computePinchZoom(100, 100, 50), 50);
+  assert.equal(computePinchZoom(100, 100, 500), MAX_ZOOM);
+  assert.equal(computePinchZoom(100, 100, 10), MIN_ZOOM);
+  assert.equal(computePinchZoom(120, 0, 100), 120);
+  assert.equal(computePinchZoom(120, 100, -5), 120);
+  assert.equal(computePinchZoom(120, NaN, 100), 120);
+});
+
+test('history shares image references without cloning and coalesces rapid edits into one undo step', () => {
+  const bigPhoto = 'data:image/jpeg;base64,' + 'A'.repeat(2048);
+  const book = createStarterBook();
+  book.pages[0].layers.push({
+    id: 'photo-1',
+    type: 'image',
+    name: 'Photo',
+    x: 0,
+    y: 0,
+    w: 50,
+    h: 50,
+    src: bigPhoto,
+  });
+
+  let state = createEmptyHistory();
+  state = pushHistorySnapshot(state, book, { coalesceKey: 'layer:t1:text', now: 1000 });
+  const edited1 = {
+    ...book,
+    pages: book.pages.map((p, i) =>
+      i === 0 ? { ...p, layers: p.layers.map((l) => (l.id === 'photo-1' ? l : { ...l, text: 'A' })) } : p,
+    ),
+  };
+  // Same coalesceKey within 700ms reuses existing snapshot instead of duplicating history
+  state = pushHistorySnapshot(state, edited1, { coalesceKey: 'layer:t1:text', now: 1200 });
+  assert.equal(state.past.length, 1);
+
+  const pastPhoto = state.past[0].pages[0].layers.find((l) => l.id === 'photo-1');
+  assert.equal(Object.is(pastPhoto?.src, bigPhoto), true);
+
+  // Different field or after window creates a second snapshot
+  state = pushHistorySnapshot(state, edited1, { coalesceKey: 'layer:t1:text', now: 2500 });
+  assert.equal(state.past.length, 2);
+
+  // Undo and redo round-trip cleanly
+  const undone = stepUndo(state, edited1);
+  assert.ok(undone);
+  assert.equal(undone.state.future.length, 1);
+  const redone = stepRedo(undone.state, undone.book);
+  assert.ok(redone);
+  assert.equal(redone.state.past.length, 2);
+});
+
+test('SVG sanitizer strips scripts/handlers and buildPageSvgMarkup + normalizeImageExtension work cleanly', () => {
+  const dirty =
+    '<svg viewBox="0 0 10 10" onload="alert(1)"><script>evil()</script><foreignObject><b>x</b></foreignObject><a href="javascript:alert(2)"><rect width="10" height="10" fill="red" onclick="boom()"/></a></svg>';
+  const clean = sanitizeSvgMarkup(dirty);
+  assert.ok(clean.includes('xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(!/script/i.test(clean));
+  assert.ok(!/foreignObject/i.test(clean));
+  assert.ok(!/onload|onclick|javascript:/i.test(clean));
+  assert.ok(clean.includes('fill="red"'));
+
+  const dataUrl = svgMarkupToDataUrl(dirty);
+  assert.ok(dataUrl.startsWith('data:image/svg+xml;base64,'));
+  assert.throws(() => sanitizeSvgMarkup('<div>not an svg</div>'));
+
+  assert.deepEqual(normalizeImageExtension('svg+xml'), { ext: 'svg', mime: 'image/svg+xml' });
+  assert.deepEqual(normalizeImageExtension('jpeg'), { ext: 'jpg', mime: 'image/jpeg' });
+  assert.deepEqual(normalizeImageExtension('webp'), { ext: 'webp', mime: 'image/webp' });
+
+  const book = createStarterBook();
+  book.pages[0].layers.push(
+    { id: 'sh1', type: 'shape', name: 'Star', shape: 'star', x: 10, y: 10, w: 20, h: 20, fill: '#d9a45b' },
+    { id: 'pn1', type: 'panel', name: 'Panel', x: 5, y: 5, w: 40, h: 20, fill: '#fff', stroke: '#000', strokeWidth: 2 },
+    { id: 'dr1', type: 'drawing', name: 'Brush', x: 0, y: 0, w: 30, h: 30, path: 'M 0 0 L 50 50', fill: '#111', strokeWidth: 3 },
+  );
+  const svgOut = buildPageSvgMarkup(book.pages[0], book);
+  assert.ok(svgOut.startsWith('<?xml version="1.0"'));
+  assert.ok(svgOut.includes('<svg xmlns="http://www.w3.org/2000/svg"'));
+  assert.ok(svgOut.includes('<text '));
+  assert.ok(svgOut.includes('M 0 0 L 50 50'));
+  assert.ok(svgOut.includes('stroke="#000"'));
 });
 
 

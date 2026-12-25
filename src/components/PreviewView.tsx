@@ -1,13 +1,15 @@
-import { useEffect, useState } from 'react';
-import { BookOpen, ChevronLeft, ChevronRight, FileText, Printer } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { BookOpen, ChevronLeft, ChevronRight, FileDown, FileText } from 'lucide-react';
+import { exportBookAsPdf } from '../core/export';
 import type { BookDocument, BookPage } from '../core/model';
 import { buildLayerVisualStyle } from '../core/renderStyle';
+import { computePinchZoom, MAX_ZOOM, MIN_ZOOM } from '../core/viewport';
 import { LayerContent } from './LayerContent';
 
 interface PreviewViewProps {
   book: BookDocument;
   initialPageIndex: number;
-  onPrint: () => void;
+  onNotify: (msg: string) => void;
   onBackToStudio: () => void;
 }
 
@@ -51,12 +53,136 @@ function RenderedPage({
   );
 }
 
-export function PreviewView({ book, initialPageIndex, onPrint, onBackToStudio }: PreviewViewProps) {
+export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }: PreviewViewProps) {
   const [index, setIndex] = useState(initialPageIndex);
   const [spread, setSpread] = useState(true);
+  const [zoom, setZoom] = useState(100);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfLabel, setPdfLabel] = useState('Export PDF');
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const zoomRef = useRef(zoom);
+  const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
+  const pinchRafRef = useRef<number | null>(null);
+  const pendingZoomRef = useRef<number | null>(null);
+  zoomRef.current = zoom;
 
   const step = spread && index > 0 ? 2 : 1;
   const maxIndex = Math.max(0, book.pages.length - 1);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+
+    const flushZoom = () => {
+      pinchRafRef.current = null;
+      if (pendingZoomRef.current !== null) {
+        const target = pendingZoomRef.current;
+        pendingZoomRef.current = null;
+        if (target !== zoomRef.current) {
+          zoomRef.current = target;
+          setZoom(target);
+        }
+      }
+    };
+
+    const scheduleZoom = (nextZoom: number) => {
+      pendingZoomRef.current = nextZoom;
+      if (pinchRafRef.current === null) {
+        pinchRafRef.current = window.requestAnimationFrame(flushZoom);
+      }
+    };
+
+    const getTouchDist = (touches: TouchList) =>
+      Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        const startDist = getTouchDist(e.touches);
+        if (startDist > 0) {
+          pinchRef.current = { startDist, startZoom: zoomRef.current };
+        }
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && pinchRef.current) {
+        e.preventDefault();
+        scheduleZoom(
+          computePinchZoom(
+            pinchRef.current.startZoom,
+            pinchRef.current.startDist,
+            getTouchDist(e.touches),
+          ),
+        );
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        if (pinchRafRef.current !== null) {
+          window.cancelAnimationFrame(pinchRafRef.current);
+          flushZoom();
+        }
+        pinchRef.current = null;
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0025);
+      let nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoomRef.current * factor)));
+      if (nextZoom === zoomRef.current && Math.abs(e.deltaY) >= 2) {
+        nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomRef.current + (e.deltaY < 0 ? 1 : -1)));
+      }
+      scheduleZoom(nextZoom);
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    el.addEventListener('wheel', onWheel, { passive: false });
+
+    return () => {
+      if (pinchRafRef.current !== null) {
+        window.cancelAnimationFrame(pinchRafRef.current);
+        pinchRafRef.current = null;
+      }
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+      el.removeEventListener('wheel', onWheel);
+    };
+  }, []);
+
+  const handleExportPdf = async () => {
+    if (pdfBusy) return;
+    setPdfBusy(true);
+    setPdfLabel(`Page 1/${book.pages.length}...`);
+    try {
+      const res = await exportBookAsPdf(book, (cur, total) => {
+        setPdfLabel(`Page ${cur}/${total}...`);
+      });
+      if (res.save.mode === 'share') {
+        onNotify(
+          res.save.location
+            ? `Saved ${res.filename} (${res.save.location}) and opened Save / Share.`
+            : `Choose where to save ${res.filename} in Save / Share.`,
+        );
+      } else if (res.save.mode === 'documents' && res.save.location) {
+        onNotify(`Saved ${res.filename} to ${res.save.location}.`);
+      } else {
+        onNotify(`Downloaded ${res.filename}.`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'PDF export failed.');
+    } finally {
+      setPdfBusy(false);
+      setPdfLabel('Export PDF');
+    }
+  };
 
   const goPrev = () => {
     setIndex((prev) => {
@@ -88,7 +214,8 @@ export function PreviewView({ book, initialPageIndex, onPrint, onBackToStudio }:
 
   const leftPage = book.pages[index];
   const rightPage = spread && index > 0 ? book.pages[index + 1] : undefined;
-  const pageWidth = spread && rightPage ? 420 : 520;
+  const baseWidth = spread && rightPage ? 420 : 520;
+  const pageWidth = Math.round(baseWidth * (zoom / 100));
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden bg-[#1a1d26] text-[#f2f0ec]">
@@ -103,6 +230,15 @@ export function PreviewView({ book, initialPageIndex, onPrint, onBackToStudio }:
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {zoom !== 100 && (
+            <button
+              type="button"
+              onClick={() => setZoom(100)}
+              className="rounded border border-white/15 px-2 py-1 font-mono text-[11px] tabular-nums text-[#e5b874] hover:border-[#d9a45b]"
+            >
+              {zoom}%
+            </button>
+          )}
           <div className="hidden sm:flex items-center gap-0.5 rounded-md bg-white/[0.06] p-0.5">
             <button
               type="button"
@@ -127,17 +263,22 @@ export function PreviewView({ book, initialPageIndex, onPrint, onBackToStudio }:
           </div>
           <button
             type="button"
-            onClick={onPrint}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/15 px-3 text-xs font-medium hover:border-[#d9a45b] hover:text-[#d9a45b] transition-colors whitespace-nowrap"
+            disabled={pdfBusy}
+            onClick={handleExportPdf}
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/15 px-3 text-xs font-medium hover:border-[#d9a45b] hover:text-[#d9a45b] disabled:opacity-50 transition-colors whitespace-nowrap"
           >
-            <Printer className="h-3.5 w-3.5" />
-            <span>Print / PDF</span>
+            <FileDown className="h-3.5 w-3.5" />
+            <span>{pdfLabel}</span>
           </button>
         </div>
       </div>
 
       {/* Book pages */}
-      <div className="relative flex flex-1 items-center justify-center overflow-auto p-6 sm:p-10">
+      <div
+        ref={stageRef}
+        style={{ touchAction: 'pan-x pan-y' }}
+        className="relative flex flex-1 items-center justify-center overflow-auto p-6 sm:p-10"
+      >
         <button
           type="button"
           onClick={goPrev}

@@ -48,6 +48,7 @@ interface LeftSidebarProps {
   onAddPanel: () => void;
   onStartDraw: () => void;
   onTriggerImageUpload: () => void;
+  onTriggerSvgUpload: () => void;
   onTriggerFontUpload: () => void;
   onInsertAsset: (asset: StarterAsset) => void;
   onSelectLayer: (id: string) => void;
@@ -93,6 +94,7 @@ export function LeftSidebar({
   onAddPanel,
   onStartDraw,
   onTriggerImageUpload,
+  onTriggerSvgUpload,
   onTriggerFontUpload,
   onInsertAsset,
   onSelectLayer,
@@ -245,14 +247,24 @@ export function LeftSidebar({
                     </span>
                   </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={onAddPanel}
-                  className="flex w-full items-center gap-2 rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-neutral-50/70 dark:bg-white/[0.03] px-3 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] transition-colors"
-                >
-                  <Shapes className="h-4 w-4 text-[#d9a45b]" />
-                  <span>Comic / layout panel</span>
-                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={onTriggerSvgUpload}
+                    className="flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-neutral-50/70 dark:bg-white/[0.03] px-3 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] transition-colors"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-[#d9a45b] shrink-0" />
+                    <span className="truncate">Import SVG</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onAddPanel}
+                    className="flex items-center gap-2 rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-neutral-50/70 dark:bg-white/[0.03] px-3 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] transition-colors"
+                  >
+                    <Shapes className="h-3.5 w-3.5 text-[#d9a45b] shrink-0" />
+                    <span className="truncate">Comic panel</span>
+                  </button>
+                </div>
               </div>
 
               <div className="space-y-2">

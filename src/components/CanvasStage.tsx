@@ -21,12 +21,16 @@ import {
   isCornerHandle,
   moveLayer,
   resizeLayerWithContent,
+  scaleLayerFromCenter,
   snapToGrid,
   type ResizeHandle,
 } from '../core/geometry';
 import type { BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
 import {
   computeFitPageWidth,
+  computePinchZoom,
+  MAX_ZOOM,
+  MIN_ZOOM,
   type LayoutPreference,
   type LayoutProfile,
 } from '../core/viewport';
@@ -176,19 +180,37 @@ export function CanvasStage({
   const rafRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const guidesRef = useRef({ v: false, h: false });
+  const zoomRef = useRef(zoom);
+  const onZoomChangeRef = useRef(onZoomChange);
+  const onBeginInteractionRef = useRef(onBeginInteraction);
+  const onUpdateLayerRef = useRef(onUpdateLayer);
+  const drawModeRef = useRef(drawMode);
+  const editingTextIdRef = useRef(editingTextId);
+  const canvasWidthRef = useRef(560);
+  const activeSelectedLayerRef = useRef<Layer | null>(null);
+  const pinchHudRef = useRef<HTMLDivElement | null>(null);
+
+  type PinchGesture =
+    | { mode: 'canvas'; startDist: number; startZoom: number }
+    | {
+        mode: 'layer';
+        startDist: number;
+        layer: Layer;
+        startTextScale: number;
+        pendingPatch: Partial<Layer> | null;
+        changed: boolean;
+      };
+
+  const pinchRef = useRef<PinchGesture | null>(null);
+  const pinchRafRef = useRef<number | null>(null);
+  const pendingZoomRef = useRef<number | null>(null);
+  const pendingPinchDistRef = useRef<number | null>(null);
+
   const [canvasWidth, setCanvasWidth] = useState(560);
   const [interaction, setInteraction] = useState<InteractionState | null>(null);
+  const [pinchActiveLabel, setPinchActiveLabel] = useState<string | null>(null);
   const [guides, setGuides] = useState({ v: false, h: false });
   const [drawPoints, setDrawPoints] = useState<Array<[number, number]>>([]);
-
-  useEffect(() => {
-    return () => {
-      if (longPressTimerRef.current !== null) {
-        window.clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
-    };
-  }, []);
 
   const page: BookPage = book.pages[pageIndex] || book.pages[0];
   const aspect = (book.pageSize.width || 8.5) / (book.pageSize.height || 11);
@@ -196,6 +218,231 @@ export function CanvasStage({
     editingTextId
       ? page.layers.find((l) => l.id === editingTextId && l.type === 'text') || null
       : null;
+  const activeSelectedLayer =
+    selectedId
+      ? page.layers.find((l) => l.id === selectedId && l.visible !== false && !l.locked) || null
+      : null;
+
+  zoomRef.current = zoom;
+  onZoomChangeRef.current = onZoomChange;
+  onBeginInteractionRef.current = onBeginInteraction;
+  onUpdateLayerRef.current = onUpdateLayer;
+  drawModeRef.current = drawMode;
+  editingTextIdRef.current = editingTextId;
+  canvasWidthRef.current = canvasWidth;
+  activeSelectedLayerRef.current = activeSelectedLayer;
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      if (pinchRafRef.current !== null) {
+        window.cancelAnimationFrame(pinchRafRef.current);
+        pinchRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Two-finger pinch gesture:
+  // - When an unlocked layer is selected → proportionally scale that layer from its center (text, image, SVG, shapes, 3D solids, panels, drawings).
+  // - When no layer is selected (or locked) → zoom the canvas view (35%-250%).
+  // - Ctrl/Meta + wheel always zooms the canvas on desktop trackpads.
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+
+    const getLayerEl = (id: string) =>
+      canvasRef.current?.querySelector(`[data-layer-id="${id}"]`) as HTMLElement | null;
+    const getOverlayEl = () =>
+      canvasRef.current?.querySelector('[data-selection-overlay]') as HTMLElement | null;
+
+    const applyLayerFrame = (gesture: Extract<PinchGesture, { mode: 'layer' }>, currentDist: number) => {
+      const next = scaleLayerFromCenter({
+        orig: {
+          x: gesture.layer.x,
+          y: gesture.layer.y,
+          w: gesture.layer.w,
+          h: gesture.layer.h,
+        },
+        initialDistance: gesture.startDist,
+        currentDistance: currentDist,
+        layerType: gesture.layer.type,
+        origFontSize: gesture.layer.type === 'text' ? gesture.layer.fontSize ?? 24 : undefined,
+        minSize: 3,
+        maxScale: 5,
+      });
+
+      const layerEl = getLayerEl(gesture.layer.id);
+      if (layerEl) {
+        layerEl.style.left = `${next.x}%`;
+        layerEl.style.top = `${next.y}%`;
+        layerEl.style.width = `${next.w}%`;
+        layerEl.style.height = `${next.h}%`;
+        if (next.fontSize !== undefined) {
+          const textInner = layerEl.querySelector('[data-layer-text]') as HTMLElement | null;
+          if (textInner) {
+            textInner.style.fontSize = `${Math.max(2, next.fontSize * gesture.startTextScale)}px`;
+          }
+        }
+      }
+      const overlayEl = getOverlayEl();
+      if (overlayEl) {
+        overlayEl.style.left = `${next.x}%`;
+        overlayEl.style.top = `${next.y}%`;
+        overlayEl.style.width = `${next.w}%`;
+        overlayEl.style.height = `${next.h}%`;
+      }
+
+      const patch: Partial<Layer> = { x: next.x, y: next.y, w: next.w, h: next.h };
+      if (next.fontSize !== undefined) patch.fontSize = next.fontSize;
+      gesture.pendingPatch = patch;
+      gesture.changed =
+        Math.abs(next.x - gesture.layer.x) > 0.05 ||
+        Math.abs(next.y - gesture.layer.y) > 0.05 ||
+        Math.abs(next.w - gesture.layer.w) > 0.05 ||
+        Math.abs(next.h - gesture.layer.h) > 0.05 ||
+        (next.fontSize !== undefined &&
+          Math.abs(next.fontSize - (gesture.layer.fontSize ?? 24)) >= 0.2);
+
+      const label =
+        next.fontSize !== undefined
+          ? `Scale ${next.scale.toFixed(2)}× · ${Math.round(next.w)}% × ${Math.round(next.h)}% · ${Math.round(next.fontSize)}px`
+          : `Scale ${next.scale.toFixed(2)}× · ${Math.round(next.w)}% × ${Math.round(next.h)}%`;
+      if (pinchHudRef.current) {
+        pinchHudRef.current.textContent = label;
+      }
+    };
+
+    const flushPinch = () => {
+      pinchRafRef.current = null;
+      const active = pinchRef.current;
+      if (active?.mode === 'layer' && pendingPinchDistRef.current !== null) {
+        const dist = pendingPinchDistRef.current;
+        pendingPinchDistRef.current = null;
+        applyLayerFrame(active, dist);
+        return;
+      }
+      if (pendingZoomRef.current !== null) {
+        const target = pendingZoomRef.current;
+        pendingZoomRef.current = null;
+        if (target !== zoomRef.current) {
+          zoomRef.current = target;
+          onZoomChangeRef.current(target);
+        }
+      }
+    };
+
+    const scheduleZoom = (nextZoom: number) => {
+      pendingZoomRef.current = nextZoom;
+      if (pinchRafRef.current === null) {
+        pinchRafRef.current = window.requestAnimationFrame(flushPinch);
+      }
+    };
+
+    const getTouchDist = (touches: TouchList) => {
+      const t0 = touches[0];
+      const t1 = touches[1];
+      return Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        // Cancel any single-finger drag, resize, or long-press edit trigger immediately
+        if (longPressTimerRef.current !== null) {
+          window.clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+        pendingPatchRef.current = null;
+        setInteraction(null);
+        setDrawPoints([]);
+
+        const startDist = getTouchDist(e.touches);
+        if (startDist <= 0) return;
+
+        const targetLayer = activeSelectedLayerRef.current;
+        if (targetLayer && !drawModeRef.current && !editingTextIdRef.current && !targetLayer.locked && targetLayer.visible !== false) {
+          const startTextScale = (canvasWidthRef.current * (zoomRef.current / 100)) / 620;
+          pinchRef.current = {
+            mode: 'layer',
+            startDist,
+            layer: targetLayer,
+            startTextScale,
+            pendingPatch: null,
+            changed: false,
+          };
+          setPinchActiveLabel(
+            targetLayer.type === 'text'
+              ? `Scale 1.00× · ${Math.round(targetLayer.w)}% × ${Math.round(targetLayer.h)}% · ${Math.round(targetLayer.fontSize ?? 24)}px`
+              : `Scale 1.00× · ${Math.round(targetLayer.w)}% × ${Math.round(targetLayer.h)}%`,
+          );
+        } else {
+          pinchRef.current = { mode: 'canvas', startDist, startZoom: zoomRef.current };
+          setPinchActiveLabel(null);
+        }
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const active = pinchRef.current;
+      if (e.touches.length === 2 && active) {
+        e.preventDefault();
+        const currentDist = getTouchDist(e.touches);
+        if (active.mode === 'layer') {
+          pendingPinchDistRef.current = currentDist;
+          if (pinchRafRef.current === null) {
+            pinchRafRef.current = window.requestAnimationFrame(flushPinch);
+          }
+        } else {
+          const nextZoom = computePinchZoom(active.startZoom, active.startDist, currentDist);
+          scheduleZoom(nextZoom);
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) {
+        if (pinchRafRef.current !== null) {
+          window.cancelAnimationFrame(pinchRafRef.current);
+          flushPinch();
+        }
+        const active = pinchRef.current;
+        pinchRef.current = null;
+        pendingPinchDistRef.current = null;
+        setPinchActiveLabel(null);
+        if (active?.mode === 'layer' && active.changed && active.pendingPatch) {
+          onBeginInteractionRef.current();
+          onUpdateLayerRef.current(active.layer.id, active.pendingPatch, false);
+        }
+      }
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0025);
+      let nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoomRef.current * factor)));
+      if (nextZoom === zoomRef.current && Math.abs(e.deltaY) >= 2) {
+        nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomRef.current + (e.deltaY < 0 ? 1 : -1)));
+      }
+      scheduleZoom(nextZoom);
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    el.addEventListener('wheel', onWheel, { passive: false });
+
+    return () => {
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+      el.removeEventListener('wheel', onWheel);
+    };
+  }, []);
 
   // Measure available stage area and compute crisp fit width
   useEffect(() => {
@@ -266,6 +513,13 @@ export function CanvasStage({
       canvasRef.current?.querySelector('[data-selection-overlay]') as HTMLElement | null;
 
     let latestEvent: PointerEvent | null = null;
+    let historyRecorded = false;
+    const ensureHistoryRecorded = () => {
+      if (!historyRecorded) {
+        historyRecorded = true;
+        onBeginInteraction();
+      }
+    };
 
     const applyFrame = () => {
       rafRef.current = null;
@@ -298,7 +552,10 @@ export function CanvasStage({
           overlayEl.style.left = `${next.x}%`;
           overlayEl.style.top = `${next.y}%`;
         }
-        pendingPatchRef.current = { id: interaction.id, patch: { x: next.x, y: next.y } };
+        if (Math.abs(next.x - interaction.origX) > 0.05 || Math.abs(next.y - interaction.origY) > 0.05) {
+          ensureHistoryRecorded();
+          pendingPatchRef.current = { id: interaction.id, patch: { x: next.x, y: next.y } };
+        }
         setHudText(`X ${next.x.toFixed(0)}% · Y ${next.y.toFixed(0)}%`);
       } else if (interaction.kind === 'resize') {
         const dx = ((e.clientX - interaction.startX) / interaction.rect.width) * 100;
@@ -338,9 +595,17 @@ export function CanvasStage({
           overlayEl.style.width = `${next.w}%`;
           overlayEl.style.height = `${next.h}%`;
         }
-        const patch: Partial<Layer> = { x: next.x, y: next.y, w: next.w, h: next.h };
-        if (next.fontSize !== undefined) patch.fontSize = next.fontSize;
-        pendingPatchRef.current = { id: interaction.id, patch };
+        const changed =
+          Math.abs(next.x - interaction.origX) > 0.05 ||
+          Math.abs(next.y - interaction.origY) > 0.05 ||
+          Math.abs(next.w - interaction.origW) > 0.05 ||
+          Math.abs(next.h - interaction.origH) > 0.05;
+        if (changed) {
+          ensureHistoryRecorded();
+          const patch: Partial<Layer> = { x: next.x, y: next.y, w: next.w, h: next.h };
+          if (next.fontSize !== undefined) patch.fontSize = next.fontSize;
+          pendingPatchRef.current = { id: interaction.id, patch };
+        }
         setHudText(
           next.fontSize !== undefined
             ? `${Math.round(next.w)}% × ${Math.round(next.h)}% · ${Math.round(next.fontSize)}px`
@@ -358,7 +623,10 @@ export function CanvasStage({
         if (overlayEl) {
           overlayEl.style.transform = buildOverlayRotateTransform(interaction.layer, deg) || '';
         }
-        pendingPatchRef.current = { id: interaction.id, patch: { rotate: deg } };
+        if (Math.abs(deg - interaction.origRotate) >= 1) {
+          ensureHistoryRecorded();
+          pendingPatchRef.current = { id: interaction.id, patch: { rotate: deg } };
+        }
         setHudText(`${deg}°`);
       }
     };
@@ -454,9 +722,11 @@ export function CanvasStage({
   };
 
   const startLayerDrag = (e: React.PointerEvent<HTMLDivElement>, layer: Layer) => {
-    if (drawMode || editingTextId === layer.id) return;
+    if (drawMode || editingTextId === layer.id || pinchRef.current) return;
     e.stopPropagation();
     onSelectLayer(layer.id);
+    // Keep ref synced immediately so a 2nd finger touching right after selects this layer for pinch-scaling
+    activeSelectedLayerRef.current = layer.visible !== false && !layer.locked ? layer : null;
     if (layer.locked || !canvasRef.current) return;
     e.preventDefault();
     try {
@@ -464,7 +734,6 @@ export function CanvasStage({
     } catch {
       // ignore on synthetic events
     }
-    onBeginInteraction();
     pendingPatchRef.current = null;
 
     if (longPressTimerRef.current !== null) {
@@ -511,7 +780,6 @@ export function CanvasStage({
     } catch {
       // ignore on synthetic events
     }
-    onBeginInteraction();
     pendingPatchRef.current = null;
     setInteraction({
       kind: 'resize',
@@ -541,7 +809,6 @@ export function CanvasStage({
     const rect = canvasRef.current.getBoundingClientRect();
     const cx = rect.left + ((layer.x + layer.w / 2) / 100) * rect.width;
     const cy = rect.top + ((layer.y + layer.h / 2) / 100) * rect.height;
-    onBeginInteraction();
     pendingPatchRef.current = null;
     setInteraction({
       kind: 'rotate',
@@ -606,7 +873,7 @@ export function CanvasStage({
           </button>
           <button
             type="button"
-            onClick={() => onZoomChange(Math.max(40, zoom - 15))}
+            onClick={() => onZoomChange(Math.max(MIN_ZOOM, zoom - 15))}
             aria-label="Zoom out"
             className="flex h-7 w-6 sm:w-7 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
           >
@@ -617,7 +884,7 @@ export function CanvasStage({
           </span>
           <button
             type="button"
-            onClick={() => onZoomChange(Math.min(180, zoom + 15))}
+            onClick={() => onZoomChange(Math.min(MAX_ZOOM, zoom + 15))}
             aria-label="Zoom in"
             className="flex h-7 w-6 sm:w-7 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
           >
@@ -778,6 +1045,8 @@ export function CanvasStage({
       {/* Main Drafting Desk */}
       <div
         ref={wrapRef}
+        data-testid="canvas-stage-wrapper"
+        style={{ touchAction: drawMode ? 'none' : 'pan-x pan-y' }}
         className={`studio-dot-grid relative flex flex-1 items-center justify-center overflow-auto ${deskPadClass}`}
         onPointerDown={(e) => {
           if (e.target === e.currentTarget && !drawMode) {
@@ -797,7 +1066,7 @@ export function CanvasStage({
             width: `${renderedWidth}px`,
             aspectRatio: `${book.pageSize.width} / ${book.pageSize.height}`,
             background: page.background || '#fffdf8',
-            touchAction: drawMode ? 'none' : 'auto',
+            touchAction: drawMode ? 'none' : 'pan-x pan-y',
           }}
           className={`relative shrink-0 shadow-[0_24px_70px_rgba(0,0,0,0.28)] dark:shadow-[0_28px_80px_rgba(0,0,0,0.62)] transition-shadow ${
             drawMode ? 'cursor-crosshair ring-2 ring-[#d9a45b]' : ''
@@ -950,18 +1219,20 @@ export function CanvasStage({
             );
           })()}
 
-          {/* Live drag / resize / rotate HUD readout */}
-          {interaction && (
+          {/* Live drag / resize / rotate / pinch HUD readout */}
+          {(interaction || pinchActiveLabel) && (
             <div
-              ref={hudRef}
+              ref={pinchActiveLabel ? pinchHudRef : hudRef}
               aria-live="polite"
               className="pointer-events-none absolute left-1/2 top-2 z-50 -translate-x-1/2 rounded bg-[#14171f]/95 px-2.5 py-1 font-mono text-[10px] font-semibold tabular-nums text-[#f2d09a] ring-1 ring-[#d9a45b]/60 shadow-lg whitespace-nowrap"
             >
-              {interaction.kind === 'rotate'
-                ? `${interaction.origRotate}°`
-                : interaction.kind === 'resize'
-                  ? `${Math.round(interaction.origW)}% × ${Math.round(interaction.origH)}%`
-                  : `X ${Math.round(interaction.origX)}% · Y ${Math.round(interaction.origY)}%`}
+              {pinchActiveLabel
+                ? pinchActiveLabel
+                : interaction?.kind === 'rotate'
+                  ? `${interaction.origRotate}°`
+                  : interaction?.kind === 'resize'
+                    ? `${Math.round(interaction.origW)}% × ${Math.round(interaction.origH)}%`
+                    : `X ${Math.round(interaction?.origX ?? 0)}% · Y ${Math.round(interaction?.origY ?? 0)}%`}
             </div>
           )}
 

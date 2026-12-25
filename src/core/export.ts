@@ -1,10 +1,12 @@
 import JSZip from 'jszip';
 import { createId, type BookDocument, type BookPage, type Layer } from './model';
 import { isNativePlatform, saveExportBlob, type NativeSaveResult } from './nativeBridge';
-import { buildPdfFromJpegs, dataUrlToBytes, type PdfJpegPage } from './pdf';
+import { buildPdfFromJpegs, dataUrlToBytes, extractPdfTextRuns, type PdfJpegPage } from './pdf';
 import { computeObjectFitRect, computeScaledBlur } from './renderStyle';
 import { buildStyledSegments } from './richText';
 import { buildShapeInnerSvg } from './shapes';
+
+export type ImageExportFormat = 'png' | 'jpeg' | 'webp' | 'svg';
 
 function escapeXml(value: string): string {
   return String(value)
@@ -34,23 +36,42 @@ export async function downloadProjectJson(
   return { filename, save };
 }
 
+export function normalizeImageExtension(rawSubtype: string): { ext: string; mime: string } {
+  const lower = rawSubtype.toLowerCase().trim();
+  if (lower === 'svg+xml' || lower === 'svg') return { ext: 'svg', mime: 'image/svg+xml' };
+  if (lower === 'jpeg' || lower === 'jpg') return { ext: 'jpg', mime: 'image/jpeg' };
+  if (lower === 'png') return { ext: 'png', mime: 'image/png' };
+  if (lower === 'webp') return { ext: 'webp', mime: 'image/webp' };
+  if (lower === 'gif') return { ext: 'gif', mime: 'image/gif' };
+  if (lower === 'avif') return { ext: 'avif', mime: 'image/avif' };
+  if (lower === 'bmp') return { ext: 'bmp', mime: 'image/bmp' };
+  return { ext: lower.replace(/[^a-z0-9]/g, '') || 'png', mime: `image/${lower}` };
+}
+
 async function resolveImageBinary(src: string): Promise<{ data: Uint8Array; ext: string; mime: string } | null> {
   try {
     if (src.startsWith('data:image/')) {
-      const match = src.match(/^data:image\/([a-z0-9+]+);base64,(.+)$/i);
-      if (!match) return null;
-      const rawExt = match[1].toLowerCase();
-      const ext = rawExt === 'jpeg' ? 'jpg' : rawExt;
-      const binary = atob(match[2]);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      return { data: bytes, ext, mime: `image/${rawExt === 'jpg' ? 'jpeg' : rawExt}` };
+      const base64Match = src.match(/^data:image\/([a-z0-9+.-]+);base64,(.+)$/i);
+      if (base64Match) {
+        const { ext, mime } = normalizeImageExtension(base64Match[1]);
+        const binary = atob(base64Match[2]);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        return { data: bytes, ext, mime };
+      }
+      const utf8Match = src.match(/^data:image\/([a-z0-9+.-]+)(?:;charset=[^;,]+)?,(.+)$/i);
+      if (utf8Match) {
+        const { ext, mime } = normalizeImageExtension(utf8Match[1]);
+        const decoded = decodeURIComponent(utf8Match[2]);
+        return { data: new TextEncoder().encode(decoded), ext, mime };
+      }
+      return null;
     }
     const response = await fetch(src);
     if (!response.ok) return null;
     const blob = await response.blob();
-    const mime = blob.type || 'image/jpeg';
-    const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+    const subtype = (blob.type || 'image/jpeg').replace(/^image\//i, '');
+    const { ext, mime } = normalizeImageExtension(subtype);
     const buffer = await blob.arrayBuffer();
     return { data: new Uint8Array(buffer), ext, mime };
   } catch {
@@ -131,6 +152,39 @@ export async function exportBookAsEpub(
           parts.push(`<figure style="margin:1em 0"><img src="images/${fname}" alt="${alt}"${role} style="max-width:100%;height:auto;border-radius:4px;"/></figure>`);
           imageCount++;
         }
+      } else if (layer.type === 'shape' || layer.type === '3d') {
+        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">${buildShapeInnerSvg(layer)}</svg>`;
+        const fname = `vector_${i + 1}_${imageCount + 1}.svg`;
+        imgFolder.file(fname, new TextEncoder().encode(svgMarkup));
+        manifest.push(
+          `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="image/svg+xml"/>`,
+        );
+        const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || 'Vector shape');
+        const role = layer.decorative ? ' role="presentation"' : '';
+        parts.push(`<figure style="margin:0.75em 0;text-align:center;"><img src="images/${fname}" alt="${alt}"${role} style="width:${Math.max(12, Math.min(100, Math.round(layer.w || 30)))}%;max-width:360px;height:auto;"/></figure>`);
+        imageCount++;
+      } else if (layer.type === 'drawing' && layer.path) {
+        const stroke = escapeXml(layer.fill || '#20232a');
+        const strokeW = layer.strokeWidth || 3;
+        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet"><path d="${escapeXml(layer.path)}" fill="none" stroke="${stroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        const fname = `drawing_${i + 1}_${imageCount + 1}.svg`;
+        imgFolder.file(fname, new TextEncoder().encode(svgMarkup));
+        manifest.push(
+          `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="image/svg+xml"/>`,
+        );
+        const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || 'Drawing');
+        const role = layer.decorative ? ' role="presentation"' : '';
+        parts.push(`<figure style="margin:0.75em 0;text-align:center;"><img src="images/${fname}" alt="${alt}"${role} style="width:${Math.max(16, Math.min(100, Math.round(layer.w || 40)))}%;max-width:420px;height:auto;"/></figure>`);
+        imageCount++;
+      } else if (layer.type === 'panel') {
+        const bg = escapeXml(layer.fill || '#e9e1d5');
+        const border =
+          layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
+            ? `border:${Math.round(layer.strokeWidth ?? 1)}px solid ${escapeXml(layer.stroke)};`
+            : '';
+        const radius = layer.radius ? `border-radius:${Math.round(layer.radius)}px;` : '';
+        const minH = Math.max(24, Math.round((layer.h || 10) * 4));
+        parts.push(`<div role="presentation" style="background:${bg};${border}${radius}min-height:${minH}px;margin:0.75em 0;opacity:${layer.opacity ?? 1};"></div>`);
       }
     }
 
@@ -590,19 +644,160 @@ async function renderPageToCanvas(
   return canvas;
 }
 
-/** Rasterize a single page with full visual parity (z-order, blur, blend, fit, transforms, shadows) to PNG. */
+function buildSvgLayerTransform(layer: Layer, px: number, py: number, pw: number, ph: number): string {
+  const ops: string[] = [];
+  const cx = px + pw / 2;
+  const cy = py + ph / 2;
+  if (layer.rotate || layer.skewX || layer.skewY || layer.flipX || layer.flipY) {
+    ops.push(`translate(${cx.toFixed(2)} ${cy.toFixed(2)})`);
+    if (layer.rotate) ops.push(`rotate(${layer.rotate})`);
+    if (layer.skewX) ops.push(`skewX(${layer.skewX})`);
+    if (layer.skewY) ops.push(`skewY(${layer.skewY})`);
+    if (layer.flipX || layer.flipY) ops.push(`scale(${layer.flipX ? -1 : 1} ${layer.flipY ? -1 : 1})`);
+    ops.push(`translate(${(-cx).toFixed(2)} ${(-cy).toFixed(2)})`);
+  }
+  return ops.length > 0 ? ` transform="${ops.join(' ')}"` : '';
+}
+
+/** Build a clean, scalable vector SVG document representing a single page. */
+export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
+  const width = Math.round((book.pageSize.width || 8.5) * 72);
+  const height = Math.round((book.pageSize.height || 11) * 72);
+  const scaleFactor = width / 620;
+  const defs: string[] = [];
+  const body: string[] = [];
+
+  body.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="${escapeXml(page.background || '#fffdf8')}"/>`);
+
+  page.layers.forEach((layer, idx) => {
+    if (layer.visible === false) return;
+    const px = (layer.x / 100) * width;
+    const py = (layer.y / 100) * height;
+    const pw = (layer.w / 100) * width;
+    const ph = (layer.h / 100) * height;
+    const opacity = layer.opacity ?? 1;
+    const tx = buildSvgLayerTransform(layer, px, py, pw, ph);
+    const clipId = `clip_${idx}`;
+    const blendStyle = layer.blend && layer.blend !== 'normal' ? ` style="mix-blend-mode:${escapeXml(layer.blend)}"` : '';
+    const openGroup = `<g opacity="${opacity}"${tx}${blendStyle}>`;
+
+    if (layer.type === 'image' && layer.src) {
+      const r = Math.max(0, Math.min(Math.min(pw, ph) / 2, ((layer.radius ?? 0) / 100) * Math.min(pw, ph)));
+      let clipAttr = '';
+      if (r > 0.1) {
+        defs.push(`<clipPath id="${clipId}"><rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" rx="${r.toFixed(2)}" ry="${r.toFixed(2)}"/></clipPath>`);
+        clipAttr = ` clip-path="url(#${clipId})"`;
+      }
+      const par =
+        layer.fit === 'cover'
+          ? 'xMidYMid slice'
+          : layer.fit === 'fill'
+            ? 'none'
+            : 'xMidYMid meet';
+      const titleTag = layer.decorative ? '' : `<title>${escapeXml(layer.alt || layer.name || 'Image')}</title>`;
+      body.push(`${openGroup}<image href="${escapeXml(layer.src)}" x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" preserveAspectRatio="${par}"${clipAttr}>${titleTag}</image></g>`);
+    } else if (layer.type === 'shape' || layer.type === '3d') {
+      body.push(`${openGroup}<svg x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" viewBox="0 0 100 100" preserveAspectRatio="none">${buildShapeInnerSvg(layer)}</svg></g>`);
+    } else if (layer.type === 'panel') {
+      const r = Math.max(0, Math.min(Math.min(pw, ph) / 2, ((layer.radius ?? 0) / 100) * Math.min(pw, ph)));
+      const stroke =
+        layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
+          ? ` stroke="${escapeXml(layer.stroke)}" stroke-width="${((layer.strokeWidth ?? 0) * scaleFactor).toFixed(2)}"`
+          : '';
+      body.push(`${openGroup}<rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" rx="${r.toFixed(2)}" ry="${r.toFixed(2)}" fill="${escapeXml(layer.fill || '#e9e1d5')}"${stroke}/></g>`);
+    } else if (layer.type === 'drawing' && layer.path) {
+      body.push(`${openGroup}<svg x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${escapeXml(layer.path)}" fill="none" stroke="${escapeXml(layer.fill || '#20232a')}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg></g>`);
+    } else if (layer.type === 'text') {
+      const fontSize = Math.max(2, (layer.fontSize ?? 24) * scaleFactor);
+      const lineHeight = fontSize * (layer.lineHeight ?? 1.25);
+      const baseFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+      const baseFill = layer.fill || '#1e2028';
+      const anchor = layer.align === 'center' ? 'middle' : layer.align === 'right' ? 'end' : 'start';
+      const anchorX =
+        layer.align === 'center' ? px + pw / 2 : layer.align === 'right' ? px + pw : px;
+      const segments = buildStyledSegments(String(layer.text || ''), layer.textSpans, {
+        fill: baseFill,
+        bold: Boolean(layer.bold),
+        italic: Boolean(layer.italic),
+        underline: Boolean(layer.underline),
+        fontFamily: baseFamily,
+      });
+
+      // Split segments into explicit lines while preserving per-run styles
+      const lines: Array<typeof segments> = [[]];
+      for (const seg of segments) {
+        const parts = seg.text.split('\n');
+        parts.forEach((part, pIdx) => {
+          if (pIdx > 0) lines.push([]);
+          if (part.length > 0) lines[lines.length - 1].push({ ...seg, text: part });
+        });
+      }
+
+      defs.push(`<clipPath id="${clipId}"><rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}"/></clipPath>`);
+      const textEls = lines
+        .map((lineSegs, li) => {
+          const y = py + fontSize * 0.88 + li * lineHeight;
+          const tspans = lineSegs
+            .map((seg) => {
+              const deco = seg.underline ? ' text-decoration="underline"' : '';
+              return `<tspan fill="${escapeXml(seg.fill)}" font-family="${escapeXml(seg.fontFamily)}" font-weight="${seg.bold ? 700 : 400}" font-style="${seg.italic ? 'italic' : 'normal'}"${deco}>${escapeXml(seg.text)}</tspan>`;
+            })
+            .join('');
+          return `<text x="${anchorX.toFixed(2)}" y="${y.toFixed(2)}" font-size="${fontSize.toFixed(2)}" text-anchor="${anchor}" xml:space="preserve">${tspans}</text>`;
+        })
+        .join('');
+      body.push(`${openGroup}<g clip-path="url(#${clipId})">${textEls}</g></g>`);
+    }
+  });
+
+  const defsBlock = defs.length > 0 ? `<defs>${defs.join('')}</defs>` : '';
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${defsBlock}${body.join('')}</svg>`;
+}
+
+/** Export a single page as a true scalable vector SVG file. */
+export async function exportPageAsSvg(
+  page: BookPage,
+  book: BookDocument,
+  pageNumber: number,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  const svgMarkup = buildPageSvgMarkup(page, book);
+  const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
+  const filename = `${safeSlug(book.title)}_page_${pageNumber}.svg`;
+  const save = await saveExportBlob(filename, blob, 'image/svg+xml');
+  return { filename, save };
+}
+
+/** Export a single page in the user's chosen image format (PNG, JPEG, WebP, or scalable SVG). */
+export async function exportPageAsImage(
+  page: BookPage,
+  book: BookDocument,
+  pageNumber: number,
+  format: ImageExportFormat,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  if (format === 'svg') {
+    return exportPageAsSvg(page, book, pageNumber);
+  }
+  await waitForFontsSafe();
+  const width = isNativePlatform() ? 1020 : 1275;
+  const canvas = await renderPageToCanvas(page, book, width);
+  const mime = format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+  const quality = format === 'png' ? undefined : 0.9;
+  const ext = format === 'jpeg' ? 'jpg' : format;
+  const blob = await canvasToBlobSafe(canvas, mime, quality);
+  canvas.width = 0;
+  canvas.height = 0;
+  const filename = `${safeSlug(book.title)}_page_${pageNumber}.${ext}`;
+  const save = await saveExportBlob(filename, blob, mime);
+  return { filename, save };
+}
+
+/** Rasterize a single page with full visual parity to PNG. */
 export async function exportPageAsPng(
   page: BookPage,
   book: BookDocument,
   pageNumber: number,
 ): Promise<{ filename: string; save: NativeSaveResult }> {
-  await waitForFontsSafe();
-  const width = isNativePlatform() ? 1020 : 1275;
-  const canvas = await renderPageToCanvas(page, book, width);
-  const blob = await canvasToBlobSafe(canvas, 'image/png');
-  const filename = `${safeSlug(book.title)}_page_${pageNumber}.png`;
-  const save = await saveExportBlob(filename, blob, 'image/png');
-  return { filename, save };
+  return exportPageAsImage(page, book, pageNumber, 'png');
 }
 
 /** Generate a real multi-page PDF 1.4 file offline — works inside Android APKs where window.print() is unavailable. */
@@ -618,7 +813,8 @@ export async function exportBookAsPdf(
 
   for (let i = 0; i < book.pages.length; i++) {
     onProgress?.(i + 1, book.pages.length);
-    const canvas = await renderPageToCanvas(book.pages[i], book, targetWidth);
+    const page = book.pages[i];
+    const canvas = await renderPageToCanvas(page, book, targetWidth);
     const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
     pdfPages.push({
       jpegBytes: dataUrlToBytes(dataUrl),
@@ -626,6 +822,7 @@ export async function exportBookAsPdf(
       pixelHeight: canvas.height,
       pageWidthPt,
       pageHeightPt,
+      textRuns: extractPdfTextRuns(page, pageWidthPt, pageHeightPt),
     });
     // Free canvas memory promptly on lower-RAM mobile devices
     canvas.width = 0;

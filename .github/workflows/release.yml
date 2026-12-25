@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.0.2)"
+        description: "Release version tag (e.g. v1.0.3)"
         required: true
-        default: "v1.0.2"
+        default: "v1.0.3"
 
 permissions:
   contents: write
@@ -47,7 +47,7 @@ jobs:
             echo "Warning: sdkmanager not found at $SDKMANAGER; relying on pre-installed SDK packages"
           fi
 
-      - name: Install web dependencies
+      - name: Install dependencies
         run: npm install --legacy-peer-deps
 
       - name: Build production web app
@@ -62,21 +62,14 @@ jobs:
           (cd dist && zip -r "../release_assets/Swindle-web-app-${SAFE_TAG}.zip" .)
           tar -czf "release_assets/Swindle-web-app-${SAFE_TAG}.tar.gz" -C dist .
 
-      - name: Install Capacitor Android wrapper & native plugins
-        run: |
-          npm install --no-save --legacy-peer-deps \
-            @capacitor/core@7 \
-            @capacitor/cli@7 \
-            @capacitor/android@7 \
-            @capacitor/camera@7 \
-            @capacitor/filesystem@7 \
-            @capacitor/share@7
-
       - name: Generate and sync Android project
         run: |
           rm -rf android
           npx cap add android
           npx cap sync android
+          for p in camera filesystem share; do
+            grep -q "capacitor-$p" android/capacitor.settings.gradle || { echo "Missing plugin: $p"; exit 1; }
+          done
 
       - name: Patch AndroidManifest permissions and largeHeap
         run: python3 scripts/patch-android-manifest.py android/app/src/main/AndroidManifest.xml

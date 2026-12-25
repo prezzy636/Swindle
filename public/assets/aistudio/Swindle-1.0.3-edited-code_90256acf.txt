@@ -1,0 +1,3732 @@
+## package.json
+
+````json
+{
+  "name": "react-example",
+  "private": true,
+  "version": "1.0.3",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port=3000 --host=0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@vitejs/plugin-react": "^6.1.1",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "jszip": "^3.10.2",
+    "lucide-react": "^0.546.0",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "vite": "^8.3.0",
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/camera": "^7.0.0",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/filesystem": "^7.0.0",
+    "@capacitor/share": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "esbuild": "^0.25.0",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2",
+    "@types/express": "^4.17.21",
+    "@capacitor/cli": "^7.0.0"
+  }
+}
+
+````
+
+## .github/workflows/release.yml
+
+````yaml
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v1.0.3)"
+        required: true
+        default: "v1.0.3"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Configure Android SDK
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          else
+            echo "Warning: sdkmanager not found at $SDKMANAGER; relying on pre-installed SDK packages"
+          fi
+
+      - name: Install web dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build production web app
+        run: npm run build
+
+      - name: Package web app archives
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.version || github.ref_name }}"
+          SAFE_TAG="${TAG//\//-}"
+          mkdir -p release_assets
+          (cd dist && zip -r "../release_assets/Swindle-web-app-${SAFE_TAG}.zip" .)
+          tar -czf "release_assets/Swindle-web-app-${SAFE_TAG}.tar.gz" -C dist .
+
+      - name: Generate and sync Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+          for p in camera filesystem share; do
+            grep -q "capacitor-$p" android/capacitor.settings.gradle || { echo "Missing plugin: $p"; exit 1; }
+          done
+
+      - name: Patch AndroidManifest permissions and largeHeap
+        run: python3 scripts/patch-android-manifest.py android/app/src/main/AndroidManifest.xml
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.version || github.ref_name }}"
+          SAFE_TAG="${TAG//\//-}"
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > android/local.properties
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cd ..
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release_assets/Swindle-${SAFE_TAG}.apk"
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release_assets
+          sha256sum Swindle-*.apk Swindle-web-app-*.zip Swindle-web-app-*.tar.gz > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.version || github.ref_name }}
+          name: Swindle ${{ github.event.inputs.version || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release_assets/*.apk
+            release_assets/*.zip
+            release_assets/*.tar.gz
+            release_assets/SHA256SUMS.txt
+
+````
+
+## src/main.tsx
+
+````tsx
+import {createRoot} from 'react-dom/client';
+import App from './App.tsx';
+import {initStorage} from './core/storage';
+import './index.css';
+
+const root = document.getElementById('root')!;
+
+initStorage().then(
+  () => createRoot(root).render(<App />),
+  () => {
+    root.textContent = 'Your saved work could not be opened. Close the app and open it again. Do not clear app data.';
+  },
+);
+
+````
+
+## src/core/storage.ts
+
+````ts
+/**
+ * Durable key/value storage backed by IndexedDB (far larger quota than localStorage).
+ * Values are cached in memory after initStorage(), so the UI can read them synchronously.
+ */
+const DB_NAME = 'swindle';
+const STORE = 'kv';
+
+export const STORAGE_KEYS = [
+  'storyforge-studio-book-v3',
+  'storyforge-custom-templates-v3',
+  'storyforge-custom-fonts-v1',
+];
+
+const cache = new Map<string, string>();
+let db: IDBDatabase | null = null;
+
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbGet(key: string): Promise<string | undefined> {
+  return new Promise((resolve, reject) => {
+    const req = db!.transaction(STORE).objectStore(STORE).get(key);
+    req.onsuccess = () => resolve(req.result as string | undefined);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbSet(key: string, value: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db!.transaction(STORE, 'readwrite');
+    tx.objectStore(STORE).put(value, key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+function legacyGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+/** Load saved data, moving anything still in localStorage into IndexedDB. */
+export async function initStorage(): Promise<void> {
+  try {
+    db = await openDb();
+  } catch {
+    db = null; // IndexedDB unavailable: keep using localStorage
+  }
+  for (const key of STORAGE_KEYS) {
+    // A failed read throws, so the app never starts blank and overwrites saved work.
+    let value = db ? await idbGet(key) : undefined;
+    if (value === undefined) {
+      const old = legacyGet(key);
+      if (old !== null) {
+        value = old;
+        if (db) await idbSet(key, old);
+      }
+    }
+    if (value !== undefined) cache.set(key, value);
+  }
+  void navigator.storage?.persist?.().catch(() => false);
+}
+
+export function readStored(key: string): string | null {
+  return cache.get(key) ?? null;
+}
+
+export async function writeStored(key: string, value: string): Promise<void> {
+  cache.set(key, value);
+  if (db) await idbSet(key, value);
+  else localStorage.setItem(key, value);
+}
+
+````
+
+## src/App.tsx
+
+````tsx
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FilePlus2, Layers, Plus, SlidersHorizontal } from 'lucide-react';
+import { CanvasStage } from './components/CanvasStage';
+import { ExportModal } from './components/ExportModal';
+import { LayerContent } from './components/LayerContent';
+import { LeftSidebar, type LeftTab } from './components/LeftSidebar';
+import { PreviewView } from './components/PreviewView';
+import { RightInspector } from './components/RightInspector';
+import { TemplatesView } from './components/TemplatesView';
+import { TopBar, type WorkspaceMode } from './components/TopBar';
+import { alignLayer, snapToPage, type AlignMode } from './core/geometry';
+import {
+  cloneValue,
+  createId,
+  type BookDocument,
+  type BookPage,
+  type CustomTemplate,
+  type Layer,
+  type ShapeKind,
+  type StarterAsset,
+  type UploadedFont,
+} from './core/model';
+import { isNativePlatform, pickImageViaNative } from './core/nativeBridge';
+import { buildLayerVisualStyle } from './core/renderStyle';
+import { createStarterBook } from './core/templates';
+import { isValidBook, validateBook } from './core/validation';
+import { computeLayoutProfile, type LayoutPreference } from './core/viewport';
+import { useViewportMetrics } from './hooks/useViewportMetrics';
+
+import { exportBookAsPdf } from './core/export';
+import { readStored, writeStored } from './core/storage';
+
+const BOOK_STORAGE_KEY = 'storyforge-studio-book-v3';
+const TEMPLATES_STORAGE_KEY = 'storyforge-custom-templates-v3';
+const THEME_STORAGE_KEY = 'storyforge-theme-v3';
+const LAYOUT_STORAGE_KEY = 'storyforge-layout-pref-v1';
+const CUSTOM_FONTS_STORAGE_KEY = 'storyforge-custom-fonts-v1';
+
+function loadUploadedFonts(): UploadedFont[] {
+  try {
+    const raw = readStored(CUSTOM_FONTS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (f): f is UploadedFont =>
+            typeof f?.name === 'string' &&
+            typeof f?.family === 'string' &&
+            typeof f?.dataUrl === 'string',
+        );
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function loadLayoutPreference(): LayoutPreference {
+  try {
+    const saved = localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (saved === 'auto' || saved === 'portrait' || saved === 'landscape') return saved;
+  } catch {
+    // ignore
+  }
+  return 'auto';
+}
+
+function loadInitialBook(): BookDocument {
+  try {
+    const raw = readStored(BOOK_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const candidate = parsed?.book || parsed;
+      if (isValidBook(candidate)) return candidate;
+    }
+  } catch {
+    // ignore storage errors and fall back to starter book
+  }
+  return createStarterBook();
+}
+
+function loadCustomTemplates(): CustomTemplate[] {
+  try {
+    const raw = readStored(TEMPLATES_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)$/i;
+
+function inferImageMime(file: File): string {
+  if (file.type && file.type.startsWith('image/')) return file.type;
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'gif') return 'image/gif';
+  if (ext === 'svg') return 'image/svg+xml';
+  if (ext === 'bmp') return 'image/bmp';
+  if (ext === 'avif') return 'image/avif';
+  if (ext === 'heic') return 'image/heic';
+  if (ext === 'heif') return 'image/heif';
+  return 'image/jpeg';
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error || new Error('Could not read the selected file.'));
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onerror = () => reject(new Error('Could not decode this image format.'));
+    img.onload = () => resolve(img);
+    img.src = src;
+  });
+}
+
+async function detachFileToBlob(file: File, fallbackMime?: string): Promise<Blob> {
+  // Detaching into an in-memory Blob avoids Android WebView content:// URI revocation
+  // when reading selected gallery/document files inside Capacitor APKs.
+  const mime = fallbackMime || file.type || 'application/octet-stream';
+  try {
+    const buffer = await file.arrayBuffer();
+    if (buffer.byteLength > 0) {
+      return new Blob([buffer], { type: mime });
+    }
+  } catch {
+    // Fall back to direct File reference below
+  }
+  return file;
+}
+
+async function compressImageFile(file: File): Promise<string> {
+  const looksLikeImage = file.type.startsWith('image/') || IMAGE_EXT_RE.test(file.name);
+  if (!looksLikeImage) {
+    throw new Error('Please choose a PNG, JPEG, or WebP image file.');
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    throw new Error('Image exceeds 20 MB. Please choose a smaller file.');
+  }
+
+  const mime = inferImageMime(file);
+  const blob = await detachFileToBlob(file, mime);
+
+  if (mime === 'image/svg+xml') {
+    return blobToDataUrl(blob);
+  }
+
+  let objectUrl: string | null = null;
+  let dataUrlFallback: string | null = null;
+
+  try {
+    let img: HTMLImageElement;
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
+        objectUrl = URL.createObjectURL(blob);
+        img = await loadImageElement(objectUrl);
+      } catch {
+        if (objectUrl) {
+          URL.revokeObjectURL(objectUrl);
+          objectUrl = null;
+        }
+        dataUrlFallback = await blobToDataUrl(blob);
+        img = await loadImageElement(dataUrlFallback);
+      }
+    } else {
+      dataUrlFallback = await blobToDataUrl(blob);
+      img = await loadImageElement(dataUrlFallback);
+    }
+
+    const maxSide = 1800;
+    if (blob.size <= 900_000 && Math.max(img.naturalWidth, img.naturalHeight) <= maxSide) {
+      return dataUrlFallback ?? (await blobToDataUrl(blob));
+    }
+
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return dataUrlFallback ?? (await blobToDataUrl(blob));
+    }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    const compressed = canvas.toDataURL('image/webp', 0.88);
+    if (compressed.startsWith('data:image/webp')) {
+      return compressed;
+    }
+    return dataUrlFallback ?? (await blobToDataUrl(blob));
+  } catch (err) {
+    // If decoding failed but FileReader works, surface a clear error
+    if (err instanceof Error && /Could not decode/i.test(err.message)) {
+      throw new Error('Could not open this image format. Try PNG, JPEG, or WebP.');
+    }
+    throw new Error('Could not read the selected image.');
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
+export default function App() {
+  const [book, setBook] = useState<BookDocument>(loadInitialBook);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [history, setHistory] = useState<BookDocument[]>([]);
+  const [future, setFuture] = useState<BookDocument[]>([]);
+  const [mode, setMode] = useState<WorkspaceMode>('studio');
+  const [leftTab, setLeftTab] = useState<LeftTab>('create');
+  const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
+  const [mobileRightOpen, setMobileRightOpen] = useState(false);
+  const [zoom, setZoom] = useState(100);
+  const [showGuides, setShowGuides] = useState(true);
+  const [gridSnap, setGridSnap] = useState(false);
+  const [showStrip, setShowStrip] = useState(true);
+  const [drawMode, setDrawMode] = useState(false);
+  const [brush, setBrush] = useState({ color: '#d9a45b', width: 4 });
+  const [exportOpen, setExportOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [savedLabel, setSavedLabel] = useState('Saved on this device');
+  const [customTemplates, setCustomTemplates] = useState<CustomTemplate[]>(loadCustomTemplates);
+  const [uploadedAssets, setUploadedAssets] = useState<StarterAsset[]>([]);
+  const [uploadedFonts, setUploadedFonts] = useState<UploadedFont[]>(loadUploadedFonts);
+  const [layoutPreference, setLayoutPreference] = useState<LayoutPreference>(loadLayoutPreference);
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [dark, setDark] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      return saved !== 'light';
+    } catch {
+      return true;
+    }
+  });
+
+  const viewportMetrics = useViewportMetrics();
+  const layoutProfile = computeLayoutProfile({
+    width: viewportMetrics.width,
+    height: viewportMetrics.height,
+    fullHeight: viewportMetrics.fullHeight,
+    preference: layoutPreference,
+  });
+
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const projectInputRef = useRef<HTMLInputElement | null>(null);
+  const fontInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceImageTargetRef = useRef<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const page: BookPage = book.pages[pageIndex] || book.pages[0];
+  const selectedLayer: Layer | null = page.layers.find((l) => l.id === selectedId) || null;
+
+  const notify = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Sync dark mode class onto <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, dark ? 'dark' : 'light');
+    } catch {
+      // ignore
+    }
+  }, [dark]);
+
+  // Re-register saved custom fonts with document.fonts on startup
+  useEffect(() => {
+    let active = true;
+    const registerSaved = async () => {
+      for (const font of uploadedFonts) {
+        const exists = Array.from(document.fonts).some((f) => f.family === font.family);
+        if (exists) continue;
+        try {
+          const face = new FontFace(font.family, `url(${font.dataUrl})`);
+          await face.load();
+          if (active) document.fonts.add(face);
+        } catch {
+          // ignore malformed saved font
+        }
+      }
+    };
+    void registerSaved();
+    return () => {
+      active = false;
+    };
+  }, [uploadedFonts]);
+
+  // Persist user layout mode preference
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, layoutPreference);
+    } catch {
+      // ignore
+    }
+  }, [layoutPreference]);
+
+  // Auto-hide page thumbnail strip when entering compact phone-landscape so the page fills the screen
+  useEffect(() => {
+    if (layoutProfile.isCompactLandscape) {
+      setShowStrip(false);
+    }
+  }, [layoutProfile.isCompactLandscape]);
+
+  // Autosave to IndexedDB, and flush immediately when the app is backgrounded or closed
+  const latestBookRef = useRef(book);
+  latestBookRef.current = book;
+  const saveBook = useCallback(() => {
+    const current = latestBookRef.current;
+    writeStored(BOOK_STORAGE_KEY, JSON.stringify({ version: 3, book: current })).then(
+      () => setSavedLabel('Saved on this device'),
+      () => {
+        setSavedLabel('NOT SAVED: download a JSON backup');
+        setToast('Could not save your book. Download a JSON backup now.');
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(saveBook, 350);
+    return () => window.clearTimeout(timer);
+  }, [book, saveBook]);
+
+  useEffect(() => {
+    const flush = () => saveBook();
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', flush);
+    };
+  }, [saveBook]);
+
+  const lastEditRef = useRef<{ key: string; time: number } | null>(null);
+
+  const pushHistory = useCallback(() => {
+    lastEditRef.current = null;
+    setHistory((prev) => [...prev.slice(-59), book]);
+    setFuture([]);
+  }, [book]);
+
+  const handleUndo = useCallback(() => {
+    if (history.length === 0) return;
+    const previous = history[history.length - 1];
+    setHistory((prev) => prev.slice(0, -1));
+    lastEditRef.current = null;
+    setFuture((f) => [book, ...f.slice(0, 59)]);
+    setBook(previous);
+    setPageIndex((i) => Math.min(i, Math.max(0, previous.pages.length - 1)));
+    setSelectedId(null);
+    setEditingTextId(null);
+  }, [book, history]);
+
+  const handleRedo = useCallback(() => {
+    if (future.length === 0) return;
+    const next = future[0];
+    setFuture((prev) => prev.slice(1));
+    lastEditRef.current = null;
+    setHistory((h) => [...h.slice(-59), book]);
+    setBook(next);
+    setPageIndex((i) => Math.min(i, Math.max(0, next.pages.length - 1)));
+    setSelectedId(null);
+    setEditingTextId(null);
+  }, [book, future]);
+
+  const mutatePage = useCallback(
+    (updater: (p: BookPage) => BookPage, recordUndo = true) => {
+      if (recordUndo) pushHistory();
+      setBook((prev) => ({
+        ...prev,
+        pages: prev.pages.map((p, i) => (i === pageIndex ? updater(p) : p)),
+      }));
+    },
+    [pageIndex, pushHistory],
+  );
+
+  const handleUpdateLayer = useCallback(
+    (id: string, patch: Partial<Layer>, recordUndo = true) => {
+      const current = page.layers.find((l) => l.id === id);
+      if (!current) return;
+      const keys = Object.keys(patch) as (keyof Layer)[];
+      // Ignore updates that change nothing, so they never erase Redo
+      if (keys.every((k) => JSON.stringify(current[k]) === JSON.stringify(patch[k]))) return;
+
+      // Typing and slider drags become one undo step
+      const continuous = ['text', 'textSpans', 'name', 'alt', 'fill', 'fontSize', 'lineHeight', 'opacity', 'blur', 'strokeWidth', 'skewX', 'skewY', 'rotate'];
+      const key = keys.every((k) => continuous.includes(k)) ? `${pageIndex}:${id}:${keys.join()}` : '';
+      const last = lastEditRef.current;
+      const merge = Boolean(key) && last?.key === key && Date.now() - last.time < 1000;
+      mutatePage(
+        (p) => ({
+          ...p,
+          layers: p.layers.map((l) => (l.id === id ? { ...l, ...patch } : l)),
+        }),
+        recordUndo && !merge,
+      );
+      lastEditRef.current = key ? { key, time: Date.now() } : null;
+    },
+    [mutatePage, page.layers, pageIndex],
+  );
+
+  const handleAddLayer = useCallback(
+    (layer: Layer) => {
+      mutatePage((p) => ({ ...p, layers: [...p.layers, layer] }), true);
+      setSelectedId(layer.id);
+      setDrawMode(false);
+    },
+    [mutatePage],
+  );
+
+  const handleAddText = (variant: 'heading' | 'body') => {
+    const isDarkBg = ['#141c28', '#131d2d', '#1b2333', '#17202c', '#23201e'].includes(
+      page.background.toLowerCase(),
+    );
+    const layer: Layer =
+      variant === 'heading'
+        ? {
+            id: createId(),
+            type: 'text',
+            name: `Heading ${page.layers.length + 1}`,
+            x: 12,
+            y: 16,
+            w: 76,
+            h: 12,
+            text: 'Chapter Heading',
+            fontFamily: '"Fraunces", Georgia, serif',
+            fontSize: 38,
+            lineHeight: 1.12,
+            bold: true,
+            align: 'center',
+            fill: isDarkBg ? '#f7f1e6' : '#1d2028',
+            opacity: 1,
+            visible: true,
+          }
+        : {
+            id: createId(),
+            type: 'text',
+            name: `Text ${page.layers.length + 1}`,
+            x: 14,
+            y: 36,
+            w: 72,
+            h: 18,
+            text: 'Double-click to edit your story text right on the page.',
+            fontFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
+            fontSize: 18,
+            lineHeight: 1.55,
+            align: 'left',
+            fill: isDarkBg ? '#ece6da' : '#2a2d34',
+            opacity: 1,
+            visible: true,
+          };
+    handleAddLayer(layer);
+    setMobileLeftOpen(false);
+  };
+
+  const handleAddShape = (kind: ShapeKind, is3D?: boolean) => {
+    handleAddLayer({
+      id: createId(),
+      type: is3D ? '3d' : 'shape',
+      name: kind[0].toUpperCase() + kind.slice(1),
+      shape: kind,
+      x: 32,
+      y: 34,
+      w: 36,
+      h: 26,
+      fill: '#d9a45b',
+      stroke: 'none',
+      strokeWidth: 0,
+      radius: kind === 'rect' ? 4 : 0,
+      opacity: 1,
+      visible: true,
+    });
+    setMobileLeftOpen(false);
+  };
+
+  const handleAddPanel = () => {
+    handleAddLayer({
+      id: createId(),
+      type: 'panel',
+      name: `Panel ${page.layers.length + 1}`,
+      x: 10,
+      y: 12,
+      w: 80,
+      h: 36,
+      fill: '#e9e1d5',
+      stroke: '#2c2722',
+      strokeWidth: 2,
+      radius: 2,
+      opacity: 1,
+      visible: true,
+    });
+    setMobileLeftOpen(false);
+  };
+
+  const handleInsertAsset = (asset: StarterAsset) => {
+    handleAddLayer({
+      id: createId(),
+      type: 'image',
+      name: asset.title,
+      x: 15,
+      y: 18,
+      w: 70,
+      h: 52,
+      src: asset.src,
+      fit: 'cover',
+      alt: asset.alt,
+      radius: 2,
+      opacity: 1,
+      visible: true,
+    });
+    setMobileLeftOpen(false);
+    notify(`Added "${asset.title}" to Page ${pageIndex + 1}.`);
+  };
+
+  const handleDuplicateLayer = useCallback(
+    (id: string) => {
+      const target = page.layers.find((l) => l.id === id);
+      if (!target) return;
+      const copy: Layer = {
+        ...cloneValue(target),
+        id: createId(),
+        name: `${target.name} copy`,
+        x: Math.min(92, target.x + 3),
+        y: Math.min(92, target.y + 3),
+      };
+      mutatePage((p) => ({ ...p, layers: [...p.layers, copy] }), true);
+      setSelectedId(copy.id);
+    },
+    [page.layers, mutatePage],
+  );
+
+  const handleDeleteLayer = useCallback(
+    (id: string) => {
+      mutatePage((p) => ({ ...p, layers: p.layers.filter((l) => l.id !== id) }), true);
+      setSelectedId((cur) => (cur === id ? null : cur));
+      setEditingTextId((cur) => (cur === id ? null : cur));
+    },
+    [mutatePage],
+  );
+
+  const handleReorderLayer = (id: string, dir: 'up' | 'down') => {
+    mutatePage((p) => {
+      const arr = [...p.layers];
+      const idx = arr.findIndex((l) => l.id === id);
+      const next = dir === 'up' ? idx + 1 : idx - 1;
+      if (idx === -1 || next < 0 || next >= arr.length) return p;
+      [arr[idx], arr[next]] = [arr[next], arr[idx]];
+      return { ...p, layers: arr };
+    }, true);
+  };
+
+  const handleAlignLayer = (id: string, align: AlignMode) => {
+    const target = page.layers.find((l) => l.id === id);
+    if (!target) return;
+    const next = alignLayer(target, align, align === 'left' || align === 'right' || align === 'top' || align === 'bottom' ? 7 : 0);
+    handleUpdateLayer(id, { x: next.x, y: next.y }, true);
+  };
+
+  const handleAddPage = () => {
+    pushHistory();
+    const newPage: BookPage = {
+      id: createId(),
+      name: `Page ${book.pages.length + 1}`,
+      background: '#fffdf8',
+      layers: [],
+    };
+    setBook((prev) => ({ ...prev, pages: [...prev.pages, newPage] }));
+    setPageIndex(book.pages.length);
+    setSelectedId(null);
+    notify(`Added Page ${book.pages.length + 1}.`);
+  };
+
+  const handleDuplicatePage = (idx: number) => {
+    pushHistory();
+    const source = book.pages[idx];
+    const copy: BookPage = {
+      ...cloneValue(source),
+      id: createId(),
+      name: `${source.name} copy`,
+      layers: source.layers.map((l) => ({ ...cloneValue(l), id: createId() })),
+    };
+    setBook((prev) => {
+      const pages = [...prev.pages];
+      pages.splice(idx + 1, 0, copy);
+      return { ...prev, pages };
+    });
+    setPageIndex(idx + 1);
+    setSelectedId(null);
+  };
+
+  const handleMovePage = (idx: number, dir: 'up' | 'down') => {
+    const target = dir === 'up' ? idx - 1 : idx + 1;
+    if (target < 0 || target >= book.pages.length) return;
+    pushHistory();
+    setBook((prev) => {
+      const pages = [...prev.pages];
+      [pages[idx], pages[target]] = [pages[target], pages[idx]];
+      return { ...prev, pages };
+    });
+    setPageIndex(target);
+  };
+
+  const handleDeletePage = (idx: number) => {
+    if (book.pages.length <= 1) return;
+    pushHistory();
+    setBook((prev) => ({
+      ...prev,
+      pages: prev.pages.filter((_, i) => i !== idx),
+    }));
+    setPageIndex((cur) => Math.max(0, cur >= idx ? cur - 1 : cur));
+    setSelectedId(null);
+    notify('Page deleted.');
+  };
+
+  const handleSaveAsTemplate = (name: string) => {
+    const tpl: CustomTemplate = {
+      id: createId(),
+      name,
+      category: 'Custom',
+      savedAt: new Date().toISOString(),
+      book: cloneValue(book),
+    };
+    const next = [tpl, ...customTemplates];
+    setCustomTemplates(next);
+    writeStored(TEMPLATES_STORAGE_KEY, JSON.stringify(next)).then(
+      () => notify(`Saved template "${name}".`),
+      () => notify('Could not save template. Device storage may be full.'),
+    );
+  };
+
+  const handleDeleteCustomTemplate = (id: string) => {
+    const next = customTemplates.filter((t) => t.id !== id);
+    setCustomTemplates(next);
+    writeStored(TEMPLATES_STORAGE_KEY, JSON.stringify(next)).catch(() => notify('Could not update saved templates.'));
+    notify('Template removed.');
+  };
+
+  const commitImageDataUrl = (dataUrl: string, cleanName: string) => {
+    if (replaceImageTargetRef.current) {
+      handleUpdateLayer(replaceImageTargetRef.current, { src: dataUrl, name: cleanName }, true);
+      replaceImageTargetRef.current = null;
+      notify(`Replaced image with "${cleanName}".`);
+    } else {
+      setUploadedAssets((prev) => [
+        { id: createId(), title: cleanName, category: 'Upload', src: dataUrl, alt: '' },
+        ...prev,
+      ]);
+      handleAddLayer({
+        id: createId(),
+        type: 'image',
+        name: cleanName,
+        x: 15,
+        y: 16,
+        w: 70,
+        h: 52,
+        src: dataUrl,
+        fit: 'contain',
+        alt: '',
+        opacity: 1,
+        visible: true,
+      });
+      setMobileLeftOpen(false);
+      notify(`Uploaded "${cleanName}". Remember to add alt text in the Inspector.`);
+    }
+  };
+
+  const triggerImagePicker = async (replaceLayerId: string | null) => {
+    replaceImageTargetRef.current = replaceLayerId;
+    const nativePick = await pickImageViaNative();
+    if (nativePick === 'cancelled') {
+      replaceImageTargetRef.current = null;
+      return;
+    }
+    if (nativePick) {
+      const cleanName = nativePick.name.replace(/\.[^.]+$/, '') || 'Photo';
+      commitImageDataUrl(nativePick.dataUrl, cleanName);
+      return;
+    }
+    imageInputRef.current?.click();
+  };
+
+  const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
+    try {
+      const dataUrl = await compressImageFile(file);
+      const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Uploaded image';
+      commitImageDataUrl(dataUrl, cleanName);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Image upload failed.');
+    } finally {
+      input.value = '';
+    }
+  };
+
+  const handleProjectImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
+    try {
+      const blob = await detachFileToBlob(file, 'application/json');
+      const text = await blob.text();
+      const parsed = JSON.parse(text);
+      const candidate = parsed?.book || parsed;
+      const issues = validateBook(candidate);
+      if (issues.some((i) => i.severity === 'error')) {
+        notify(`Invalid project: ${issues[0].message}`);
+        return;
+      }
+      pushHistory();
+      setBook(candidate);
+      setPageIndex(0);
+      setSelectedId(null);
+      setMode('studio');
+      notify(`Opened "${candidate.title || 'Project'}".`);
+    } catch {
+      notify('Could not parse this project backup file.');
+    } finally {
+      input.value = '';
+    }
+  };
+
+  const handleFontUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
+    if (file.size > 2.5 * 1024 * 1024) {
+      input.value = '';
+      notify('Font file exceeds 2.5 MB. Please choose a smaller .ttf, .otf, or .woff2 file.');
+      return;
+    }
+    try {
+      const blob = await detachFileToBlob(file, file.type || 'font/ttf');
+      const dataUrl = await blobToDataUrl(blob);
+      const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Font';
+      const family = `SF_${cleanName.replace(/[^a-z0-9]/gi, '_')}_${Date.now().toString(36).slice(-4)}`;
+      const face = new FontFace(family, `url(${dataUrl})`);
+      await face.load();
+      document.fonts.add(face);
+      const nextFont: UploadedFont = { name: cleanName, family, dataUrl };
+      setUploadedFonts((prev) => {
+        const next = [...prev.filter((f) => f.name !== cleanName), nextFont];
+        writeStored(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(next)).catch(() => notify('Font works now but could not be saved.'));
+        return next;
+      });
+      if (selectedLayer?.type === 'text') {
+        handleUpdateLayer(selectedLayer.id, { fontFamily: `"${family}", serif` }, true);
+        notify(`Imported and applied font "${cleanName}".`);
+      } else {
+        notify(`Imported font "${cleanName}". Select any text layer to use it.`);
+      }
+    } catch {
+      notify('Could not load this font file. Try a valid .ttf, .otf, .woff, or .woff2 file.');
+    } finally {
+      input.value = '';
+    }
+  };
+
+  // Global keyboard shortcuts inside Studio mode
+  useEffect(() => {
+    if (mode !== 'studio') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+
+      if (inInput || editingTextId !== null) {
+        if (e.key === 'Escape' && editingTextId !== null) {
+          setEditingTextId(null);
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        setDrawMode(false);
+        setSelectedId(null);
+        setExportOpen(false);
+        return;
+      }
+
+      if (!selectedId) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        handleDuplicateLayer(selectedId);
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        handleDeleteLayer(selectedId);
+        return;
+      }
+      const step = e.shiftKey ? 5 : 1;
+      const layerObj = page.layers.find((l) => l.id === selectedId);
+      if (!layerObj || layerObj.locked) return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { x: Math.max(-40, layerObj.x - step) }, true);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { x: Math.min(100, layerObj.x + step) }, true);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { y: Math.max(-40, layerObj.y - step) }, true);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        handleUpdateLayer(selectedId, { y: Math.min(100, layerObj.y + step) }, true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, selectedId, editingTextId, page.layers, handleUndo, handleRedo, handleDuplicateLayer, handleDeleteLayer, handleUpdateLayer]);
+
+  // window.print() does nothing inside the Android app, so build a real PDF there
+  const handlePrint = () => {
+    if (!isNativePlatform()) {
+      window.print();
+      return;
+    }
+    notify('Building PDF...');
+    exportBookAsPdf(book).then(
+      (res) => notify(`PDF ready: ${res.filename}`),
+      () => notify('PDF export failed.'),
+    );
+  };
+
+  const hideMobileNav = layoutProfile.isKeyboardOpen || editingTextId !== null;
+  const rootStyle: React.CSSProperties = {
+    height: layoutProfile.isKeyboardOpen ? `${viewportMetrics.height}px` : '100dvh',
+    transform:
+      layoutProfile.isKeyboardOpen && viewportMetrics.offsetTop > 0
+        ? `translateY(${viewportMetrics.offsetTop}px)`
+        : undefined,
+  };
+
+  return (
+    <div
+      style={rootStyle}
+      className="flex flex-col overflow-hidden bg-[#f4f2ee] text-[#17191f] dark:bg-[#0f1116] dark:text-[#f2f0ec]"
+    >
+      <TopBar
+        title={book.title}
+        onTitleChange={(nextTitle) => setBook((prev) => ({ ...prev, title: nextTitle }))}
+        mode={mode}
+        onModeChange={(nextMode) => {
+          setMode(nextMode);
+          setDrawMode(false);
+          setEditingTextId(null);
+        }}
+        dark={dark}
+        onToggleTheme={() => setDark((d) => !d)}
+        onOpenExport={() => setExportOpen(true)}
+        savedLabel={savedLabel}
+        compact={layoutProfile.chromeCompact}
+      />
+
+      {mode === 'studio' && (
+        <main className="flex min-h-0 flex-1 overflow-hidden">
+          <LeftSidebar
+            activeTab={leftTab}
+            mobileOpen={mobileLeftOpen}
+            compactLandscape={layoutProfile.isCompactLandscape}
+            onTabChange={setLeftTab}
+            onCloseMobile={() => setMobileLeftOpen(false)}
+            book={book}
+            pageIndex={pageIndex}
+            selectedId={selectedId}
+            uploadedAssets={uploadedAssets}
+            uploadedFonts={uploadedFonts}
+            onAddText={handleAddText}
+            onAddShape={handleAddShape}
+            onAddPanel={handleAddPanel}
+            onStartDraw={() => {
+              setDrawMode(true);
+              setSelectedId(null);
+              setMobileLeftOpen(false);
+              notify('Drawing mode active — drag across the page to draw.');
+            }}
+            onTriggerImageUpload={() => {
+              void triggerImagePicker(null);
+            }}
+            onTriggerFontUpload={() => fontInputRef.current?.click()}
+            onInsertAsset={handleInsertAsset}
+            onSelectLayer={(id) => {
+              setSelectedId(id);
+              setMobileLeftOpen(false);
+            }}
+            onToggleVisible={(id) => {
+              const target = page.layers.find((l) => l.id === id);
+              if (target) handleUpdateLayer(id, { visible: target.visible === false ? true : false });
+            }}
+            onToggleLock={(id) => {
+              const target = page.layers.find((l) => l.id === id);
+              if (target) handleUpdateLayer(id, { locked: !target.locked });
+            }}
+            onReorderLayer={handleReorderLayer}
+            onDuplicateLayer={handleDuplicateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onSelectPage={(idx) => {
+              setPageIndex(idx);
+              setSelectedId(null);
+            }}
+            onAddPage={handleAddPage}
+            onDuplicatePage={handleDuplicatePage}
+            onMovePage={handleMovePage}
+            onDeletePage={handleDeletePage}
+            onUpdateBookMeta={(patch) =>
+              setBook((prev) => ({ ...prev, meta: { ...prev.meta, ...patch } }))
+            }
+            onUpdateBookTitle={(title) => setBook((prev) => ({ ...prev, title }))}
+            onUpdatePageSize={(width, height) => {
+              pushHistory();
+              setBook((prev) => ({ ...prev, pageSize: { width, height, unit: 'in' } }));
+            }}
+            onJumpToIssue={(idx, lId) => {
+              setPageIndex(idx);
+              if (lId) {
+                setSelectedId(lId);
+                setMobileLeftOpen(false);
+              }
+            }}
+            onSaveAsTemplate={() => {
+              setMode('templates');
+              setMobileLeftOpen(false);
+            }}
+            onOpenProjectImport={() => projectInputRef.current?.click()}
+          />
+
+          <CanvasStage
+            book={book}
+            pageIndex={pageIndex}
+            selectedId={selectedId}
+            zoom={zoom}
+            showGuides={showGuides}
+            gridSnap={gridSnap}
+            drawMode={drawMode}
+            brush={brush}
+            showStrip={showStrip}
+            layoutPreference={layoutPreference}
+            layoutProfile={layoutProfile}
+            editingTextId={editingTextId}
+            uploadedFonts={uploadedFonts}
+            canUndo={history.length > 0}
+            canRedo={future.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onTriggerFontUpload={() => fontInputRef.current?.click()}
+            onLayoutPreferenceChange={(pref) => {
+              setLayoutPreference(pref);
+              if (pref === 'landscape') {
+                setShowStrip(false);
+              }
+            }}
+            onEditingTextIdChange={setEditingTextId}
+            onZoomChange={setZoom}
+            onToggleGuides={() => setShowGuides((g) => !g)}
+            onToggleGridSnap={() => setGridSnap((s) => !s)}
+            onToggleStrip={() => setShowStrip((s) => !s)}
+            onExitDrawMode={() => setDrawMode(false)}
+            onBrushChange={setBrush}
+            onSelectLayer={setSelectedId}
+            onSelectPage={(idx) => {
+              setPageIndex(idx);
+              setSelectedId(null);
+              setEditingTextId(null);
+            }}
+            onAddPage={handleAddPage}
+            onBeginInteraction={() => {
+              lastEditRef.current = null;
+            }}
+            onUpdateLayer={handleUpdateLayer}
+            onCommitDrawing={({ x, y, w, h, path }) => {
+              handleAddLayer({
+                id: createId(),
+                type: 'drawing',
+                name: `Brush stroke`,
+                x,
+                y,
+                w,
+                h,
+                path,
+                fill: brush.color,
+                strokeWidth: brush.width,
+                opacity: 1,
+                visible: true,
+              });
+              setDrawMode(true); // Stay in draw mode until user clicks Done or Esc
+            }}
+            onSnapSelectedToPage={() => {
+              if (!selectedLayer) return;
+              const fitted = snapToPage(selectedLayer);
+              handleUpdateLayer(
+                selectedLayer.id,
+                { x: fitted.x, y: fitted.y, w: fitted.w, h: fitted.h },
+                true,
+              );
+              notify('Snapped layer cleanly inside the page.');
+            }}
+          />
+
+          <RightInspector
+            mobileOpen={mobileRightOpen}
+            compactLandscape={layoutProfile.isCompactLandscape}
+            onCloseMobile={() => setMobileRightOpen(false)}
+            book={book}
+            page={page}
+            selectedLayer={selectedLayer}
+            uploadedFonts={uploadedFonts}
+            onUpdatePage={(patch) => mutatePage((p) => ({ ...p, ...patch }), true)}
+            onUpdatePageSize={(width, height) => {
+              pushHistory();
+              setBook((prev) => ({ ...prev, pageSize: { width, height, unit: 'in' } }));
+            }}
+            onUpdateLayer={handleUpdateLayer}
+            onAlignLayer={handleAlignLayer}
+            onReorderLayer={handleReorderLayer}
+            onDuplicateLayer={handleDuplicateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onReplaceImage={() => {
+              if (!selectedLayer) return;
+              void triggerImagePicker(selectedLayer.id);
+            }}
+            onTriggerFontUpload={() => fontInputRef.current?.click()}
+            onQuickAddText={() => handleAddText('heading')}
+            onQuickAddImage={() => {
+              void triggerImagePicker(null);
+            }}
+            onClearPage={() => {
+              mutatePage((p) => ({ ...p, layers: [] }), true);
+              setSelectedId(null);
+              notify('Cleared all layers from this page.');
+            }}
+          />
+        </main>
+      )}
+
+      {mode === 'templates' && (
+        <TemplatesView
+          customTemplates={customTemplates}
+          currentBookTitle={book.title}
+          onStartBook={(nextBook) => {
+            pushHistory();
+            setBook(nextBook);
+            setPageIndex(0);
+            setSelectedId(null);
+            setMode('studio');
+            notify(`Opened "${nextBook.title}".`);
+          }}
+          onDeleteCustomTemplate={handleDeleteCustomTemplate}
+          onSaveCurrentAsTemplate={handleSaveAsTemplate}
+        />
+      )}
+
+      {mode === 'preview' && (
+        <PreviewView
+          book={book}
+          initialPageIndex={pageIndex}
+          onPrint={handlePrint}
+          onBackToStudio={() => setMode('studio')}
+        />
+      )}
+
+      {/* Mobile Bottom Navigation Bar (Studio mode only; hidden while soft keyboard or text editor is open) */}
+      {mode === 'studio' && !hideMobileNav && (
+        <nav
+          aria-label="Mobile studio controls"
+          className={`flex shrink-0 items-center justify-around border-t border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] lg:hidden ${
+            layoutProfile.isCompactLandscape ? 'h-11' : 'h-14'
+          }`}
+        >
+          {(
+            [
+              { id: 'create', label: 'Create', icon: Plus },
+              { id: 'layers', label: 'Layers', icon: Layers },
+              { id: 'pages', label: 'Pages', icon: FilePlus2 },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => {
+                setLeftTab(id);
+                setMobileRightOpen(false);
+                setMobileLeftOpen(true);
+              }}
+              className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium ${
+                mobileLeftOpen && leftTab === id
+                  ? 'text-[#d9a45b]'
+                  : 'text-neutral-600 dark:text-neutral-400'
+              }`}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{label}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              setMobileLeftOpen(false);
+              setMobileRightOpen(true);
+            }}
+            className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium ${
+              mobileRightOpen ? 'text-[#d9a45b]' : 'text-neutral-600 dark:text-neutral-400'
+            }`}
+          >
+            <SlidersHorizontal className="h-4 w-4" />
+            <span>Inspect</span>
+          </button>
+        </nav>
+      )}
+
+      <ExportModal
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+        book={book}
+        pageIndex={pageIndex}
+        onPrint={handlePrint}
+        onTriggerImport={() => projectInputRef.current?.click()}
+        onNotify={notify}
+      />
+
+      {/* Clean toast notification banner (replaces alert) */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-16 lg:bottom-5 left-1/2 z-[60] -translate-x-1/2 rounded-lg border border-neutral-200 dark:border-white/15 bg-neutral-900 px-4 py-2 text-xs font-medium text-white shadow-xl"
+        >
+          {toast}
+        </div>
+      )}
+
+      {/* Hidden native file inputs */}
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/*"
+        onChange={handleImageFile}
+        className="hidden"
+      />
+      <input
+        ref={projectInputRef}
+        type="file"
+        accept=".json,.storyforge,application/json"
+        onChange={handleProjectImport}
+        className="hidden"
+      />
+      <input
+        ref={fontInputRef}
+        type="file"
+        accept=".ttf,.otf,.woff,.woff2"
+        onChange={handleFontUpload}
+        className="hidden"
+      />
+
+      {/* Native Print / Save as PDF Container */}
+      <div id="storyforge-print-root">
+        {book.pages.map((p) => (
+          <section
+            key={p.id}
+            className="storyforge-print-page"
+            style={{
+              width: `${book.pageSize.width}in`,
+              height: `${book.pageSize.height}in`,
+              background: p.background || '#fffdf8',
+            }}
+          >
+            {p.layers.map((l) => {
+              if (l.visible === false) return null;
+              const printScale = (book.pageSize.width * 96) / 620;
+              return (
+                <div
+                  key={l.id}
+                  style={{
+                    position: 'absolute',
+                    left: `${l.x}%`,
+                    top: `${l.y}%`,
+                    width: `${l.w}%`,
+                    height: `${l.h}%`,
+                    ...buildLayerVisualStyle(l, printScale),
+                  }}
+                >
+                  <LayerContent layer={l} scale={printScale} />
+                </div>
+              );
+            })}
+          </section>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+````
+
+## src/components/CanvasStage.tsx
+
+````tsx
+import { useEffect, useRef, useState } from 'react';
+import {
+  Grid3X3,
+  LayoutGrid,
+  Magnet,
+  Maximize2,
+  Minus,
+  Monitor,
+  Pencil,
+  PenTool,
+  Plus,
+  Redo2,
+  RotateCw,
+  Smartphone,
+  Undo2,
+  X,
+} from 'lucide-react';
+import {
+  buildDrawingLayerBounds,
+  computeSmartGuides,
+  isCornerHandle,
+  moveLayer,
+  resizeLayerWithContent,
+  snapToGrid,
+  type ResizeHandle,
+} from '../core/geometry';
+import type { BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
+import {
+  computeFitPageWidth,
+  type LayoutPreference,
+  type LayoutProfile,
+} from '../core/viewport';
+import {
+  buildLayerTransform,
+  buildLayerVisualStyle,
+  computeThumbnailDimensions,
+} from '../core/renderStyle';
+import { LayerContent } from './LayerContent';
+import { TextEditorBar } from './TextEditorBar';
+
+interface BrushSettings {
+  color: string;
+  width: number;
+}
+
+interface CanvasStageProps {
+  book: BookDocument;
+  pageIndex: number;
+  selectedId: string | null;
+  zoom: number;
+  showGuides: boolean;
+  gridSnap: boolean;
+  drawMode: boolean;
+  brush: BrushSettings;
+  showStrip: boolean;
+  layoutPreference: LayoutPreference;
+  layoutProfile: LayoutProfile;
+  editingTextId: string | null;
+  uploadedFonts: UploadedFont[];
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  onTriggerFontUpload: () => void;
+  onLayoutPreferenceChange: (pref: LayoutPreference) => void;
+  onEditingTextIdChange: (id: string | null) => void;
+  onZoomChange: (zoom: number) => void;
+  onToggleGuides: () => void;
+  onToggleGridSnap: () => void;
+  onToggleStrip: () => void;
+  onExitDrawMode: () => void;
+  onBrushChange: (brush: BrushSettings) => void;
+  onSelectLayer: (id: string | null) => void;
+  onSelectPage: (index: number) => void;
+  onAddPage: () => void;
+  onBeginInteraction: () => void;
+  onUpdateLayer: (id: string, patch: Partial<Layer>, recordUndo?: boolean) => void;
+  onCommitDrawing: (layerData: { x: number; y: number; w: number; h: number; path: string }) => void;
+  onSnapSelectedToPage: () => void;
+}
+
+const HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+
+// Outer hit-area positioning (28x28px touch target wrapping crisp 12x12px visual handle)
+const HANDLE_STYLES: Record<ResizeHandle, string> = {
+  nw: '-left-3.5 -top-3.5 cursor-nwse-resize',
+  n: 'left-1/2 -top-3.5 -translate-x-1/2 cursor-ns-resize',
+  ne: '-right-3.5 -top-3.5 cursor-nesw-resize',
+  e: '-right-3.5 top-1/2 -translate-y-1/2 cursor-ew-resize',
+  se: '-right-3.5 -bottom-3.5 cursor-nwse-resize',
+  s: 'left-1/2 -bottom-3.5 -translate-x-1/2 cursor-ns-resize',
+  sw: '-left-3.5 -bottom-3.5 cursor-nesw-resize',
+  w: '-left-3.5 top-1/2 -translate-y-1/2 cursor-ew-resize',
+};
+
+type InteractionState =
+  | {
+      kind: 'move';
+      id: string;
+      startX: number;
+      startY: number;
+      origX: number;
+      origY: number;
+      w: number;
+      h: number;
+      rect: DOMRect;
+    }
+  | {
+      kind: 'resize';
+      id: string;
+      layerType: Layer['type'];
+      handle: ResizeHandle;
+      startX: number;
+      startY: number;
+      origX: number;
+      origY: number;
+      origW: number;
+      origH: number;
+      origFontSize?: number;
+      rect: DOMRect;
+    }
+  | {
+      kind: 'rotate';
+      id: string;
+      layer: Layer;
+      cx: number;
+      cy: number;
+      startAngle: number;
+      origRotate: number;
+    };
+
+function buildOverlayRotateTransform(layer: Layer, rotateOverride?: number): string {
+  const rotate = rotateOverride !== undefined ? rotateOverride : layer.rotate ?? 0;
+  return rotate ? `rotate(${rotate}deg)` : '';
+}
+
+export function CanvasStage({
+  book,
+  pageIndex,
+  selectedId,
+  zoom,
+  showGuides,
+  gridSnap,
+  drawMode,
+  brush,
+  showStrip,
+  layoutPreference,
+  layoutProfile,
+  editingTextId,
+  uploadedFonts,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
+  onTriggerFontUpload,
+  onLayoutPreferenceChange,
+  onEditingTextIdChange,
+  onZoomChange,
+  onToggleGuides,
+  onToggleGridSnap,
+  onToggleStrip,
+  onExitDrawMode,
+  onBrushChange,
+  onSelectLayer,
+  onSelectPage,
+  onAddPage,
+  onBeginInteraction,
+  onUpdateLayer,
+  onCommitDrawing,
+  onSnapSelectedToPage,
+}: CanvasStageProps) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLDivElement | null>(null);
+  const hudRef = useRef<HTMLDivElement | null>(null);
+  const pendingPatchRef = useRef<{ id: string; patch: Partial<Layer> } | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const guidesRef = useRef({ v: false, h: false });
+  const [canvasWidth, setCanvasWidth] = useState(560);
+  const [interaction, setInteraction] = useState<InteractionState | null>(null);
+  const [guides, setGuides] = useState({ v: false, h: false });
+  const [drawPoints, setDrawPoints] = useState<Array<[number, number]>>([]);
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const page: BookPage = book.pages[pageIndex] || book.pages[0];
+  const aspect = (book.pageSize.width || 8.5) / (book.pageSize.height || 11);
+  const editingLayer =
+    editingTextId
+      ? page.layers.find((l) => l.id === editingTextId && l.type === 'text') || null
+      : null;
+
+  // Measure available stage area and compute crisp fit width
+  useEffect(() => {
+    const updateSize = () => {
+      if (!wrapRef.current) return;
+      const rect = wrapRef.current.getBoundingClientRect();
+      const fitW = computeFitPageWidth(
+        rect.width,
+        rect.height,
+        aspect,
+        layoutProfile.canvasPaddingX,
+        layoutProfile.canvasPaddingY,
+      );
+      setCanvasWidth(fitW);
+    };
+    updateSize();
+    const obs = new ResizeObserver(updateSize);
+    if (wrapRef.current) obs.observe(wrapRef.current);
+    return () => obs.disconnect();
+  }, [
+    aspect,
+    layoutProfile.canvasPaddingX,
+    layoutProfile.canvasPaddingY,
+    layoutProfile.isKeyboardOpen,
+    layoutProfile.isCompactLandscape,
+    editingTextId,
+  ]);
+
+  // Clear docked text editing when switching selection or page
+  useEffect(() => {
+    if (editingTextId && editingTextId !== selectedId) {
+      onEditingTextIdChange(null);
+    }
+  }, [selectedId, editingTextId, pageIndex, onEditingTextIdChange]);
+
+  // Keep the active text layer scrolled cleanly into view while editing
+  useEffect(() => {
+    if (!editingTextId) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = canvasRef.current?.querySelector(`[data-layer-id="${editingTextId}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editingTextId, layoutProfile.isKeyboardOpen, layoutProfile.isCompactLandscape]);
+
+  // Track active pointer drag / resize / rotate with direct rAF DOM writes (zero lag even with large uploaded images)
+  useEffect(() => {
+    if (!interaction) return;
+
+    const currentTextScale = (canvasWidth * (zoom / 100)) / 620;
+    const setHudText = (label: string) => {
+      if (hudRef.current) {
+        hudRef.current.textContent = label;
+      }
+    };
+    const updateGuides = (v: boolean, h: boolean) => {
+      if (guidesRef.current.v !== v || guidesRef.current.h !== h) {
+        guidesRef.current = { v, h };
+        setGuides({ v, h });
+      }
+    };
+
+    const getLayerEl = (id: string) =>
+      canvasRef.current?.querySelector(`[data-layer-id="${id}"]`) as HTMLElement | null;
+    const getOverlayEl = () =>
+      canvasRef.current?.querySelector('[data-selection-overlay]') as HTMLElement | null;
+
+    let latestEvent: PointerEvent | null = null;
+    let moved = false;
+
+    const applyFrame = () => {
+      rafRef.current = null;
+      const e = latestEvent;
+      if (!e) return;
+      const el = getLayerEl(interaction.id);
+      const overlayEl = getOverlayEl();
+
+      if (interaction.kind === 'move') {
+        const dx = ((e.clientX - interaction.startX) / interaction.rect.width) * 100;
+        const dy = ((e.clientY - interaction.startY) / interaction.rect.height) * 100;
+        let next = moveLayer(
+          { x: interaction.origX, y: interaction.origY, w: interaction.w, h: interaction.h },
+          { dx, dy },
+          100,
+        );
+        if (gridSnap) {
+          next = { ...next, x: snapToGrid(next.x), y: snapToGrid(next.y) };
+          updateGuides(false, false);
+        } else {
+          const smart = computeSmartGuides(next, 1.5);
+          next = { ...next, x: smart.snappedX, y: smart.snappedY };
+          updateGuides(smart.verticalCenter, smart.horizontalCenter);
+        }
+        if (el) {
+          el.style.left = `${next.x}%`;
+          el.style.top = `${next.y}%`;
+        }
+        if (overlayEl) {
+          overlayEl.style.left = `${next.x}%`;
+          overlayEl.style.top = `${next.y}%`;
+        }
+        pendingPatchRef.current = { id: interaction.id, patch: { x: next.x, y: next.y } };
+        setHudText(`X ${next.x.toFixed(0)}% · Y ${next.y.toFixed(0)}%`);
+      } else if (interaction.kind === 'resize') {
+        const dx = ((e.clientX - interaction.startX) / interaction.rect.width) * 100;
+        const dy = ((e.clientY - interaction.startY) / interaction.rect.height) * 100;
+        const next = resizeLayerWithContent({
+          orig: {
+            x: interaction.origX,
+            y: interaction.origY,
+            w: interaction.origW,
+            h: interaction.origH,
+          },
+          handle: interaction.handle,
+          delta: { dx, dy },
+          layerType: interaction.layerType,
+          origFontSize: interaction.origFontSize,
+          lockAspect:
+            isCornerHandle(interaction.handle) && !e.shiftKey
+              ? interaction.layerType === 'image' || interaction.layerType === 'text'
+              : false,
+          minSize: 3,
+        });
+        if (el) {
+          el.style.left = `${next.x}%`;
+          el.style.top = `${next.y}%`;
+          el.style.width = `${next.w}%`;
+          el.style.height = `${next.h}%`;
+          if (next.fontSize !== undefined) {
+            const textInner = el.querySelector('[data-layer-text]') as HTMLElement | null;
+            if (textInner) {
+              textInner.style.fontSize = `${Math.max(2, next.fontSize * currentTextScale)}px`;
+            }
+          }
+        }
+        if (overlayEl) {
+          overlayEl.style.left = `${next.x}%`;
+          overlayEl.style.top = `${next.y}%`;
+          overlayEl.style.width = `${next.w}%`;
+          overlayEl.style.height = `${next.h}%`;
+        }
+        const patch: Partial<Layer> = { x: next.x, y: next.y, w: next.w, h: next.h };
+        if (next.fontSize !== undefined) patch.fontSize = next.fontSize;
+        pendingPatchRef.current = { id: interaction.id, patch };
+        setHudText(
+          next.fontSize !== undefined
+            ? `${Math.round(next.w)}% × ${Math.round(next.h)}% · ${Math.round(next.fontSize)}px`
+            : `${Math.round(next.w)}% × ${Math.round(next.h)}%`,
+        );
+      } else if (interaction.kind === 'rotate') {
+        const currentAngle = Math.atan2(e.clientY - interaction.cy, e.clientX - interaction.cx);
+        const deg = Math.round(
+          interaction.origRotate + ((currentAngle - interaction.startAngle) * 180) / Math.PI,
+        );
+        if (el) {
+          const nextTransform = buildLayerTransform(interaction.layer, deg);
+          el.style.transform = nextTransform || '';
+        }
+        if (overlayEl) {
+          overlayEl.style.transform = buildOverlayRotateTransform(interaction.layer, deg) || '';
+        }
+        pendingPatchRef.current = { id: interaction.id, patch: { rotate: deg } };
+        setHudText(`${deg}°`);
+      }
+    };
+
+    const handleMove = (e: PointerEvent) => {
+      if (
+        longPressTimerRef.current !== null &&
+        interaction.kind === 'move' &&
+        Math.hypot(e.clientX - interaction.startX, e.clientY - interaction.startY) > 8
+      ) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      // A tap with slight finger jitter is not a move
+      if (!moved && 'startX' in interaction && Math.hypot(e.clientX - interaction.startX, e.clientY - interaction.startY) < 4) {
+        return;
+      }
+      moved = true;
+      latestEvent = e;
+      if (rafRef.current === null) {
+        rafRef.current = window.requestAnimationFrame(applyFrame);
+      }
+    };
+
+    const handleUp = () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+        applyFrame();
+      }
+      const pending = pendingPatchRef.current;
+      pendingPatchRef.current = null;
+      if (pending) {
+        onUpdateLayer(pending.id, pending.patch, true);
+      }
+      updateGuides(false, false);
+      setInteraction(null);
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+    };
+  }, [interaction, gridSnap, onUpdateLayer, canvasWidth, zoom]);
+
+  const toCanvasPercent = (clientX: number, clientY: number): [number, number] | null => {
+    if (!canvasRef.current) return null;
+    const rect = canvasRef.current.getBoundingClientRect();
+    return [
+      Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100)),
+      Math.max(0, Math.min(100, ((clientY - rect.top) / rect.height) * 100)),
+    ];
+  };
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (drawMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pt = toCanvasPercent(e.clientX, e.clientY);
+      if (pt) {
+        setDrawPoints([pt]);
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }
+      return;
+    }
+    if (e.target === e.currentTarget) {
+      onSelectLayer(null);
+      onEditingTextIdChange(null);
+    }
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!drawMode || drawPoints.length === 0) return;
+    const pt = toCanvasPercent(e.clientX, e.clientY);
+    if (pt) {
+      setDrawPoints((prev) => [...prev, pt]);
+    }
+  };
+
+  const handleStagePointerUp = () => {
+    if (!drawMode || drawPoints.length === 0) return;
+    if (drawPoints.length > 1) {
+      onCommitDrawing(buildDrawingLayerBounds(drawPoints));
+    }
+    setDrawPoints([]);
+  };
+
+  const startLayerDrag = (e: React.PointerEvent<HTMLDivElement>, layer: Layer) => {
+    if (drawMode || editingTextId === layer.id) return;
+    e.stopPropagation();
+    onSelectLayer(layer.id);
+    if (layer.locked || !canvasRef.current) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore on synthetic events
+    }
+    onBeginInteraction();
+    pendingPatchRef.current = null;
+
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    if (layer.type === 'text') {
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        pendingPatchRef.current = null;
+        setInteraction(null);
+        try {
+          navigator.vibrate?.(18);
+        } catch {
+          // ignore if unsupported
+        }
+        onEditingTextIdChange(layer.id);
+      }, 420);
+    }
+
+    setInteraction({
+      kind: 'move',
+      id: layer.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: layer.x,
+      origY: layer.y,
+      w: layer.w,
+      h: layer.h,
+      rect: canvasRef.current.getBoundingClientRect(),
+    });
+  };
+
+  const startLayerResize = (
+    e: React.PointerEvent<HTMLDivElement>,
+    layer: Layer,
+    handle: ResizeHandle,
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (layer.locked || !canvasRef.current) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore on synthetic events
+    }
+    onBeginInteraction();
+    pendingPatchRef.current = null;
+    setInteraction({
+      kind: 'resize',
+      id: layer.id,
+      layerType: layer.type,
+      handle,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: layer.x,
+      origY: layer.y,
+      origW: layer.w,
+      origH: layer.h,
+      origFontSize: layer.fontSize ?? 24,
+      rect: canvasRef.current.getBoundingClientRect(),
+    });
+  };
+
+  const startLayerRotate = (e: React.PointerEvent<HTMLButtonElement>, layer: Layer) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (layer.locked || !canvasRef.current) return;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore on synthetic events
+    }
+    const rect = canvasRef.current.getBoundingClientRect();
+    const cx = rect.left + ((layer.x + layer.w / 2) / 100) * rect.width;
+    const cy = rect.top + ((layer.y + layer.h / 2) / 100) * rect.height;
+    onBeginInteraction();
+    pendingPatchRef.current = null;
+    setInteraction({
+      kind: 'rotate',
+      id: layer.id,
+      layer,
+      cx,
+      cy,
+      startAngle: Math.atan2(e.clientY - cy, e.clientX - cx),
+      origRotate: layer.rotate ?? 0,
+    });
+  };
+
+  const renderedWidth = Math.round(canvasWidth * (zoom / 100));
+  const textScale = renderedWidth / 620;
+  const effectiveShowStrip = showStrip && !layoutProfile.isKeyboardOpen;
+  const deskPadClass = layoutProfile.isKeyboardOpen
+    ? 'p-2'
+    : layoutProfile.isCompactLandscape
+      ? 'p-3'
+      : layoutProfile.isCompactPortrait
+        ? 'p-4'
+        : 'p-6 sm:p-10';
+
+  return (
+    <section className="relative flex min-w-0 flex-1 flex-col bg-[#eae7e1] dark:bg-[#0d0f14] overflow-hidden">
+      {/* Compact Canvas Toolbar */}
+      <div
+        className={`flex shrink-0 items-center justify-between gap-1.5 sm:gap-2 border-b border-neutral-200/80 dark:border-white/[0.06] bg-white/70 dark:bg-[#12151d]/80 px-2 sm:px-3 backdrop-blur-sm overflow-x-auto ${
+          layoutProfile.chromeCompact ? 'h-9' : 'h-11'
+        }`}
+      >
+        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onUndo}
+            disabled={!canUndo}
+            aria-label="Undo"
+            title="Undo (Ctrl+Z)"
+            className="flex h-7 w-7 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onRedo}
+            disabled={!canRedo}
+            aria-label="Redo"
+            title="Redo (Ctrl+Shift+Z)"
+            className="flex h-7 w-7 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+          </button>
+          <span className="mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
+          <button
+            type="button"
+            onClick={() => onZoomChange(100)}
+            title="Fit page"
+            className="inline-flex h-7 items-center gap-1 rounded px-1.5 sm:px-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Fit</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onZoomChange(Math.max(40, zoom - 15))}
+            aria-label="Zoom out"
+            className="flex h-7 w-6 sm:w-7 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <span className="w-9 sm:w-11 text-center font-mono text-[10px] sm:text-[11px] tabular-nums text-neutral-600 dark:text-neutral-400">
+            {zoom}%
+          </span>
+          <button
+            type="button"
+            onClick={() => onZoomChange(Math.min(180, zoom + 15))}
+            aria-label="Zoom in"
+            className="flex h-7 w-6 sm:w-7 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleGuides}
+            title="Toggle margin safe guides"
+            className={`inline-flex h-7 items-center gap-1.5 rounded px-1.5 sm:px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              showGuides
+                ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+            }`}
+          >
+            <Grid3X3 className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">Guides</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleGridSnap}
+            title="Snap layers to grid while dragging"
+            className={`inline-flex h-7 items-center gap-1.5 rounded px-1.5 sm:px-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              gridSnap
+                ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+            }`}
+          >
+            <Magnet className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">Snap</span>
+          </button>
+          {selectedId && (
+            <button
+              type="button"
+              onClick={onSnapSelectedToPage}
+              className="hidden sm:inline-flex h-7 items-center rounded px-2 text-xs font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] whitespace-nowrap"
+            >
+              Fit in page
+            </button>
+          )}
+          <span className="mx-0.5 sm:mx-1 h-4 w-px bg-neutral-200 dark:bg-white/10" />
+          {/* Layout Orientation Mode Switcher */}
+          <div
+            role="group"
+            aria-label="Layout orientation"
+            className="flex items-center rounded border border-neutral-200/90 dark:border-white/10 bg-neutral-100/80 dark:bg-white/[0.04] p-0.5"
+          >
+            {(
+              [
+                { id: 'auto', label: 'Auto', title: 'Automatic responsive layout', icon: Monitor },
+                { id: 'portrait', label: 'Port', title: 'Portrait layout', icon: Smartphone },
+                { id: 'landscape', label: 'Land', title: 'Landscape layout', icon: Smartphone },
+              ] as const
+            ).map(({ id, label, title, icon: Icon }) => {
+              const active = layoutPreference === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={title}
+                  aria-label={title}
+                  aria-pressed={active}
+                  onClick={() => onLayoutPreferenceChange(id)}
+                  className={`inline-flex h-6 items-center gap-1 rounded px-1 sm:px-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-white dark:bg-[#232836] text-[#9a6b2b] dark:text-[#e5b874] shadow-sm'
+                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon
+                    className={`h-3 w-3 shrink-0 ${id === 'landscape' ? 'rotate-90' : ''}`}
+                  />
+                  <span className="hidden sm:inline">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <span className="mx-0.5 sm:mx-1 h-4 w-px bg-neutral-200 dark:bg-white/10" />
+          <button
+            type="button"
+            onClick={onAddPage}
+            aria-label="Add page"
+            className="inline-flex h-7 items-center gap-1 rounded px-1.5 sm:px-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] whitespace-nowrap"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Page</span>
+          </button>
+          <button
+            type="button"
+            onClick={onToggleStrip}
+            title="Toggle page strip"
+            className={`inline-flex h-7 items-center gap-1 rounded px-1.5 sm:px-2 text-xs font-medium whitespace-nowrap ${
+              effectiveShowStrip
+                ? 'bg-neutral-200/80 dark:bg-white/[0.08] text-neutral-900 dark:text-white'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+            }`}
+          >
+            <LayoutGrid className="h-3.5 w-3.5" />
+            <span className="font-mono text-[11px] tabular-nums">{book.pages.length}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Keyboard-safe docked text editor bar */}
+      {editingLayer && (
+        <TextEditorBar
+          layer={editingLayer}
+          compact={layoutProfile.chromeCompact || layoutProfile.isKeyboardOpen}
+          uploadedFonts={uploadedFonts}
+          onTriggerFontUpload={onTriggerFontUpload}
+          onUpdate={(patch, rec) => onUpdateLayer(editingLayer.id, patch, rec)}
+          onDone={() => onEditingTextIdChange(null)}
+        />
+      )}
+
+      {/* Live Brush Floating Bar (only visible while drawing) */}
+      {drawMode && (
+        <div className="absolute left-1/2 top-14 z-20 flex -translate-x-1/2 items-center gap-3 rounded-lg border border-neutral-200 dark:border-white/12 bg-white dark:bg-[#1a1d27] px-3 py-2 shadow-lg">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-100 whitespace-nowrap">
+            <PenTool className="h-3.5 w-3.5 text-[#d9a45b]" />
+            <span>Draw mode</span>
+          </div>
+          <input
+            type="color"
+            value={brush.color}
+            onChange={(e) => onBrushChange({ ...brush, color: e.target.value })}
+            aria-label="Brush color"
+            className="h-6 w-7 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
+          />
+          <label className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
+            <span>Size</span>
+            <input
+              type="range"
+              min={1}
+              max={18}
+              value={brush.width}
+              onChange={(e) => onBrushChange({ ...brush, width: Number(e.target.value) })}
+              className="studio-slider w-20"
+            />
+            <span className="w-5 font-mono tabular-nums text-neutral-800 dark:text-neutral-200">
+              {brush.width}
+            </span>
+          </label>
+          <button
+            type="button"
+            onClick={onExitDrawMode}
+            className="inline-flex h-6 items-center gap-1 rounded bg-neutral-100 dark:bg-white/10 px-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-white/20"
+          >
+            <X className="h-3 w-3" />
+            <span>Done</span>
+          </button>
+        </div>
+      )}
+
+      {/* Main Drafting Desk */}
+      <div
+        ref={wrapRef}
+        className={`studio-dot-grid relative flex flex-1 items-center justify-center overflow-auto ${deskPadClass}`}
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget && !drawMode) {
+            onSelectLayer(null);
+            onEditingTextIdChange(null);
+          }
+        }}
+      >
+        <div
+          ref={canvasRef}
+          data-testid="book-page-canvas"
+          aria-label={`Page ${pageIndex + 1}: ${page.name}`}
+          onPointerDown={handleStagePointerDown}
+          onPointerMove={handleStagePointerMove}
+          onPointerUp={handleStagePointerUp}
+          style={{
+            width: `${renderedWidth}px`,
+            aspectRatio: `${book.pageSize.width} / ${book.pageSize.height}`,
+            background: page.background || '#fffdf8',
+            touchAction: drawMode ? 'none' : 'auto',
+          }}
+          className={`relative shrink-0 shadow-[0_24px_70px_rgba(0,0,0,0.28)] dark:shadow-[0_28px_80px_rgba(0,0,0,0.62)] transition-shadow ${
+            drawMode ? 'cursor-crosshair ring-2 ring-[#d9a45b]' : ''
+          }`}
+        >
+          {/* Safe-area margin & center guides */}
+          {showGuides && (
+            <div className="pointer-events-none absolute inset-[7%] z-10 border border-dashed border-[#8a704c]/40" />
+          )}
+          {guides.v && (
+            <div className="pointer-events-none absolute inset-y-0 left-1/2 z-30 w-px -translate-x-1/2 bg-[#d9a45b]" />
+          )}
+          {guides.h && (
+            <div className="pointer-events-none absolute inset-x-0 top-1/2 z-30 h-px -translate-y-1/2 bg-[#d9a45b]" />
+          )}
+
+          {/* Layer Stack (clipped at exact page border in true document z-order so canvas matches thumbnails, preview, PDF, and PNG) */}
+          <div className="absolute inset-0 overflow-hidden pointer-events-none">
+          {page.layers.map((layer) => {
+            if (layer.visible === false) return null;
+            const isInteracting = interaction?.id === layer.id;
+            const isEditing = editingTextId === layer.id;
+
+            return (
+              <div
+                key={layer.id}
+                role="group"
+                aria-label={layer.name}
+                data-layer-id={layer.id}
+                onPointerDown={(e) => startLayerDrag(e, layer)}
+                onDoubleClick={(e) => {
+                  if (layer.type === 'text' && !layer.locked) {
+                    e.stopPropagation();
+                    onSelectLayer(layer.id);
+                    onBeginInteraction();
+                    onEditingTextIdChange(layer.id);
+                  }
+                }}
+                style={{
+                  left: `${layer.x}%`,
+                  top: `${layer.y}%`,
+                  width: `${layer.w}%`,
+                  height: `${layer.h}%`,
+                  ...buildLayerVisualStyle(layer, textScale),
+                  touchAction: !layer.locked && !drawMode && !isEditing ? 'none' : 'auto',
+                  willChange: isInteracting ? 'left, top, width, height, transform' : undefined,
+                }}
+                className={`pointer-events-auto absolute ${
+                  layer.locked
+                    ? 'cursor-default'
+                    : isEditing
+                      ? 'cursor-text'
+                      : isInteracting
+                        ? 'cursor-grabbing'
+                        : 'cursor-grab'
+                } ${
+                  layer.id === selectedId
+                    ? ''
+                    : 'hover:outline hover:outline-1 hover:outline-[#d9a45b]/60'
+                }`}
+              >
+                <LayerContent
+                  layer={layer}
+                  scale={textScale}
+                  interactive={false}
+                  isEditingText={false}
+                />
+              </div>
+            );
+          })}
+          </div>
+
+          {/* Separate sharp z-30 selection outline & handles overlay (never alters layer z-order or inherits blur/opacity) */}
+          {(() => {
+            const sel =
+              !drawMode && selectedId
+                ? page.layers.find((l) => l.id === selectedId && l.visible !== false)
+                : null;
+            if (!sel || editingTextId === sel.id) return null;
+            const isInteracting = interaction?.id === sel.id;
+            return (
+              <div
+                data-selection-overlay=""
+                style={{
+                  left: `${sel.x}%`,
+                  top: `${sel.y}%`,
+                  width: `${sel.w}%`,
+                  height: `${sel.h}%`,
+                  transform: buildOverlayRotateTransform(sel) || undefined,
+                }}
+                className="pointer-events-none absolute z-30 outline outline-2 outline-[#d9a45b]"
+              >
+                {/* Layer label tag */}
+                <span className="pointer-events-none absolute -top-6 left-0 max-w-[140px] truncate rounded bg-[#d9a45b] px-1.5 py-0.5 text-[10px] font-semibold text-[#111318] shadow-sm">
+                  {sel.name}
+                </span>
+
+                {!sel.locked && (
+                  <>
+                    {/* Single-tap mobile text editor trigger anchored below box so it never collides with rotation handle */}
+                    {sel.type === 'text' && !isInteracting && (
+                      <button
+                        type="button"
+                        aria-label={`Edit text for ${sel.name}`}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onBeginInteraction();
+                          onEditingTextIdChange(sel.id);
+                        }}
+                        className="pointer-events-auto absolute -bottom-8 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 rounded bg-[#14171f] px-2 py-1 text-[10px] font-semibold text-[#f2d09a] ring-1 ring-[#d9a45b]/80 shadow-md hover:bg-[#1f2432] transition-colors whitespace-nowrap z-30"
+                      >
+                        <Pencil className="h-2.5 w-2.5" />
+                        <span>Edit text</span>
+                      </button>
+                    )}
+
+                    {/* Rotation handle with generous touch hit area */}
+                    <button
+                      type="button"
+                      aria-label={`Rotate ${sel.name}`}
+                      style={{ touchAction: 'none' }}
+                      onPointerDown={(e) => startLayerRotate(e, sel)}
+                      className="pointer-events-auto absolute -top-10 left-1/2 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full"
+                    >
+                      <span className="flex h-5 w-5 items-center justify-center rounded-full border border-[#d9a45b] bg-[#14171f] text-[#d9a45b] shadow-sm hover:scale-110 transition-transform">
+                        <RotateCw className="h-2.5 w-2.5" />
+                      </span>
+                    </button>
+
+                    {/* 8 resize handles with generous 28x28px touch hit targets */}
+                    {HANDLES.map((handle) => (
+                      <div
+                        key={handle}
+                        aria-label={`Resize ${handle}`}
+                        style={{ touchAction: 'none' }}
+                        onPointerDown={(e) => startLayerResize(e, sel, handle)}
+                        className={`pointer-events-auto absolute flex h-7 w-7 items-center justify-center ${HANDLE_STYLES[handle]}`}
+                      >
+                        <span
+                          className={`h-3 w-3 border border-[#d9a45b] bg-white shadow-sm ${
+                            isCornerHandle(handle) ? 'rounded-full' : 'rounded-[2px]'
+                          }`}
+                        />
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Live drag / resize / rotate HUD readout */}
+          {interaction && (
+            <div
+              ref={hudRef}
+              aria-live="polite"
+              className="pointer-events-none absolute left-1/2 top-2 z-50 -translate-x-1/2 rounded bg-[#14171f]/95 px-2.5 py-1 font-mono text-[10px] font-semibold tabular-nums text-[#f2d09a] ring-1 ring-[#d9a45b]/60 shadow-lg whitespace-nowrap"
+            >
+              {interaction.kind === 'rotate'
+                ? `${interaction.origRotate}°`
+                : interaction.kind === 'resize'
+                  ? `${Math.round(interaction.origW)}% × ${Math.round(interaction.origH)}%`
+                  : `X ${Math.round(interaction.origX)}% · Y ${Math.round(interaction.origY)}%`}
+            </div>
+          )}
+
+          {/* Live Freehand Drawing Preview */}
+          {drawPoints.length > 1 && (
+            <svg
+              viewBox="0 0 100 100"
+              preserveAspectRatio="none"
+              className="pointer-events-none absolute inset-0 z-40 h-full w-full"
+            >
+              <polyline
+                fill="none"
+                stroke={brush.color}
+                strokeWidth={brush.width}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
+                points={drawPoints.map(([x, y]) => `${x},${y}`).join(' ')}
+              />
+            </svg>
+          )}
+        </div>
+      </div>
+
+      {/* Collapsible Page Thumbnail Strip */}
+      {effectiveShowStrip && (
+        <div
+          className={`flex shrink-0 items-center gap-3 overflow-x-auto border-t border-neutral-200/80 dark:border-white/[0.06] bg-white/85 dark:bg-[#12151d]/90 px-4 ${
+            layoutProfile.isCompactLandscape ? 'h-[84px] py-1.5' : 'h-[106px] py-2'
+          }`}
+        >
+          {book.pages.map((p, idx) => {
+            const active = idx === pageIndex;
+            const thumbDims = computeThumbnailDimensions(aspect, 54, 68);
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => onSelectPage(idx)}
+                className="group flex shrink-0 flex-col items-center gap-1 focus-visible:outline-none"
+              >
+                <div
+                  style={{
+                    width: `${thumbDims.width}px`,
+                    height: `${thumbDims.height}px`,
+                    background: p.background || '#fffdf8',
+                  }}
+                  className={`relative overflow-hidden rounded-[2px] shadow-sm transition-all ${
+                    active
+                      ? 'ring-2 ring-[#d9a45b] ring-offset-2 ring-offset-white dark:ring-offset-[#12151d]'
+                      : 'ring-1 ring-neutral-300 dark:ring-white/15 group-hover:ring-[#d9a45b]/60'
+                  }`}
+                >
+                  {p.layers.map((l) =>
+                    l.visible === false ? null : (
+                      <div
+                        key={l.id}
+                        style={{
+                          left: `${l.x}%`,
+                          top: `${l.y}%`,
+                          width: `${l.w}%`,
+                          height: `${l.h}%`,
+                          ...buildLayerVisualStyle(l, thumbDims.scale),
+                        }}
+                        className="absolute overflow-hidden"
+                      >
+                        <LayerContent layer={l} scale={thumbDims.scale} />
+                      </div>
+                    ),
+                  )}
+                </div>
+                <span
+                  className={`max-w-[74px] truncate text-[10px] font-medium tabular-nums ${
+                    active ? 'text-[#9a6b2b] dark:text-[#e5b874]' : 'text-neutral-500 dark:text-neutral-400'
+                  }`}
+                >
+                  {idx + 1} · {p.name}
+                </span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={onAddPage}
+            aria-label="Add new page"
+            className="flex h-[68px] w-[54px] shrink-0 flex-col items-center justify-center gap-1 rounded-[2px] border border-dashed border-neutral-300 dark:border-white/20 text-neutral-500 dark:text-neutral-400 hover:border-[#d9a45b] hover:text-[#d9a45b] transition-colors mb-3"
+          >
+            <Plus className="h-4 w-4" />
+            <span className="text-[10px] font-medium">New</span>
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+````
+
+## src/components/TextEditorBar.tsx
+
+````tsx
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  Bold,
+  Check,
+  Italic,
+  Minus,
+  Plus,
+  RemoveFormatting,
+  Underline,
+  Upload,
+} from 'lucide-react';
+import type { Layer, UploadedFont } from '../core/model';
+import {
+  applyStyleToRange,
+  clearStyleInRange,
+  DEFAULT_TEXT_FONT,
+  extractWordTokens,
+  getRangeStyleSummary,
+  shiftSpansForTextEdit,
+  stripSpanProp,
+  TEXT_COLOR_SWATCHES,
+} from '../core/richText';
+import { FONT_CATEGORIES, FONT_OPTIONS } from '../core/templates';
+
+interface TextEditorBarProps {
+  layer: Layer;
+  compact: boolean;
+  uploadedFonts: UploadedFont[];
+  onTriggerFontUpload: () => void;
+  onUpdate: (patch: Partial<Layer>, recordUndo?: boolean) => void;
+  onDone: () => void;
+}
+
+/**
+ * Keyboard-safe rich text editor bar anchored inside the visible canvas region.
+ * Supports whole-container text color/font/styles AND individual selected-word
+ * recoloring, bold, italic, underline, font family, and clickable mobile word chips.
+ */
+export function TextEditorBar({
+  layer,
+  compact,
+  uploadedFonts,
+  onTriggerFontUpload,
+  onUpdate,
+  onDone,
+}: TextEditorBarProps) {
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const selRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
+  const [sel, setSel] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
+
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.focus();
+    const len = el.value.length;
+    el.setSelectionRange(len, len);
+    selRef.current = { start: len, end: len };
+    setSel({ start: len, end: len });
+  }, [layer.id]);
+
+  const syncSelection = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    const next = { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0 };
+    if (selRef.current.start !== next.start || selRef.current.end !== next.end) {
+      selRef.current = next;
+      setSel(next);
+    }
+  };
+
+  useEffect(() => {
+    const onSelectionChange = () => {
+      if (document.activeElement === inputRef.current) {
+        syncSelection();
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  }, []);
+
+  const restoreSelection = (start: number, end: number) => {
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      const max = el.value.length;
+      el.setSelectionRange(Math.min(start, max), Math.min(end, max));
+    });
+  };
+
+  const selectWordRange = (start: number, end: number) => {
+    selRef.current = { start, end };
+    setSel({ start, end });
+    restoreSelection(start, end);
+  };
+
+  const text = layer.text ?? '';
+  const wordTokens = useMemo(() => extractWordTokens(text, 24), [text]);
+  const hasSelection = sel.end > sel.start;
+  const defaults = {
+    fill: layer.fill || '#1e2028',
+    bold: Boolean(layer.bold),
+    italic: Boolean(layer.italic),
+    underline: Boolean(layer.underline),
+    fontFamily: layer.fontFamily || DEFAULT_TEXT_FONT,
+  };
+  const activeStyle = getRangeStyleSummary(text, layer.textSpans, sel.start, sel.end, defaults);
+  const hasAnySpans = Array.isArray(layer.textSpans) && layer.textSpans.length > 0;
+
+  const applyColor = (hex: string, forceWhole = false) => {
+    const current = selRef.current;
+    if (!forceWhole && current.end > current.start) {
+      const nextSpans = applyStyleToRange(text, layer.textSpans, current.start, current.end, {
+        fill: hex,
+      });
+      onUpdate({ textSpans: nextSpans }, true);
+      restoreSelection(current.start, current.end);
+    } else {
+      onUpdate({ fill: hex, textSpans: stripSpanProp(layer.textSpans, 'fill') }, true);
+    }
+  };
+
+  const applyFont = (fontFamily: string, forceWhole = false) => {
+    const current = selRef.current;
+    if (!forceWhole && current.end > current.start) {
+      const nextSpans = applyStyleToRange(text, layer.textSpans, current.start, current.end, {
+        fontFamily,
+      });
+      onUpdate({ textSpans: nextSpans }, true);
+      restoreSelection(current.start, current.end);
+    } else {
+      onUpdate({ fontFamily, textSpans: stripSpanProp(layer.textSpans, 'fontFamily') }, true);
+    }
+  };
+
+  const toggleFormat = (prop: 'bold' | 'italic' | 'underline') => {
+    const current = selRef.current;
+    if (current.end > current.start) {
+      const summary = getRangeStyleSummary(
+        text,
+        layer.textSpans,
+        current.start,
+        current.end,
+        defaults,
+      );
+      const nextSpans = applyStyleToRange(text, layer.textSpans, current.start, current.end, {
+        [prop]: !summary[prop],
+      });
+      onUpdate({ textSpans: nextSpans }, true);
+      restoreSelection(current.start, current.end);
+    } else {
+      onUpdate({ [prop]: !defaults[prop] }, true);
+    }
+  };
+
+  const clearFormatting = () => {
+    const current = selRef.current;
+    if (current.end > current.start) {
+      const nextSpans = clearStyleInRange(text, layer.textSpans, current.start, current.end);
+      onUpdate({ textSpans: nextSpans }, true);
+      restoreSelection(current.start, current.end);
+    } else {
+      onUpdate({ textSpans: [] }, true);
+    }
+  };
+
+  const activeColor = activeStyle.fill.startsWith('#') ? activeStyle.fill : '#1e2028';
+
+  return (
+    <div
+      role="region"
+      aria-label={`Editing ${layer.name}`}
+      onPointerDown={(e) => e.stopPropagation()}
+      className="z-40 shrink-0 border-b border-[#d9a45b]/50 bg-white dark:bg-[#171b25] px-3 py-2 shadow-lg"
+    >
+      <div className={`mx-auto flex max-w-2xl flex-col ${compact ? 'gap-1.5' : 'gap-2'}`}>
+        <div className="flex items-start gap-2">
+          <textarea
+            ref={inputRef}
+            rows={compact ? 1 : 2}
+            value={text}
+            onSelect={syncSelection}
+            onKeyUp={syncSelection}
+            onMouseUp={syncSelection}
+            onTouchEnd={syncSelection}
+            onChange={(e) => {
+              const nextText = e.target.value;
+              const shiftedSpans = shiftSpansForTextEdit(text, nextText, layer.textSpans);
+              onUpdate({ text: nextText, textSpans: shiftedSpans }, true);
+              selRef.current = {
+                start: e.target.selectionStart ?? nextText.length,
+                end: e.target.selectionEnd ?? nextText.length,
+              };
+              setSel(selRef.current);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                onDone();
+              }
+            }}
+            placeholder="Highlight or tap a word below to style it..."
+            aria-label={`Text content for ${layer.name}`}
+            className="min-w-0 flex-1 resize-none rounded-md border border-neutral-300 dark:border-white/15 bg-neutral-50 dark:bg-[#0f1219] px-2.5 py-1.5 text-sm leading-snug text-neutral-900 dark:text-[#f2f0ec] focus:border-[#d9a45b] focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={onDone}
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md bg-[#d9a45b] px-3 text-xs font-semibold text-[#111318] hover:bg-[#e5b46e] transition-colors whitespace-nowrap"
+          >
+            <Check className="h-3.5 w-3.5" />
+            <span>Done</span>
+          </button>
+        </div>
+
+        {/* One-tap word selector strip (great for phones when dragging selection handles feels small) */}
+        {wordTokens.length > 0 && (
+          <div
+            aria-label="Quick word selection"
+            className="flex items-center gap-1 overflow-x-auto pb-0.5"
+          >
+            <span className="shrink-0 text-[10px] font-medium text-neutral-400 mr-0.5">
+              Words:
+            </span>
+            {wordTokens.map((tok) => {
+              const selected = sel.start === tok.start && sel.end === tok.end;
+              return (
+                <button
+                  key={`${tok.start}-${tok.end}`}
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => selectWordRange(tok.start, tok.end)}
+                  className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    selected
+                      ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
+                      : 'border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.03] text-neutral-700 dark:text-neutral-300 hover:border-[#d9a45b]'
+                  }`}
+                >
+                  {tok.word}
+                </button>
+              );
+            })}
+            {hasSelection && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => selectWordRange(text.length, text.length)}
+                className="shrink-0 rounded border border-neutral-200 dark:border-white/10 px-1.5 py-0.5 text-[10px] font-medium text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 whitespace-nowrap"
+              >
+                All
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Text color & selection scope row */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5">
+            <span
+              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap ${
+                hasSelection
+                  ? 'bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
+                  : 'bg-neutral-100 dark:bg-white/[0.06] text-neutral-500 dark:text-neutral-400'
+              }`}
+            >
+              {hasSelection ? `${sel.end - sel.start} selected` : 'All text'}
+            </span>
+            <label
+              title={hasSelection ? 'Color selected text' : 'Color whole text'}
+              className="relative flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded border border-neutral-300 dark:border-white/20"
+            >
+              <input
+                type="color"
+                aria-label={hasSelection ? 'Selected text color' : 'Whole text color'}
+                value={activeColor}
+                onChange={(e) => applyColor(e.target.value, false)}
+                className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+              />
+              <span style={{ backgroundColor: activeColor }} className="h-full w-full" />
+            </label>
+            <div className="flex items-center gap-1">
+              {TEXT_COLOR_SWATCHES.map((swatch) => (
+                <button
+                  key={swatch}
+                  type="button"
+                  aria-label={`Set ${hasSelection ? 'selected' : 'whole'} text color ${swatch}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => applyColor(swatch, false)}
+                  style={{ backgroundColor: swatch }}
+                  className={`h-5 w-5 rounded-full border transition-transform hover:scale-110 ${
+                    activeColor.toLowerCase() === swatch.toLowerCase()
+                      ? 'border-[#d9a45b] ring-2 ring-[#d9a45b]/50'
+                      : 'border-neutral-300 dark:border-white/25'
+                  }`}
+                />
+              ))}
+            </div>
+          </div>
+
+          {hasSelection && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyColor(activeColor, true)}
+              className="rounded border border-neutral-200 dark:border-white/10 px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] whitespace-nowrap"
+            >
+              Apply color to all
+            </button>
+          )}
+        </div>
+
+        {/* Selection-aware Font selector + import custom font row */}
+        <div className="flex items-center gap-1.5">
+          <select
+            aria-label={hasSelection ? 'Selected text font style' : 'Font style'}
+            value={activeStyle.fontFamily}
+            onChange={(e) => applyFont(e.target.value, false)}
+            style={{ fontFamily: activeStyle.fontFamily }}
+            className="min-w-0 flex-1 h-7 rounded border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0f1219] px-2 text-xs text-neutral-900 dark:text-neutral-100 focus:border-[#d9a45b] focus:outline-none"
+          >
+            {FONT_CATEGORIES.map((category) => (
+              <optgroup key={category} label={category}>
+                {FONT_OPTIONS.filter((opt) => opt.category === category).map((opt) => (
+                  <option key={opt.value} value={opt.value} style={{ fontFamily: opt.value }}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+            {uploadedFonts.length > 0 && (
+              <optgroup label="Imported Fonts">
+                {uploadedFonts.map((f) => {
+                  const val = `"${f.family}", serif`;
+                  return (
+                    <option key={f.family} value={val} style={{ fontFamily: val }}>
+                      {f.name} (Custom)
+                    </option>
+                  );
+                })}
+              </optgroup>
+            )}
+          </select>
+          {hasSelection && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyFont(activeStyle.fontFamily, true)}
+              title="Apply this font to all text in the box"
+              className="inline-flex h-7 shrink-0 items-center rounded border border-neutral-200 dark:border-white/10 px-1.5 text-[10px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b] whitespace-nowrap"
+            >
+              Font → all
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onTriggerFontUpload}
+            title="Import custom font (.ttf, .otf, .woff, .woff2)"
+            aria-label="Import custom font"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-neutral-200 dark:border-white/10 px-2 text-[11px] font-medium text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] transition-colors whitespace-nowrap"
+          >
+            <Upload className="h-3 w-3" />
+            <span>.ttf</span>
+          </button>
+        </div>
+
+        {/* Size + Bold/Italic/Underline/Clear + Align */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label="Decrease font size"
+              onClick={() =>
+                onUpdate({ fontSize: Math.max(8, (layer.fontSize ?? 24) - 2) }, true)
+              }
+              className="flex h-7 w-7 items-center justify-center rounded border border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]"
+            >
+              <Minus className="h-3 w-3" />
+            </button>
+            <span className="w-10 text-center font-mono text-[11px] tabular-nums text-neutral-700 dark:text-neutral-300">
+              {Math.round(layer.fontSize ?? 24)}px
+            </span>
+            <button
+              type="button"
+              aria-label="Increase font size"
+              onClick={() =>
+                onUpdate({ fontSize: Math.min(160, (layer.fontSize ?? 24) + 2) }, true)
+              }
+              className="flex h-7 w-7 items-center justify-center rounded border border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]"
+            >
+              <Plus className="h-3 w-3" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label={hasSelection ? 'Toggle bold on selection' : 'Toggle bold'}
+              title={hasSelection ? 'Bold selection' : 'Bold all'}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => toggleFormat('bold')}
+              className={`flex h-7 w-7 items-center justify-center rounded border ${
+                activeStyle.bold
+                  ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                  : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+              }`}
+            >
+              <Bold className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label={hasSelection ? 'Toggle italic on selection' : 'Toggle italic'}
+              title={hasSelection ? 'Italic selection' : 'Italic all'}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => toggleFormat('italic')}
+              className={`flex h-7 w-7 items-center justify-center rounded border ${
+                activeStyle.italic
+                  ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                  : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+              }`}
+            >
+              <Italic className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label={hasSelection ? 'Toggle underline on selection' : 'Toggle underline'}
+              title={hasSelection ? 'Underline selection' : 'Underline all'}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => toggleFormat('underline')}
+              className={`flex h-7 w-7 items-center justify-center rounded border ${
+                activeStyle.underline
+                  ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                  : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+              }`}
+            >
+              <Underline className="h-3.5 w-3.5" />
+            </button>
+            {(hasAnySpans || activeStyle.hasOverrides) && (
+              <button
+                type="button"
+                aria-label={hasSelection ? 'Clear selection styles' : 'Clear custom word styles'}
+                title={hasSelection ? 'Clear selection styles' : 'Clear all custom word styles'}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={clearFormatting}
+                className="flex h-7 w-7 items-center justify-center rounded border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-red-400 hover:text-red-500"
+              >
+                <RemoveFormatting className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {(
+              [
+                { align: 'left', icon: AlignLeft },
+                { align: 'center', icon: AlignCenter },
+                { align: 'right', icon: AlignRight },
+              ] as const
+            ).map(({ align, icon: Icon }) => (
+              <button
+                key={align}
+                type="button"
+                aria-label={`Align text ${align}`}
+                onClick={() => onUpdate({ align }, true)}
+                className={`flex h-7 w-7 items-center justify-center rounded border ${
+                  (layer.align || 'left') === align
+                    ? 'border-[#d9a45b] bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                    : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+````
+
+## src/core/export.ts
+
+````ts
+import JSZip from 'jszip';
+import { createId, type BookDocument, type BookPage, type Layer } from './model';
+import { isNativePlatform, saveExportBlob, type NativeSaveResult } from './nativeBridge';
+import { buildPdfFromJpegs, dataUrlToBytes, type PdfJpegPage } from './pdf';
+import { buildLayerTransform, computeObjectFitRect, computeScaledBlur } from './renderStyle';
+import { buildStyledSegments } from './richText';
+import { buildShapeInnerSvg } from './shapes';
+
+function escapeXml(value: string): string {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeSlug(title: string): string {
+  return (title || 'storyforge-book').replace(/[^a-z0-9-_]+/gi, '_').replace(/^_|_$/g, '') || 'storyforge-book';
+}
+
+export async function downloadProjectJson(
+  book: BookDocument,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  const payload = {
+    format: 'storyforge',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    book,
+  };
+  const filename = `${safeSlug(book.title)}.storyforge.json`;
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const save = await saveExportBlob(filename, blob, 'application/json');
+  return { filename, save };
+}
+
+async function resolveImageBinary(src: string): Promise<{ data: Uint8Array; ext: string; mime: string } | null> {
+  try {
+    if (src.startsWith('data:image/')) {
+      const match = src.match(/^data:image\/([a-z0-9+]+);base64,(.+)$/i);
+      if (!match) return null;
+      const rawExt = match[1].toLowerCase();
+      const ext = rawExt === 'jpeg' ? 'jpg' : rawExt === 'svg+xml' ? 'svg' : rawExt;
+      const binary = atob(match[2]);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return { data: bytes, ext, mime: `image/${rawExt === 'jpg' ? 'jpeg' : rawExt}` };
+    }
+    const response = await fetch(src);
+    if (!response.ok) return null;
+    const blob = await response.blob();
+    const mime = blob.type || 'image/jpeg';
+    const ext = mime.includes('svg') ? 'svg' : mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+    const buffer = await blob.arrayBuffer();
+    return { data: new Uint8Array(buffer), ext, mime };
+  } catch {
+    return null;
+  }
+}
+
+/** Standalone SVG for shape, solid, panel and brush layers, so EPUB keeps the artwork. */
+function layerToSvg(layer: Layer, book: BookDocument): string | null {
+  const width = Math.max(1, Math.round((layer.w / 100) * 620));
+  const height = Math.max(1, Math.round((layer.h / 100) * 620 * (book.pageSize.height / book.pageSize.width)));
+  const wrap = (viewBox: string, inner: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}" preserveAspectRatio="none">${inner}</svg>`;
+  if (layer.type === 'shape' || layer.type === '3d') return wrap('0 0 100 100', buildShapeInnerSvg(layer));
+  if (layer.type === 'drawing' && layer.path) {
+    return wrap('0 0 100 100', `<path d="${escapeXml(layer.path)}" fill="none" stroke="${escapeXml(layer.fill || '#20232a')}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/>`);
+  }
+  if (layer.type === 'panel') {
+    const radius = ((layer.radius ?? 0) / 100) * Math.min(width, height);
+    const stroke = layer.stroke && layer.stroke !== 'none' ? layer.stroke : 'none';
+    const sw = stroke === 'none' ? 0 : layer.strokeWidth ?? 0;
+    return wrap(`0 0 ${width} ${height}`, `<rect x="${sw / 2}" y="${sw / 2}" width="${Math.max(0, width - sw)}" height="${Math.max(0, height - sw)}" rx="${radius}" fill="${escapeXml(layer.fill || '#e9e1d5')}" stroke="${escapeXml(stroke)}" stroke-width="${sw}"/>`);
+  }
+  return null;
+}
+
+/** Generate an accessible EPUB 3 archive locally using JSZip (no CDN required). */
+export async function exportBookAsEpub(
+  book: BookDocument,
+): Promise<{ filename: string; imageCount: number; save: NativeSaveResult }> {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip
+    .folder('META-INF')
+    ?.file(
+      'container.xml',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>`,
+    );
+
+  const oebps = zip.folder('OEBPS')!;
+  const imgFolder = oebps.folder('images')!;
+  const manifest: string[] = [];
+  const spine: string[] = [];
+  const navItems: string[] = [];
+  let imageCount = 0;
+  let artCount = 0;
+
+  for (let i = 0; i < book.pages.length; i++) {
+    const page = book.pages[i];
+    const parts: string[] = [];
+
+    for (const layer of page.layers) {
+      if (layer.visible === false) continue;
+      if (layer.type === 'text') {
+        const baseFill = layer.fill || '#1e2028';
+        const baseBold = Boolean(layer.bold);
+        const baseItalic = Boolean(layer.italic);
+        const baseUnderline = Boolean(layer.underline);
+        const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+        const style = `color:${escapeXml(baseFill)};font-family:${escapeXml(baseFontFamily)};font-size:${Math.round(layer.fontSize || 18)}px;text-align:${layer.align || 'left'};font-weight:${baseBold ? 'bold' : 'normal'};font-style:${baseItalic ? 'italic' : 'normal'};text-decoration:${baseUnderline ? 'underline' : 'none'};line-height:${layer.lineHeight || 1.4};margin:0 0 1em 0;`;
+        const segments = buildStyledSegments(String(layer.text || ''), layer.textSpans, {
+          fill: baseFill,
+          bold: baseBold,
+          italic: baseItalic,
+          underline: baseUnderline,
+          fontFamily: baseFontFamily,
+        });
+        const innerHtml = segments
+          .map((seg) => {
+            const hasDiff =
+              seg.fill !== baseFill ||
+              seg.bold !== baseBold ||
+              seg.italic !== baseItalic ||
+              seg.underline !== baseUnderline ||
+              seg.fontFamily !== baseFontFamily;
+            const safe = escapeXml(seg.text).replace(/\n/g, '<br/>');
+            if (!hasDiff) return safe;
+            const spanStyle = `color:${escapeXml(seg.fill)};font-family:${escapeXml(seg.fontFamily)};font-weight:${seg.bold ? 'bold' : 'normal'};font-style:${seg.italic ? 'italic' : 'normal'};text-decoration:${seg.underline ? 'underline' : 'none'};`;
+            return `<span style="${spanStyle}">${safe}</span>`;
+          })
+          .join('');
+        parts.push(`<p style="${style}">${innerHtml}</p>`);
+      } else if (layer.type === 'image' && layer.src) {
+        const resolved = await resolveImageBinary(layer.src);
+        if (resolved) {
+          const fname = `img_${i + 1}_${imageCount + 1}.${resolved.ext}`;
+          imgFolder.file(fname, resolved.data);
+          manifest.push(
+            `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="${resolved.mime}"/>`,
+          );
+          const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || '');
+          const role = layer.decorative ? ' role="presentation"' : '';
+          parts.push(`<figure style="margin:1em 0"><img src="images/${fname}" alt="${alt}"${role} style="max-width:100%;height:auto;border-radius:4px;"/></figure>`);
+          imageCount++;
+        }
+      } else {
+        const svg = layerToSvg(layer, book);
+        if (svg) {
+          const fname = `art_${i + 1}_${++artCount}.svg`;
+          imgFolder.file(fname, svg);
+          manifest.push(`<item id="art_${artCount}_${i + 1}" href="images/${fname}" media-type="image/svg+xml"/>`);
+          const transform = buildLayerTransform(layer);
+          parts.push(`<div style="margin:1em 0"><img src="images/${fname}" alt="${escapeXml(layer.alt || '')}" style="width:${Math.min(100, layer.w)}%;height:auto;opacity:${layer.opacity ?? 1};${transform ? `transform:${transform};` : ''}"/></div>`);
+        }
+      }
+    }
+
+    const pageFile = `page_${i + 1}.xhtml`;
+    const xhtml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${escapeXml(book.meta.language || 'en')}">
+<head>
+  <meta charset="utf-8"/>
+  <title>${escapeXml(page.name || `Page ${i + 1}`)}</title>
+</head>
+<body style="background:${escapeXml(page.background || '#fffdf8')};font-family:Georgia,serif;padding:24px;max-width:720px;margin:0 auto;">
+  ${parts.join('\n  ')}
+</body>
+</html>`;
+    oebps.file(pageFile, xhtml);
+    manifest.push(`<item id="page_${i + 1}" href="${pageFile}" media-type="application/xhtml+xml"/>`);
+    spine.push(`<itemref idref="page_${i + 1}"/>`);
+    navItems.push(`<li><a href="${pageFile}">${escapeXml(page.name || `Page ${i + 1}`)}</a></li>`);
+  }
+
+  oebps.file(
+    'nav.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+<head><meta charset="utf-8"/><title>Contents</title></head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>Contents</h1>
+    <ol>${navItems.join('')}</ol>
+  </nav>
+</body>
+</html>`,
+  );
+  manifest.push('<item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>');
+
+  oebps.file(
+    'content.opf',
+    `<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:identifier id="uid">urn:uuid:${createId()}-${createId()}</dc:identifier>
+    <dc:title>${escapeXml(book.title || 'Untitled Book')}</dc:title>
+    <dc:language>${escapeXml(book.meta.language || 'en')}</dc:language>
+    ${book.meta.author ? `<dc:creator>${escapeXml(book.meta.author)}</dc:creator>` : ''}
+    ${book.meta.description ? `<dc:description>${escapeXml(book.meta.description)}</dc:description>` : ''}
+    ${book.meta.rights ? `<dc:rights>${escapeXml(book.meta.rights)}</dc:rights>` : ''}
+    <meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}</meta>
+  </metadata>
+  <manifest>${manifest.join('\n    ')}</manifest>
+  <spine>${spine.join('\n    ')}</spine>
+</package>`,
+  );
+
+  const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
+  const filename = `${safeSlug(book.title)}.epub`;
+  const save = await saveExportBlob(filename, blob, 'application/epub+zip');
+  return { filename, imageCount, save };
+}
+
+function loadImage(src: string, timeoutMs = 6000): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('Image load timed out'));
+    }, timeoutMs);
+
+    const finishOk = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(img);
+    };
+    const finishErr = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      reject(err);
+    };
+
+    if (/^https?:/i.test(src) && !src.startsWith(window.location.origin)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = finishOk;
+    img.onerror = finishErr;
+    img.src = src;
+  });
+}
+
+function svgToDataUrl(svgMarkup: string): string {
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgMarkup)}`;
+}
+
+function canvasToBlobSafe(canvas: HTMLCanvasElement, mime: string, quality?: number): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fallbackToDataUrl = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        const dataUrl = canvas.toDataURL(mime, quality);
+        const bytes = dataUrlToBytes(dataUrl);
+        resolve(new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: mime }));
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Could not encode exported image.'));
+      }
+    };
+
+    const timer = window.setTimeout(fallbackToDataUrl, 2500);
+    if (typeof canvas.toBlob !== 'function') {
+      window.clearTimeout(timer);
+      fallbackToDataUrl();
+      return;
+    }
+    try {
+      canvas.toBlob(
+        (blob) => {
+          if (settled) return;
+          window.clearTimeout(timer);
+          if (blob) {
+            settled = true;
+            resolve(blob);
+          } else {
+            fallbackToDataUrl();
+          }
+        },
+        mime,
+        quality,
+      );
+    } catch {
+      window.clearTimeout(timer);
+      fallbackToDataUrl();
+    }
+  });
+}
+
+function waitForFontsSafe(timeoutMs = 900): Promise<void> {
+  if (!document.fonts?.ready) return Promise.resolve();
+  return Promise.race([
+    document.fonts.ready.then(() => undefined).catch(() => undefined),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radiusPct: number,
+): void {
+  const r = Math.max(0, Math.min(Math.min(w, h) / 2, (radiusPct / 100) * Math.min(w, h)));
+  ctx.beginPath();
+  if (r <= 0.1) {
+    ctx.rect(x, y, w, h);
+    return;
+  }
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function mapBlendMode(blend: Layer['blend']): GlobalCompositeOperation {
+  switch (blend) {
+    case 'multiply':
+      return 'multiply';
+    case 'screen':
+      return 'screen';
+    case 'overlay':
+      return 'overlay';
+    case 'darken':
+      return 'darken';
+    case 'lighten':
+      return 'lighten';
+    default:
+      return 'source-over';
+  }
+}
+
+function drawWrappedText(
+  ctx: CanvasRenderingContext2D,
+  layer: Layer,
+  px: number,
+  py: number,
+  pw: number,
+  ph: number,
+  scaleFactor: number,
+): void {
+  const fontSize = Math.max(2, (layer.fontSize ?? 24) * scaleFactor);
+  const lineHeight = fontSize * (layer.lineHeight ?? 1.25);
+  const fontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+  const baseFill = layer.fill || '#1e2028';
+  const baseBold = Boolean(layer.bold);
+  const baseItalic = Boolean(layer.italic);
+  const baseUnderline = Boolean(layer.underline);
+
+  ctx.textBaseline = 'top';
+  ctx.textAlign = 'left';
+
+  if ('letterSpacing' in ctx && typeof layer.letterSpacing === 'number' && layer.letterSpacing !== 0) {
+    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing =
+      `${(layer.letterSpacing * scaleFactor).toFixed(2)}px`;
+  }
+
+  if (layer.shadow) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 12 * scaleFactor;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 2 * scaleFactor;
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(px, py, pw, ph);
+  ctx.clip();
+
+  const segments = buildStyledSegments(String(layer.text || ''), layer.textSpans, {
+    fill: baseFill,
+    bold: baseBold,
+    italic: baseItalic,
+    underline: baseUnderline,
+    fontFamily,
+  });
+
+  interface StyledToken {
+    text: string;
+    fill: string;
+    bold: boolean;
+    italic: boolean;
+    underline: boolean;
+    fontFamily: string;
+    width: number;
+    isNewline: boolean;
+    isSpace: boolean;
+  }
+
+  const makeFont = (bold: boolean, italic: boolean, family: string) =>
+    `${italic ? 'italic' : 'normal'} ${bold ? '700' : '400'} ${fontSize}px ${family}`;
+
+  // Tokenize preserving whitespace and explicit newlines so styled runs wrap smoothly.
+  const tokens: StyledToken[] = [];
+  for (const seg of segments) {
+    ctx.font = makeFont(seg.bold, seg.italic, seg.fontFamily);
+    const parts = seg.text.split(/(\n|[ \t]+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part === '\n') {
+        tokens.push({
+          text: '',
+          fill: seg.fill,
+          bold: seg.bold,
+          italic: seg.italic,
+          underline: seg.underline,
+          fontFamily: seg.fontFamily,
+          width: 0,
+          isNewline: true,
+          isSpace: false,
+        });
+        continue;
+      }
+      const isSpace = /^[ \t]+$/.test(part);
+      tokens.push({
+        text: part,
+        fill: seg.fill,
+        bold: seg.bold,
+        italic: seg.italic,
+        underline: seg.underline,
+        fontFamily: seg.fontFamily,
+        width: ctx.measureText(part).width,
+        isNewline: false,
+        isSpace,
+      });
+    }
+  }
+
+  // Group tokens into wrapped visual lines.
+  const lines: StyledToken[][] = [[]];
+  let lineWidth = 0;
+  for (const tok of tokens) {
+    if (tok.isNewline) {
+      lines.push([]);
+      lineWidth = 0;
+      continue;
+    }
+    const currentLine = lines[lines.length - 1];
+    if (tok.isSpace && currentLine.length === 0) continue;
+    if (!tok.isSpace && currentLine.length > 0 && lineWidth + tok.width > pw) {
+      while (currentLine.length > 0 && currentLine[currentLine.length - 1].isSpace) {
+        currentLine.pop();
+      }
+      lines.push([tok]);
+      lineWidth = tok.width;
+    } else {
+      currentLine.push(tok);
+      lineWidth += tok.width;
+    }
+  }
+
+  // Render each visual line with left/center/right alignment and per-token styling.
+  let cursorY = py;
+  const underlineOffset = Math.round(fontSize * 1.02);
+  const underlineThickness = Math.max(1, fontSize * 0.065);
+
+  for (const line of lines) {
+    while (line.length > 0 && line[line.length - 1].isSpace) {
+      line.pop();
+    }
+    const totalWidth = line.reduce((sum, t) => sum + t.width, 0);
+    let cursorX =
+      layer.align === 'center'
+        ? px + (pw - totalWidth) / 2
+        : layer.align === 'right'
+          ? px + (pw - totalWidth)
+          : px;
+
+    for (const tok of line) {
+      ctx.font = makeFont(tok.bold, tok.italic, tok.fontFamily);
+      ctx.fillStyle = tok.fill;
+      ctx.fillText(tok.text, cursorX, cursorY);
+      if (tok.underline) {
+        ctx.fillRect(cursorX, cursorY + underlineOffset, tok.width, underlineThickness);
+      }
+      cursorX += tok.width;
+    }
+    cursorY += lineHeight;
+  }
+
+  ctx.restore();
+}
+
+async function renderPageToCanvas(
+  page: BookPage,
+  book: BookDocument,
+  width: number,
+): Promise<HTMLCanvasElement> {
+  const aspect = (book.pageSize.height || 11) / (book.pageSize.width || 8.5);
+  const height = Math.max(1, Math.round(width * aspect));
+  const scaleFactor = width / 620;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas rendering unavailable.');
+
+  ctx.fillStyle = page.background || '#fffdf8';
+  ctx.fillRect(0, 0, width, height);
+
+  for (const layer of page.layers) {
+    if (layer.visible === false) continue;
+    const px = (layer.x / 100) * width;
+    const py = (layer.y / 100) * height;
+    const pw = (layer.w / 100) * width;
+    const ph = (layer.h / 100) * height;
+    const blurPx = computeScaledBlur(layer.blur, scaleFactor);
+
+    ctx.save();
+    ctx.globalAlpha = layer.opacity ?? 1;
+    ctx.globalCompositeOperation = mapBlendMode(layer.blend);
+
+    const cx = px + pw / 2;
+    const cy = py + ph / 2;
+    if (layer.rotate || layer.skewX || layer.skewY || layer.flipX || layer.flipY) {
+      ctx.translate(cx, cy);
+      if (layer.rotate) ctx.rotate((layer.rotate * Math.PI) / 180);
+      if (layer.skewX || layer.skewY) {
+        ctx.transform(
+          1,
+          Math.tan(((layer.skewY ?? 0) * Math.PI) / 180),
+          Math.tan(((layer.skewX ?? 0) * Math.PI) / 180),
+          1,
+          0,
+          0,
+        );
+      }
+      if (layer.flipX || layer.flipY) {
+        ctx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
+      }
+      ctx.translate(-cx, -cy);
+    }
+
+    if (layer.shadow && layer.type !== 'text') {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.22)';
+      ctx.shadowBlur = 28 * scaleFactor;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 10 * scaleFactor;
+    }
+
+    if (blurPx > 0 && 'filter' in ctx) {
+      ctx.filter = `blur(${blurPx}px)`;
+    }
+
+    if (layer.type === 'image' && layer.src) {
+      try {
+        const img = await loadImage(layer.src);
+        const dest = computeObjectFitRect(
+          img.naturalWidth || img.width,
+          img.naturalHeight || img.height,
+          px,
+          py,
+          pw,
+          ph,
+          layer.fit || 'cover',
+        );
+        ctx.save();
+        traceRoundedRect(ctx, px, py, pw, ph, layer.radius ?? 0);
+        ctx.clip();
+        ctx.drawImage(img, dest.x, dest.y, dest.w, dest.h);
+        ctx.restore();
+      } catch {
+        ctx.fillStyle = '#d6cfc4';
+        ctx.fillRect(px, py, pw, ph);
+      }
+    } else if (layer.type === 'shape' || layer.type === '3d') {
+      const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">${buildShapeInnerSvg(layer)}</svg>`;
+      try {
+        const img = await loadImage(svgToDataUrl(svgMarkup), 3000);
+        ctx.drawImage(img, px, py, pw, ph);
+      } catch {
+        // skip shape if WebView fails to decode SVG
+      }
+    } else if (layer.type === 'panel') {
+      traceRoundedRect(ctx, px, py, pw, ph, layer.radius ?? 0);
+      ctx.fillStyle = layer.fill || '#e9e1d5';
+      ctx.fill();
+      if (layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0) {
+        ctx.strokeStyle = layer.stroke;
+        ctx.lineWidth = (layer.strokeWidth ?? 0) * scaleFactor;
+        ctx.stroke();
+      }
+    } else if (layer.type === 'drawing' && layer.path) {
+      const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${layer.path}" fill="none" stroke="${layer.fill || '#20232a'}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      try {
+        const img = await loadImage(svgToDataUrl(svgMarkup), 3000);
+        ctx.drawImage(img, px, py, pw, ph);
+      } catch {
+        // skip drawing if WebView fails to decode SVG
+      }
+    } else if (layer.type === 'text') {
+      drawWrappedText(ctx, layer, px, py, pw, ph, scaleFactor);
+    }
+
+    ctx.restore();
+  }
+
+  return canvas;
+}
+
+/** Rasterize a single page with full visual parity (z-order, blur, blend, fit, transforms, shadows) to PNG. */
+export async function exportPageAsPng(
+  page: BookPage,
+  book: BookDocument,
+  pageNumber: number,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  await waitForFontsSafe();
+  const width = isNativePlatform() ? 1020 : 1275;
+  const canvas = await renderPageToCanvas(page, book, width);
+  const blob = await canvasToBlobSafe(canvas, 'image/png');
+  const filename = `${safeSlug(book.title)}_page_${pageNumber}.png`;
+  const save = await saveExportBlob(filename, blob, 'image/png');
+  return { filename, save };
+}
+
+/** Generate a real multi-page PDF 1.4 file offline — works inside Android APKs where window.print() is unavailable. */
+export async function exportBookAsPdf(
+  book: BookDocument,
+  onProgress?: (current: number, total: number) => void,
+): Promise<{ filename: string; pageCount: number; save: NativeSaveResult }> {
+  await waitForFontsSafe();
+  const targetWidth = isNativePlatform() ? 980 : 1200;
+  const pageWidthPt = (book.pageSize.width || 8.5) * 72;
+  const pageHeightPt = (book.pageSize.height || 11) * 72;
+  const pdfPages: PdfJpegPage[] = [];
+
+  for (let i = 0; i < book.pages.length; i++) {
+    onProgress?.(i + 1, book.pages.length);
+    const canvas = await renderPageToCanvas(book.pages[i], book, targetWidth);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    pdfPages.push({
+      jpegBytes: dataUrlToBytes(dataUrl),
+      pixelWidth: canvas.width,
+      pixelHeight: canvas.height,
+      pageWidthPt,
+      pageHeightPt,
+    });
+    // Free canvas memory promptly on lower-RAM mobile devices
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+
+  const pdfBytes = buildPdfFromJpegs(pdfPages);
+  const pdfBlob = new Blob([pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer], {
+    type: 'application/pdf',
+  });
+  const filename = `${safeSlug(book.title)}.pdf`;
+  const save = await saveExportBlob(filename, pdfBlob, 'application/pdf');
+  return { filename, pageCount: pdfPages.length, save };
+}
+
+````
+

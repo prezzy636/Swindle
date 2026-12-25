@@ -4,7 +4,8 @@ import {
   downloadProjectJson,
   exportBookAsEpub,
   exportBookAsPdf,
-  exportPageAsPng,
+  exportPageAsImage,
+  type ImageExportFormat,
 } from '../core/export';
 import type { BookDocument } from '../core/model';
 import { isNativePlatform, type NativeSaveResult } from '../core/nativeBridge';
@@ -18,6 +19,13 @@ interface ExportModalProps {
   onTriggerImport: () => void;
   onNotify: (msg: string) => void;
 }
+
+const IMAGE_FORMAT_OPTIONS: Array<{ id: ImageExportFormat; label: string; hint: string }> = [
+  { id: 'png', label: 'PNG', hint: 'Lossless raster snapshot' },
+  { id: 'jpeg', label: 'JPG', hint: 'Smaller photo file' },
+  { id: 'webp', label: 'WebP', hint: 'Compact modern web image' },
+  { id: 'svg', label: 'SVG', hint: 'Scalable vector artwork' },
+];
 
 function describeSave(filename: string, save: NativeSaveResult): string {
   if (save.mode === 'share') {
@@ -40,13 +48,15 @@ export function ExportModal({
   onTriggerImport,
   onNotify,
 }: ExportModalProps) {
-  const [busy, setBusy] = useState<'epub' | 'png' | 'pdf' | 'json' | null>(null);
+  const [busy, setBusy] = useState<'epub' | 'img' | 'pdf' | 'json' | null>(null);
+  const [imageFormat, setImageFormat] = useState<ImageExportFormat>('png');
   const [pdfProgress, setPdfProgress] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
 
   if (!open) return null;
 
   const native = isNativePlatform();
+  const formatMeta = IMAGE_FORMAT_OPTIONS.find((f) => f.id === imageFormat) || IMAGE_FORMAT_OPTIONS[0];
 
   const handleEpub = async () => {
     setBusy('epub');
@@ -62,15 +72,15 @@ export function ExportModal({
     }
   };
 
-  const handlePng = async () => {
-    setBusy('png');
+  const handleImage = async () => {
+    setBusy('img');
     setError(null);
     try {
-      const res = await exportPageAsPng(book.pages[pageIndex], book, pageIndex + 1);
+      const res = await exportPageAsImage(book.pages[pageIndex], book, pageIndex + 1, imageFormat);
       onNotify(describeSave(res.filename, res.save));
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'PNG export failed.');
+      setError(err instanceof Error ? err.message : `${formatMeta.label} export failed.`);
     } finally {
       setBusy(null);
     }
@@ -161,8 +171,8 @@ export function ExportModal({
               </div>
               <div className="text-xs text-neutral-600 dark:text-neutral-400">
                 {native
-                  ? 'Saves to Documents/Swindle and lets you pick a folder or app.'
-                  : 'Packages all pages, navigation, metadata, and alt text offline.'}
+                  ? 'Includes text, images, shapes, panels & drawings. Saves to Documents/Swindle.'
+                  : 'Packages text, images, shapes, panels, drawings & alt text offline.'}
               </div>
             </div>
           </button>
@@ -184,24 +194,57 @@ export function ExportModal({
             </div>
           </button>
 
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={handlePng}
-            className="flex w-full items-center gap-3.5 rounded-lg border border-neutral-200 dark:border-white/[0.08] p-3.5 text-left hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
-          >
-            <ImageDown className="h-5 w-5 shrink-0 text-neutral-600 dark:text-neutral-300" />
-            <div className="min-w-0 flex-1">
-              <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-                {busy === 'png'
-                  ? 'Rendering PNG...'
-                  : `Export Page ${pageIndex + 1} as PNG`}
-              </div>
-              <div className="text-xs text-neutral-500 dark:text-neutral-400">
-                High-resolution image snapshot of the active page.
+          <div className="rounded-lg border border-neutral-200 dark:border-white/[0.08] p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-neutral-700 dark:text-neutral-200">
+                Page {pageIndex + 1} image / vector format
+              </span>
+              <div
+                role="radiogroup"
+                aria-label="Export image format"
+                className="flex items-center gap-1 rounded-md bg-neutral-100 dark:bg-white/[0.06] p-0.5"
+              >
+                {IMAGE_FORMAT_OPTIONS.map((opt) => {
+                  const active = opt.id === imageFormat;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      disabled={busy !== null}
+                      onClick={() => setImageFormat(opt.id)}
+                      className={`rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                        active
+                          ? 'bg-[#d9a45b] text-[#14171f]'
+                          : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
-          </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={handleImage}
+              className="flex w-full items-center gap-3 rounded-lg bg-neutral-100/80 dark:bg-white/[0.05] px-3 py-2.5 text-left hover:bg-[#d9a45b]/15 disabled:opacity-50 transition-colors"
+            >
+              <ImageDown className="h-4.5 w-4.5 shrink-0 text-[#9a6b2b] dark:text-[#e5b874]" />
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
+                  {busy === 'img'
+                    ? `Rendering ${formatMeta.label}...`
+                    : `Export Page ${pageIndex + 1} as ${formatMeta.label}`}
+                </div>
+                <div className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  {formatMeta.hint}
+                </div>
+              </div>
+            </button>
+          </div>
 
           {!native && (
             <button
@@ -219,7 +262,7 @@ export function ExportModal({
             </button>
           )}
 
-          <div className="grid grid-cols-2 gap-2.5 pt-2">
+          <div className="grid grid-cols-2 gap-2.5 pt-1">
             <button
               type="button"
               disabled={busy !== null}

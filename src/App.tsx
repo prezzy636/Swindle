@@ -10,6 +10,13 @@ import { TemplatesView } from './components/TemplatesView';
 import { TopBar, type WorkspaceMode } from './components/TopBar';
 import { alignLayer, snapToPage, type AlignMode } from './core/geometry';
 import {
+  createEmptyHistory,
+  pushHistorySnapshot,
+  stepRedo,
+  stepUndo,
+  type HistoryState,
+} from './core/history';
+import {
   cloneValue,
   createId,
   type BookDocument,
@@ -22,6 +29,8 @@ import {
 } from './core/model';
 import { pickImageViaNative } from './core/nativeBridge';
 import { buildLayerVisualStyle } from './core/renderStyle';
+import { idbSet, loadWithMigration } from './core/storage';
+import { svgMarkupToDataUrl } from './core/svgSanitize';
 import { createStarterBook } from './core/templates';
 import { isValidBook, validateBook } from './core/validation';
 import { computeLayoutProfile, type LayoutPreference } from './core/viewport';
@@ -32,6 +41,7 @@ const TEMPLATES_STORAGE_KEY = 'storyforge-custom-templates-v3';
 const THEME_STORAGE_KEY = 'storyforge-theme-v3';
 const LAYOUT_STORAGE_KEY = 'storyforge-layout-pref-v1';
 const CUSTOM_FONTS_STORAGE_KEY = 'storyforge-custom-fonts-v1';
+const UPLOADED_ASSETS_STORAGE_KEY = 'storyforge-uploaded-assets-v1';
 
 function loadUploadedFonts(): UploadedFont[] {
   try {
@@ -152,7 +162,8 @@ async function compressImageFile(file: File): Promise<string> {
   const blob = await detachFileToBlob(file, mime);
 
   if (mime === 'image/svg+xml') {
-    return blobToDataUrl(blob);
+    const svgText = await blob.text();
+    return svgMarkupToDataUrl(svgText);
   }
 
   let objectUrl: string | null = null;
@@ -212,10 +223,10 @@ async function compressImageFile(file: File): Promise<string> {
 
 export default function App() {
   const [book, setBook] = useState<BookDocument>(loadInitialBook);
+  const [hydrated, setHydrated] = useState(false);
   const [pageIndex, setPageIndex] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [history, setHistory] = useState<BookDocument[]>([]);
-  const [future, setFuture] = useState<BookDocument[]>([]);
+  const [historyState, setHistoryState] = useState<HistoryState>(createEmptyHistory);
   const [mode, setMode] = useState<WorkspaceMode>('studio');
   const [leftTab, setLeftTab] = useState<LeftTab>('create');
   const [mobileLeftOpen, setMobileLeftOpen] = useState(false);
@@ -229,6 +240,7 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [savedLabel, setSavedLabel] = useState('Saved on this device');
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [customTemplates, setCustomTemplates] = useState<CustomTemplate[]>(loadCustomTemplates);
   const [uploadedAssets, setUploadedAssets] = useState<StarterAsset[]>([]);
   const [uploadedFonts, setUploadedFonts] = useState<UploadedFont[]>(loadUploadedFonts);
@@ -252,6 +264,7 @@ export default function App() {
   });
 
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const svgInputRef = useRef<HTMLInputElement | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
   const fontInputRef = useRef<HTMLInputElement | null>(null);
   const replaceImageTargetRef = useRef<string | null>(null);
@@ -314,49 +327,110 @@ export default function App() {
     }
   }, [layoutProfile.isCompactLandscape]);
 
-  // Autosave book changes cleanly to localStorage
+  // Hydrate heavy state (book with photos, templates, fonts, uploaded library) from IndexedDB
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    let cancelled = false;
+    const hydrate = async () => {
       try {
-        localStorage.setItem(BOOK_STORAGE_KEY, JSON.stringify({ version: 3, book }));
-        setSavedLabel('Saved on this device');
-      } catch {
-        setSavedLabel('Storage full — download a JSON backup');
-      }
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [book]);
+        const storedBook = await loadWithMigration<{ version?: number; book?: BookDocument } | BookDocument>(
+          BOOK_STORAGE_KEY,
+          (val): val is { version?: number; book?: BookDocument } | BookDocument => {
+            if (!val || typeof val !== 'object') return false;
+            const candidate = (val as { book?: unknown }).book ?? val;
+            return isValidBook(candidate);
+          },
+        );
+        if (!cancelled && storedBook) {
+          const candidate = ((storedBook as { book?: BookDocument }).book || storedBook) as BookDocument;
+          if (isValidBook(candidate)) {
+            setBook(candidate);
+          }
+        }
 
-  const pushHistory = useCallback(() => {
-    setHistory((prev) => [...prev.slice(-59), cloneValue(book)]);
-    setFuture([]);
-  }, [book]);
+        const storedTemplates = await loadWithMigration<CustomTemplate[]>(
+          TEMPLATES_STORAGE_KEY,
+          (val): val is CustomTemplate[] => Array.isArray(val),
+        );
+        if (!cancelled && storedTemplates) setCustomTemplates(storedTemplates);
+
+        const storedFonts = await loadWithMigration<UploadedFont[]>(
+          CUSTOM_FONTS_STORAGE_KEY,
+          (val): val is UploadedFont[] => Array.isArray(val),
+        );
+        if (!cancelled && storedFonts) setUploadedFonts(storedFonts);
+
+        const storedAssets = await loadWithMigration<StarterAsset[]>(
+          UPLOADED_ASSETS_STORAGE_KEY,
+          (val): val is StarterAsset[] => Array.isArray(val),
+        );
+        if (!cancelled && storedAssets) setUploadedAssets(storedAssets);
+      } finally {
+        if (!cancelled) setHydrated(true);
+      }
+    };
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Autosave book changes cleanly to IndexedDB (far higher quota than localStorage)
+  useEffect(() => {
+    if (!hydrated) return;
+    const timer = window.setTimeout(async () => {
+      const res = await idbSet(BOOK_STORAGE_KEY, { version: 3, book });
+      if (res.ok) {
+        setSavedLabel('Saved on this device');
+        setStorageWarning(null);
+      } else {
+        setSavedLabel('Save failed — export backup');
+        setStorageWarning(
+          'Could not save your latest changes to device storage. Export a JSON backup or PDF right away.',
+        );
+      }
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [book, hydrated]);
+
+  // Persist uploaded asset library to IndexedDB
+  useEffect(() => {
+    if (!hydrated) return;
+    const timer = window.setTimeout(() => {
+      void idbSet(UPLOADED_ASSETS_STORAGE_KEY, uploadedAssets);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [uploadedAssets, hydrated]);
+
+  const pushHistory = useCallback(
+    (coalesceKey?: string) => {
+      setHistoryState((prev) => pushHistorySnapshot(prev, book, { coalesceKey }));
+    },
+    [book],
+  );
 
   const handleUndo = useCallback(() => {
-    if (history.length === 0) return;
-    const previous = history[history.length - 1];
-    setHistory((prev) => prev.slice(0, -1));
-    setFuture((f) => [cloneValue(book), ...f.slice(0, 59)]);
-    setBook(previous);
-    setPageIndex((i) => Math.min(i, Math.max(0, previous.pages.length - 1)));
+    const result = stepUndo(historyState, book);
+    if (!result) return;
+    setHistoryState(result.state);
+    setBook(result.book);
+    setPageIndex((i) => Math.min(i, Math.max(0, result.book.pages.length - 1)));
     setSelectedId(null);
     setEditingTextId(null);
-  }, [book, history]);
+  }, [book, historyState]);
 
   const handleRedo = useCallback(() => {
-    if (future.length === 0) return;
-    const next = future[0];
-    setFuture((prev) => prev.slice(1));
-    setHistory((h) => [...h.slice(-59), cloneValue(book)]);
-    setBook(next);
-    setPageIndex((i) => Math.min(i, Math.max(0, next.pages.length - 1)));
+    const result = stepRedo(historyState, book);
+    if (!result) return;
+    setHistoryState(result.state);
+    setBook(result.book);
+    setPageIndex((i) => Math.min(i, Math.max(0, result.book.pages.length - 1)));
     setSelectedId(null);
     setEditingTextId(null);
-  }, [book, future]);
+  }, [book, historyState]);
 
   const mutatePage = useCallback(
-    (updater: (p: BookPage) => BookPage, recordUndo = true) => {
-      if (recordUndo) pushHistory();
+    (updater: (p: BookPage) => BookPage, recordUndo = true, coalesceKey?: string) => {
+      if (recordUndo) pushHistory(coalesceKey);
       setBook((prev) => ({
         ...prev,
         pages: prev.pages.map((p, i) => (i === pageIndex ? updater(p) : p)),
@@ -367,12 +441,42 @@ export default function App() {
 
   const handleUpdateLayer = useCallback(
     (id: string, patch: Partial<Layer>, recordUndo = true) => {
+      // Coalesce continuous typing and slider drags into one undo step per field
+      const keys = Object.keys(patch).sort().join(',');
+      const coalesceKey =
+        recordUndo &&
+        keys !== '' &&
+        keys.split(',').every((k) =>
+          [
+            'text',
+            'textSpans',
+            'x',
+            'y',
+            'w',
+            'h',
+            'rotate',
+            'skewX',
+            'skewY',
+            'opacity',
+            'blur',
+            'radius',
+            'fontSize',
+            'lineHeight',
+            'letterSpacing',
+            'strokeWidth',
+            'fill',
+            'stroke',
+          ].includes(k),
+        )
+          ? `layer:${id}:${keys}`
+          : undefined;
       mutatePage(
         (p) => ({
           ...p,
           layers: p.layers.map((l) => (l.id === id ? { ...l, ...patch } : l)),
         }),
         recordUndo,
+        coalesceKey,
       );
     },
     [mutatePage],
@@ -591,7 +695,7 @@ export default function App() {
     notify('Page deleted.');
   };
 
-  const handleSaveAsTemplate = (name: string) => {
+  const handleSaveAsTemplate = async (name: string) => {
     const tpl: CustomTemplate = {
       id: createId(),
       name,
@@ -601,22 +705,18 @@ export default function App() {
     };
     const next = [tpl, ...customTemplates];
     setCustomTemplates(next);
-    try {
-      localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(next));
+    const saved = await idbSet(TEMPLATES_STORAGE_KEY, next);
+    if (saved.ok) {
       notify(`Saved template "${name}".`);
-    } catch {
-      notify('Could not save template — browser storage may be full.');
+    } else {
+      notify('Could not save template — device storage may be full.');
     }
   };
 
-  const handleDeleteCustomTemplate = (id: string) => {
+  const handleDeleteCustomTemplate = async (id: string) => {
     const next = customTemplates.filter((t) => t.id !== id);
     setCustomTemplates(next);
-    try {
-      localStorage.setItem(TEMPLATES_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // ignore
-    }
+    await idbSet(TEMPLATES_STORAGE_KEY, next);
     notify('Template removed.');
   };
 
@@ -682,6 +782,31 @@ export default function App() {
     }
   };
 
+  const handleSvgFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const input = e.target;
+    const file = input.files?.[0];
+    if (!file) {
+      input.value = '';
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      input.value = '';
+      notify('SVG file exceeds 10 MB. Please choose a smaller vector file.');
+      return;
+    }
+    try {
+      const blob = await detachFileToBlob(file, 'image/svg+xml');
+      const rawSvg = await blob.text();
+      const dataUrl = svgMarkupToDataUrl(rawSvg);
+      const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Vector artwork';
+      commitImageDataUrl(dataUrl, cleanName);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not read this SVG vector file.');
+    } finally {
+      input.value = '';
+    }
+  };
+
   const handleProjectImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const input = e.target;
     const file = input.files?.[0];
@@ -735,11 +860,7 @@ export default function App() {
       const nextFont: UploadedFont = { name: cleanName, family, dataUrl };
       setUploadedFonts((prev) => {
         const next = [...prev.filter((f) => f.name !== cleanName), nextFont];
-        try {
-          localStorage.setItem(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // font stays usable for this session even if storage is full
-        }
+        void idbSet(CUSTOM_FONTS_STORAGE_KEY, next);
         return next;
       });
       if (selectedLayer?.type === 'text') {
@@ -875,6 +996,10 @@ export default function App() {
             onTriggerImageUpload={() => {
               void triggerImagePicker(null);
             }}
+            onTriggerSvgUpload={() => {
+              replaceImageTargetRef.current = null;
+              svgInputRef.current?.click();
+            }}
             onTriggerFontUpload={() => fontInputRef.current?.click()}
             onInsertAsset={handleInsertAsset}
             onSelectLayer={(id) => {
@@ -936,8 +1061,8 @@ export default function App() {
             layoutProfile={layoutProfile}
             editingTextId={editingTextId}
             uploadedFonts={uploadedFonts}
-            canUndo={history.length > 0}
-            canRedo={future.length > 0}
+            canUndo={historyState.past.length > 0}
+            canRedo={historyState.future.length > 0}
             onUndo={handleUndo}
             onRedo={handleRedo}
             onTriggerFontUpload={() => fontInputRef.current?.click()}
@@ -1049,7 +1174,7 @@ export default function App() {
         <PreviewView
           book={book}
           initialPageIndex={pageIndex}
-          onPrint={() => window.print()}
+          onNotify={notify}
           onBackToStudio={() => setMode('studio')}
         />
       )}
@@ -1113,6 +1238,23 @@ export default function App() {
         onNotify={notify}
       />
 
+      {/* Storage failure warning banner */}
+      {storageWarning && (
+        <div
+          role="alert"
+          className="fixed top-14 left-1/2 z-[65] flex max-w-[92vw] -translate-x-1/2 items-center gap-3 rounded-lg border border-amber-400/50 bg-amber-950/95 px-4 py-2 text-xs font-medium text-amber-100 shadow-xl"
+        >
+          <span>{storageWarning}</span>
+          <button
+            type="button"
+            onClick={() => setStorageWarning(null)}
+            className="underline hover:text-white shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Clean toast notification banner (replaces alert) */}
       {toast && (
         <div
@@ -1128,8 +1270,15 @@ export default function App() {
       <input
         ref={imageInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.svg,image/svg+xml"
         onChange={handleImageFile}
+        className="hidden"
+      />
+      <input
+        ref={svgInputRef}
+        type="file"
+        accept=".svg,image/svg+xml"
+        onChange={handleSvgFile}
         className="hidden"
       />
       <input

@@ -1,81 +1,36 @@
+import { Capacitor } from '@capacitor/core';
+import { Camera, CameraResultType, CameraSource } from '@capacitor/camera';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
+
 export interface NativeSaveResult {
   mode: 'share' | 'documents' | 'download';
   location?: string;
 }
 
-interface CapacitorWindow extends Window {
-  Capacitor?: {
-    isNativePlatform?: () => boolean;
-    getPlatform?: () => string;
-    Plugins?: {
-      Camera?: {
-        getPhoto: (options: {
-          quality?: number;
-          allowEditing?: boolean;
-          resultType: 'dataUrl' | 'base64' | 'uri';
-          source: 'PHOTOS' | 'PROMPT' | 'CAMERA';
-          width?: number;
-          height?: number;
-          correctOrientation?: boolean;
-        }) => Promise<{ dataUrl?: string; base64String?: string; format?: string }>;
-      };
-      Filesystem?: {
-        writeFile: (options: {
-          path: string;
-          data: string;
-          directory: 'CACHE' | 'DOCUMENTS' | 'DATA' | 'EXTERNAL_STORAGE';
-          recursive?: boolean;
-        }) => Promise<{ uri: string }>;
-        getUri: (options: {
-          path: string;
-          directory: 'CACHE' | 'DOCUMENTS' | 'DATA' | 'EXTERNAL_STORAGE';
-        }) => Promise<{ uri: string }>;
-      };
-      Share?: {
-        share: (options: {
-          title?: string;
-          text?: string;
-          url?: string;
-          files?: string[];
-          dialogTitle?: string;
-        }) => Promise<unknown>;
-      };
-    };
-  };
-}
-
-function getCap(): CapacitorWindow['Capacitor'] | undefined {
-  if (typeof window === 'undefined') return undefined;
-  return (window as CapacitorWindow).Capacitor;
-}
-
 export function isNativePlatform(): boolean {
   try {
-    const cap = getCap();
-    if (!cap) return false;
-    if (typeof cap.isNativePlatform === 'function') return Boolean(cap.isNativePlatform());
-    return cap.getPlatform?.() === 'android' || cap.getPlatform?.() === 'ios';
+    return Capacitor.isNativePlatform();
   } catch {
     return false;
   }
 }
 
 export function hasNativeCameraPicker(): boolean {
-  return isNativePlatform() && typeof getCap()?.Plugins?.Camera?.getPhoto === 'function';
+  return isNativePlatform() && Capacitor.isPluginAvailable('Camera');
 }
 
 export function hasNativeFileExport(): boolean {
-  return isNativePlatform() && typeof getCap()?.Plugins?.Filesystem?.writeFile === 'function';
+  return isNativePlatform() && Capacitor.isPluginAvailable('Filesystem');
 }
 
 export async function pickImageViaNative(): Promise<{ dataUrl: string; name: string } | 'cancelled' | null> {
-  const camera = getCap()?.Plugins?.Camera;
-  if (!isNativePlatform() || !camera?.getPhoto) return null;
+  if (!hasNativeCameraPicker()) return null;
 
   try {
-    const photo = await camera.getPhoto({
-      source: 'PHOTOS',
-      resultType: 'dataUrl',
+    const photo = await Camera.getPhoto({
+      source: CameraSource.Photos,
+      resultType: CameraResultType.DataUrl,
       quality: 90,
       width: 1600,
       correctOrientation: true,
@@ -126,11 +81,7 @@ export async function saveExportBlob(
   blob: Blob,
   mimeType: string,
 ): Promise<NativeSaveResult> {
-  const cap = getCap();
-  const fs = cap?.Plugins?.Filesystem;
-  const share = cap?.Plugins?.Share;
-
-  if (isNativePlatform() && fs?.writeFile) {
+  if (hasNativeFileExport()) {
     const base64 = await blobToBase64(blob);
     let shareUri: string | null = null;
     let savedLocation: string | undefined;
@@ -138,10 +89,10 @@ export async function saveExportBlob(
     // 1. Save a persistent copy under Documents/Swindle/<filename>
     try {
       const docPath = `Swindle/${filename}`;
-      await fs.writeFile({
+      await Filesystem.writeFile({
         path: docPath,
         data: base64,
-        directory: 'DOCUMENTS',
+        directory: Directory.Documents,
         recursive: true,
       });
       savedLocation = `Documents/${docPath}`;
@@ -151,17 +102,20 @@ export async function saveExportBlob(
 
     // 2. Write to Cache directory so FileProvider can share it to Files/Drive/Reader apps
     try {
-      const cacheRes = await fs.writeFile({
+      const cacheRes = await Filesystem.writeFile({
         path: filename,
         data: base64,
-        directory: 'CACHE',
+        directory: Directory.Cache,
         recursive: true,
       });
       shareUri = cacheRes.uri;
     } catch {
-      if (fs.getUri && savedLocation) {
+      if (savedLocation) {
         try {
-          const uriRes = await fs.getUri({ path: `Swindle/${filename}`, directory: 'DOCUMENTS' });
+          const uriRes = await Filesystem.getUri({
+            path: `Swindle/${filename}`,
+            directory: Directory.Documents,
+          });
           shareUri = uriRes.uri;
         } catch {
           // ignore
@@ -169,9 +123,9 @@ export async function saveExportBlob(
       }
     }
 
-    if (share?.share && shareUri) {
+    if (Capacitor.isPluginAvailable('Share') && shareUri) {
       try {
-        await share.share({
+        await Share.share({
           title: filename,
           files: [shareUri],
           dialogTitle: `Save or share ${filename}`,
