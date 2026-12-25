@@ -177,7 +177,7 @@ export function ExportModal({
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200/80 dark:border-white/[0.08] pt-3 mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
             <a
-              href="https://prezzy636.github.io/storyforge-studio/"
+              href="https://prezzy636.github.io/Swindle/"
               target="_blank"
               rel="noopener noreferrer"
               className="hover:text-[#9a6b2b] dark:hover:text-[#e5b874] underline-offset-2 hover:underline"
@@ -185,7 +185,7 @@ export function ExportModal({
               Open GitHub Pages ↗
             </a>
             <a
-              href="https://github.com/prezzy636/storyforge-studio"
+              href="https://github.com/prezzy636/Swindle"
               target="_blank"
               rel="noopener noreferrer"
               className="hover:text-[#9a6b2b] dark:hover:text-[#e5b874] underline-offset-2 hover:underline"

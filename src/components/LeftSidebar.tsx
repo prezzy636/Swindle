@@ -768,7 +768,7 @@ export function LeftSidebar({
                   GitHub links
                 </h3>
                 <a
-                  href="https://prezzy636.github.io/storyforge-studio/"
+                  href="https://prezzy636.github.io/Swindle/"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center justify-between rounded-md border border-neutral-200 dark:border-white/10 px-2.5 py-2 text-xs text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] transition-colors"
@@ -777,7 +777,7 @@ export function LeftSidebar({
                   <span aria-hidden="true">↗</span>
                 </a>
                 <a
-                  href="https://github.com/prezzy636/storyforge-studio"
+                  href="https://github.com/prezzy636/Swindle"
                   target="_blank"
                   rel="noopener noreferrer"
                   className="flex items-center justify-between rounded-md border border-neutral-200 dark:border-white/10 px-2.5 py-2 text-xs text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] transition-colors"
