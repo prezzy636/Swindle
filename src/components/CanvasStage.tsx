@@ -22,7 +22,7 @@ import {
   snapToGrid,
   type ResizeHandle,
 } from '../core/geometry';
-import type { BookDocument, BookPage, Layer } from '../core/model';
+import type { BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
 import {
   computeFitPageWidth,
   type LayoutPreference,
@@ -49,6 +49,8 @@ interface CanvasStageProps {
   layoutPreference: LayoutPreference;
   layoutProfile: LayoutProfile;
   editingTextId: string | null;
+  uploadedFonts: UploadedFont[];
+  onTriggerFontUpload: () => void;
   onLayoutPreferenceChange: (pref: LayoutPreference) => void;
   onEditingTextIdChange: (id: string | null) => void;
   onZoomChange: (zoom: number) => void;
@@ -142,6 +144,8 @@ export function CanvasStage({
   layoutPreference,
   layoutProfile,
   editingTextId,
+  uploadedFonts,
+  onTriggerFontUpload,
   onLayoutPreferenceChange,
   onEditingTextIdChange,
   onZoomChange,
@@ -640,6 +644,8 @@ export function CanvasStage({
         <TextEditorBar
           layer={editingLayer}
           compact={layoutProfile.chromeCompact || layoutProfile.isKeyboardOpen}
+          uploadedFonts={uploadedFonts}
+          onTriggerFontUpload={onTriggerFontUpload}
           onUpdate={(patch, rec) => onUpdateLayer(editingLayer.id, patch, rec)}
           onDone={() => onEditingTextIdChange(null)}
         />

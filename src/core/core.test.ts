@@ -12,7 +12,13 @@ import {
   snapToPage,
 } from './geometry';
 import { checkAccessibility, contrastRatio, isValidBook, validateBook } from './validation';
-import { buildBookFromTemplate, createStarterBook, TEMPLATE_SPECS } from './templates';
+import {
+  buildBookFromTemplate,
+  createStarterBook,
+  FONT_CATEGORIES,
+  FONT_OPTIONS,
+  TEMPLATE_SPECS,
+} from './templates';
 import { computeFitPageWidth, computeLayoutProfile } from './viewport';
 
 test('moveLayer translates and clamps within bounds', () => {
@@ -209,5 +215,17 @@ test('resizeLayerWithContent scales text fontSize and locks image aspect ratio o
   });
   assert.equal(imgScaled.w, 60);
   assert.equal(imgScaled.h, 45);
+});
+
+test('FONT_OPTIONS provides a rich categorized list of unique book fonts', () => {
+  assert.ok(FONT_OPTIONS.length >= 20);
+  const uniqueValues = new Set(FONT_OPTIONS.map((f) => f.value));
+  assert.equal(uniqueValues.size, FONT_OPTIONS.length);
+  for (const category of FONT_CATEGORIES) {
+    assert.ok(
+      FONT_OPTIONS.some((f) => f.category === category),
+      `Missing fonts for category ${category}`,
+    );
+  }
 });
 

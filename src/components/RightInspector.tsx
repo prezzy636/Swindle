@@ -18,11 +18,17 @@ import {
   Italic,
   Trash2,
   Type,
+  Upload,
   X,
 } from 'lucide-react';
 import type { AlignMode } from '../core/geometry';
 import type { BlendMode, BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
-import { BACKGROUND_SWATCHES, FONT_OPTIONS, PAGE_SIZE_PRESETS } from '../core/templates';
+import {
+  BACKGROUND_SWATCHES,
+  FONT_CATEGORIES,
+  FONT_OPTIONS,
+  PAGE_SIZE_PRESETS,
+} from '../core/templates';
 
 interface RightInspectorProps {
   mobileOpen: boolean;
@@ -40,6 +46,7 @@ interface RightInspectorProps {
   onDuplicateLayer: (id: string) => void;
   onDeleteLayer: (id: string) => void;
   onReplaceImage: () => void;
+  onTriggerFontUpload: () => void;
   onQuickAddText: () => void;
   onQuickAddImage: () => void;
   onClearPage: () => void;
@@ -63,14 +70,11 @@ export function RightInspector({
   onDuplicateLayer,
   onDeleteLayer,
   onReplaceImage,
+  onTriggerFontUpload,
   onQuickAddText,
   onQuickAddImage,
   onClearPage,
 }: RightInspectorProps) {
-  const fontOptions = [
-    ...FONT_OPTIONS,
-    ...uploadedFonts.map((f) => ({ label: `${f.name} (Custom)`, value: `"${f.family}", serif` })),
-  ];
 
   return (
     <>
@@ -376,20 +380,53 @@ export function RightInspector({
                     onChange={(e) => onUpdateLayer(selectedLayer.id, { text: e.target.value })}
                     className="w-full resize-y rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
                   />
-                  <select
-                    aria-label="Typeface"
-                    value={selectedLayer.fontFamily || '"Fraunces", Georgia, serif'}
-                    onChange={(e) =>
-                      onUpdateLayer(selectedLayer.id, { fontFamily: e.target.value })
-                    }
-                    className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
-                  >
-                    {fontOptions.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="space-y-1.5">
+                    <select
+                      aria-label="Typeface"
+                      value={selectedLayer.fontFamily || '"Fraunces", Georgia, serif'}
+                      onChange={(e) =>
+                        onUpdateLayer(selectedLayer.id, { fontFamily: e.target.value })
+                      }
+                      style={{
+                        fontFamily: selectedLayer.fontFamily || '"Fraunces", Georgia, serif',
+                      }}
+                      className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
+                    >
+                      {FONT_CATEGORIES.map((category) => (
+                        <optgroup key={category} label={category}>
+                          {FONT_OPTIONS.filter((opt) => opt.category === category).map((opt) => (
+                            <option
+                              key={opt.value}
+                              value={opt.value}
+                              style={{ fontFamily: opt.value }}
+                            >
+                              {opt.label}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                      {uploadedFonts.length > 0 && (
+                        <optgroup label="Imported Fonts">
+                          {uploadedFonts.map((f) => {
+                            const val = `"${f.family}", serif`;
+                            return (
+                              <option key={f.family} value={val} style={{ fontFamily: val }}>
+                                {f.name} (Custom)
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={onTriggerFontUpload}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-neutral-300 dark:border-white/15 py-1.5 text-[11px] font-medium text-neutral-700 dark:text-neutral-300 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] transition-colors"
+                    >
+                      <Upload className="h-3 w-3" />
+                      <span>Import custom font (.ttf, .otf, .woff2)</span>
+                    </button>
+                  </div>
                   <div className="grid grid-cols-2 gap-2">
                     <label className="block space-y-1">
                       <span className="text-[10px] text-neutral-500 dark:text-neutral-400">

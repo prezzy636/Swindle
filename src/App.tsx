@@ -29,6 +29,27 @@ const BOOK_STORAGE_KEY = 'storyforge-studio-book-v3';
 const TEMPLATES_STORAGE_KEY = 'storyforge-custom-templates-v3';
 const THEME_STORAGE_KEY = 'storyforge-theme-v3';
 const LAYOUT_STORAGE_KEY = 'storyforge-layout-pref-v1';
+const CUSTOM_FONTS_STORAGE_KEY = 'storyforge-custom-fonts-v1';
+
+function loadUploadedFonts(): UploadedFont[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_FONTS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(
+          (f): f is UploadedFont =>
+            typeof f?.name === 'string' &&
+            typeof f?.family === 'string' &&
+            typeof f?.dataUrl === 'string',
+        );
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
 
 function loadLayoutPreference(): LayoutPreference {
   try {
@@ -129,7 +150,7 @@ export default function App() {
   const [savedLabel, setSavedLabel] = useState('Saved on this device');
   const [customTemplates, setCustomTemplates] = useState<CustomTemplate[]>(loadCustomTemplates);
   const [uploadedAssets, setUploadedAssets] = useState<StarterAsset[]>([]);
-  const [uploadedFonts, setUploadedFonts] = useState<UploadedFont[]>([]);
+  const [uploadedFonts, setUploadedFonts] = useState<UploadedFont[]>(loadUploadedFonts);
   const [layoutPreference, setLayoutPreference] = useState<LayoutPreference>(loadLayoutPreference);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [dark, setDark] = useState<boolean>(() => {
@@ -173,6 +194,28 @@ export default function App() {
       // ignore
     }
   }, [dark]);
+
+  // Re-register saved custom fonts with document.fonts on startup
+  useEffect(() => {
+    let active = true;
+    const registerSaved = async () => {
+      for (const font of uploadedFonts) {
+        const exists = Array.from(document.fonts).some((f) => f.family === font.family);
+        if (exists) continue;
+        try {
+          const face = new FontFace(font.family, `url(${font.dataUrl})`);
+          await face.load();
+          if (active) document.fonts.add(face);
+        } catch {
+          // ignore malformed saved font
+        }
+      }
+    };
+    void registerSaved();
+    return () => {
+      active = false;
+    };
+  }, [uploadedFonts]);
 
   // Persist user layout mode preference
   useEffect(() => {
@@ -566,22 +609,38 @@ export default function App() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (file.size > 2.5 * 1024 * 1024) {
+      notify('Font file exceeds 2.5 MB. Please choose a smaller .ttf, .otf, or .woff2 file.');
+      return;
+    }
     const reader = new FileReader();
+    reader.onerror = () => notify('Could not read the selected font file.');
     reader.onload = async () => {
       try {
         const dataUrl = String(reader.result);
-        const cleanName = file.name.replace(/\.[^.]+$/, '');
-        const family = `SF_${cleanName.replace(/[^a-z0-9]/gi, '_')}`;
+        const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Custom Font';
+        const family = `SF_${cleanName.replace(/[^a-z0-9]/gi, '_')}_${Date.now().toString(36).slice(-4)}`;
         const face = new FontFace(family, `url(${dataUrl})`);
         await face.load();
         document.fonts.add(face);
-        setUploadedFonts((prev) => [...prev, { name: cleanName, family, dataUrl }]);
+        const nextFont: UploadedFont = { name: cleanName, family, dataUrl };
+        setUploadedFonts((prev) => {
+          const next = [...prev.filter((f) => f.name !== cleanName), nextFont];
+          try {
+            localStorage.setItem(CUSTOM_FONTS_STORAGE_KEY, JSON.stringify(next));
+          } catch {
+            // font stays usable for this session even if storage is full
+          }
+          return next;
+        });
         if (selectedLayer?.type === 'text') {
           handleUpdateLayer(selectedLayer.id, { fontFamily: `"${family}", serif` }, true);
+          notify(`Imported and applied font "${cleanName}".`);
+        } else {
+          notify(`Imported font "${cleanName}". Select any text layer to use it.`);
         }
-        notify(`Imported font "${cleanName}".`);
       } catch {
-        notify('Could not load this font file.');
+        notify('Could not load this font file. Try a valid .ttf, .otf, .woff, or .woff2 file.');
       }
     };
     reader.readAsDataURL(file);
@@ -772,6 +831,8 @@ export default function App() {
             layoutPreference={layoutPreference}
             layoutProfile={layoutProfile}
             editingTextId={editingTextId}
+            uploadedFonts={uploadedFonts}
+            onTriggerFontUpload={() => fontInputRef.current?.click()}
             onLayoutPreferenceChange={(pref) => {
               setLayoutPreference(pref);
               if (pref === 'landscape') {
@@ -846,6 +907,7 @@ export default function App() {
               replaceImageTargetRef.current = selectedLayer.id;
               imageInputRef.current?.click();
             }}
+            onTriggerFontUpload={() => fontInputRef.current?.click()}
             onQuickAddText={() => handleAddText('heading')}
             onQuickAddImage={() => {
               replaceImageTargetRef.current = null;

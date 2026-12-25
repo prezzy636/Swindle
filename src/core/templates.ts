@@ -39,12 +39,49 @@ export const PAGE_SIZE_PRESETS: Array<{ id: string; label: string; size: PageSiz
   { id: 'a4', label: 'A4 · 8.27 × 11.69 in', size: { width: 8.27, height: 11.69, unit: 'in' } },
 ];
 
-export const FONT_OPTIONS: Array<{ label: string; value: string }> = [
-  { label: 'Fraunces (Serif)', value: '"Fraunces", Georgia, serif' },
-  { label: 'Plus Jakarta Sans', value: '"Plus Jakarta Sans", system-ui, sans-serif' },
-  { label: 'Georgia (Classic)', value: 'Georgia, serif' },
-  { label: 'Courier New (Mono)', value: '"IBM Plex Mono", monospace' },
-  { label: 'Arial (Clean Sans)', value: 'Arial, sans-serif' },
+export interface FontOption {
+  label: string;
+  value: string;
+  category: 'Book Serif' | 'Clean Sans' | 'Display & Comic' | 'Handwriting' | 'Typewriter';
+}
+
+export const FONT_OPTIONS: FontOption[] = [
+  // Classic Book Serif
+  { label: 'Fraunces', value: '"Fraunces", Georgia, serif', category: 'Book Serif' },
+  { label: 'EB Garamond', value: '"EB Garamond", Georgia, serif', category: 'Book Serif' },
+  { label: 'Libre Baskerville', value: '"Libre Baskerville", Georgia, serif', category: 'Book Serif' },
+  { label: 'Lora', value: '"Lora", Georgia, serif', category: 'Book Serif' },
+  { label: 'Merriweather', value: '"Merriweather", Georgia, serif', category: 'Book Serif' },
+  { label: 'Playfair Display', value: '"Playfair Display", Georgia, serif', category: 'Book Serif' },
+  { label: 'Cormorant Garamond', value: '"Cormorant Garamond", Georgia, serif', category: 'Book Serif' },
+  { label: 'Crimson Pro', value: '"Crimson Pro", Georgia, serif', category: 'Book Serif' },
+  { label: 'Georgia (Classic)', value: 'Georgia, serif', category: 'Book Serif' },
+  // Clean Modern Sans
+  { label: 'Plus Jakarta Sans', value: '"Plus Jakarta Sans", system-ui, sans-serif', category: 'Clean Sans' },
+  { label: 'Inter', value: '"Inter", system-ui, sans-serif', category: 'Clean Sans' },
+  { label: 'Nunito (Storybook)', value: '"Nunito", system-ui, sans-serif', category: 'Clean Sans' },
+  { label: 'Quicksand', value: '"Quicksand", system-ui, sans-serif', category: 'Clean Sans' },
+  { label: 'Lato', value: '"Lato", system-ui, sans-serif', category: 'Clean Sans' },
+  // Display & Comic
+  { label: 'Cinzel (Fantasy)', value: '"Cinzel", Georgia, serif', category: 'Display & Comic' },
+  { label: 'Abril Fatface', value: '"Abril Fatface", Georgia, serif', category: 'Display & Comic' },
+  { label: 'Fredoka (Kids)', value: '"Fredoka", system-ui, sans-serif', category: 'Display & Comic' },
+  { label: 'Bangers (Comic)', value: '"Bangers", Impact, sans-serif', category: 'Display & Comic' },
+  // Handwriting & Script
+  { label: 'Caveat (Handwritten)', value: '"Caveat", cursive', category: 'Handwriting' },
+  { label: 'Dancing Script', value: '"Dancing Script", cursive', category: 'Handwriting' },
+  { label: 'Patrick Hand', value: '"Patrick Hand", cursive', category: 'Handwriting' },
+  // Typewriter / Mono
+  { label: 'Courier Prime', value: '"Courier Prime", monospace', category: 'Typewriter' },
+  { label: 'IBM Plex Mono', value: '"IBM Plex Mono", monospace', category: 'Typewriter' },
+];
+
+export const FONT_CATEGORIES: Array<FontOption['category']> = [
+  'Book Serif',
+  'Clean Sans',
+  'Display & Comic',
+  'Handwriting',
+  'Typewriter',
 ];
 
 export const BACKGROUND_SWATCHES = [

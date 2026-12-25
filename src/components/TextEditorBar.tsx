@@ -8,12 +8,16 @@ import {
   Italic,
   Minus,
   Plus,
+  Upload,
 } from 'lucide-react';
-import type { Layer } from '../core/model';
+import type { Layer, UploadedFont } from '../core/model';
+import { FONT_CATEGORIES, FONT_OPTIONS } from '../core/templates';
 
 interface TextEditorBarProps {
   layer: Layer;
   compact: boolean;
+  uploadedFonts: UploadedFont[];
+  onTriggerFontUpload: () => void;
   onUpdate: (patch: Partial<Layer>, recordUndo?: boolean) => void;
   onDone: () => void;
 }
@@ -23,7 +27,14 @@ interface TextEditorBarProps {
  * On mobile portrait and landscape, typing here keeps the active text visible
  * above the soft keyboard instead of pushing or clipping the book page.
  */
-export function TextEditorBar({ layer, compact, onUpdate, onDone }: TextEditorBarProps) {
+export function TextEditorBar({
+  layer,
+  compact,
+  uploadedFonts,
+  onTriggerFontUpload,
+  onUpdate,
+  onDone,
+}: TextEditorBarProps) {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
@@ -68,6 +79,49 @@ export function TextEditorBar({ layer, compact, onUpdate, onDone }: TextEditorBa
           </button>
         </div>
 
+        {/* Font selector + import custom font row */}
+        <div className="flex items-center gap-1.5">
+          <select
+            aria-label="Font style"
+            value={layer.fontFamily || '"Fraunces", Georgia, serif'}
+            onChange={(e) => onUpdate({ fontFamily: e.target.value }, true)}
+            style={{ fontFamily: layer.fontFamily || '"Fraunces", Georgia, serif' }}
+            className="min-w-0 flex-1 h-7 rounded border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-[#0f1219] px-2 text-xs text-neutral-900 dark:text-neutral-100 focus:border-[#d9a45b] focus:outline-none"
+          >
+            {FONT_CATEGORIES.map((category) => (
+              <optgroup key={category} label={category}>
+                {FONT_OPTIONS.filter((opt) => opt.category === category).map((opt) => (
+                  <option key={opt.value} value={opt.value} style={{ fontFamily: opt.value }}>
+                    {opt.label}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+            {uploadedFonts.length > 0 && (
+              <optgroup label="Imported Fonts">
+                {uploadedFonts.map((f) => {
+                  const val = `"${f.family}", serif`;
+                  return (
+                    <option key={f.family} value={val} style={{ fontFamily: val }}>
+                      {f.name} (Custom)
+                    </option>
+                  );
+                })}
+              </optgroup>
+            )}
+          </select>
+          <button
+            type="button"
+            onClick={onTriggerFontUpload}
+            title="Import custom font (.ttf, .otf, .woff, .woff2)"
+            aria-label="Import custom font"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-neutral-200 dark:border-white/10 px-2 text-[11px] font-medium text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874] transition-colors whitespace-nowrap"
+          >
+            <Upload className="h-3 w-3" />
+            <span>.ttf</span>
+          </button>
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-1">
             <button
@@ -87,7 +141,7 @@ export function TextEditorBar({ layer, compact, onUpdate, onDone }: TextEditorBa
               type="button"
               aria-label="Increase font size"
               onClick={() =>
-                onUpdate({ fontSize: Math.min(140, (layer.fontSize ?? 24) + 2) }, true)
+                onUpdate({ fontSize: Math.min(160, (layer.fontSize ?? 24) + 2) }, true)
               }
               className="flex h-7 w-7 items-center justify-center rounded border border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]"
             >
