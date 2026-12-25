@@ -24,7 +24,7 @@ A browser-based creative studio for writing, illustrating, laying out, and publi
 
 ```bash
 # Install dependencies
-npm install
+npm install --legacy-peer-deps
 
 # Start the development server
 npm run dev
