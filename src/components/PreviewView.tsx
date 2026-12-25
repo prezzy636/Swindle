@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { BookOpen, ChevronLeft, ChevronRight, FileText, Printer } from 'lucide-react';
 import type { BookDocument, BookPage } from '../core/model';
+import { buildLayerVisualStyle } from '../core/renderStyle';
 import { LayerContent } from './LayerContent';
 
 interface PreviewViewProps {
@@ -38,10 +39,7 @@ function RenderedPage({
               top: `${layer.y}%`,
               width: `${layer.w}%`,
               height: `${layer.h}%`,
-              opacity: layer.opacity ?? 1,
-              filter: layer.blur ? `blur(${layer.blur}px)` : undefined,
-              mixBlendMode: layer.blend || 'normal',
-              transform: layer.rotate ? `rotate(${layer.rotate}deg)` : undefined,
+              ...buildLayerVisualStyle(layer, scale),
             }}
             className="absolute overflow-hidden"
           >

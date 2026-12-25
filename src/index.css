@@ -71,9 +71,14 @@ input[type="range"].studio-slider::-webkit-slider-thumb:hover {
   transform: scale(1.15);
 }
 
-/* Native in-app printing container */
+/* Native in-app printing container (offscreen so images/fonts decode before Print is clicked) */
 #storyforge-print-root {
-  display: none;
+  position: fixed;
+  left: -99999px;
+  top: 0;
+  pointer-events: none;
+  visibility: hidden;
+  z-index: -1;
 }
 
 @media print {
@@ -87,6 +92,9 @@ input[type="range"].studio-slider::-webkit-slider-thumb:hover {
   }
 
   #storyforge-print-root {
+    position: static !important;
+    left: auto !important;
+    visibility: visible !important;
     display: block !important;
   }
 

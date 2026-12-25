@@ -9,8 +9,10 @@ import {
   Pencil,
   PenTool,
   Plus,
+  Redo2,
   RotateCw,
   Smartphone,
+  Undo2,
   X,
 } from 'lucide-react';
 import {
@@ -28,6 +30,11 @@ import {
   type LayoutPreference,
   type LayoutProfile,
 } from '../core/viewport';
+import {
+  buildLayerTransform,
+  buildLayerVisualStyle,
+  computeThumbnailDimensions,
+} from '../core/renderStyle';
 import { LayerContent } from './LayerContent';
 import { TextEditorBar } from './TextEditorBar';
 
@@ -50,6 +57,10 @@ interface CanvasStageProps {
   layoutProfile: LayoutProfile;
   editingTextId: string | null;
   uploadedFonts: UploadedFont[];
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
   onTriggerFontUpload: () => void;
   onLayoutPreferenceChange: (pref: LayoutPreference) => void;
   onEditingTextIdChange: (id: string | null) => void;
@@ -118,17 +129,9 @@ type InteractionState =
       origRotate: number;
     };
 
-function buildTransformString(layer: Layer, rotateOverride?: number): string {
+function buildOverlayRotateTransform(layer: Layer, rotateOverride?: number): string {
   const rotate = rotateOverride !== undefined ? rotateOverride : layer.rotate ?? 0;
-  return [
-    rotate ? `rotate(${rotate}deg)` : '',
-    layer.skewX ? `skewX(${layer.skewX}deg)` : '',
-    layer.skewY ? `skewY(${layer.skewY}deg)` : '',
-    layer.flipX ? 'scaleX(-1)' : '',
-    layer.flipY ? 'scaleY(-1)' : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  return rotate ? `rotate(${rotate}deg)` : '';
 }
 
 export function CanvasStage({
@@ -145,6 +148,10 @@ export function CanvasStage({
   layoutProfile,
   editingTextId,
   uploadedFonts,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
   onTriggerFontUpload,
   onLayoutPreferenceChange,
   onEditingTextIdChange,
@@ -245,6 +252,8 @@ export function CanvasStage({
 
     const getLayerEl = (id: string) =>
       canvasRef.current?.querySelector(`[data-layer-id="${id}"]`) as HTMLElement | null;
+    const getOverlayEl = () =>
+      canvasRef.current?.querySelector('[data-selection-overlay]') as HTMLElement | null;
 
     let latestEvent: PointerEvent | null = null;
 
@@ -253,6 +262,7 @@ export function CanvasStage({
       const e = latestEvent;
       if (!e) return;
       const el = getLayerEl(interaction.id);
+      const overlayEl = getOverlayEl();
 
       if (interaction.kind === 'move') {
         const dx = ((e.clientX - interaction.startX) / interaction.rect.width) * 100;
@@ -273,6 +283,10 @@ export function CanvasStage({
         if (el) {
           el.style.left = `${next.x}%`;
           el.style.top = `${next.y}%`;
+        }
+        if (overlayEl) {
+          overlayEl.style.left = `${next.x}%`;
+          overlayEl.style.top = `${next.y}%`;
         }
         pendingPatchRef.current = { id: interaction.id, patch: { x: next.x, y: next.y } };
         setHudText(`X ${next.x.toFixed(0)}% · Y ${next.y.toFixed(0)}%`);
@@ -308,6 +322,12 @@ export function CanvasStage({
             }
           }
         }
+        if (overlayEl) {
+          overlayEl.style.left = `${next.x}%`;
+          overlayEl.style.top = `${next.y}%`;
+          overlayEl.style.width = `${next.w}%`;
+          overlayEl.style.height = `${next.h}%`;
+        }
         const patch: Partial<Layer> = { x: next.x, y: next.y, w: next.w, h: next.h };
         if (next.fontSize !== undefined) patch.fontSize = next.fontSize;
         pendingPatchRef.current = { id: interaction.id, patch };
@@ -322,8 +342,11 @@ export function CanvasStage({
           interaction.origRotate + ((currentAngle - interaction.startAngle) * 180) / Math.PI,
         );
         if (el) {
-          const nextTransform = buildTransformString(interaction.layer, deg);
+          const nextTransform = buildLayerTransform(interaction.layer, deg);
           el.style.transform = nextTransform || '';
+        }
+        if (overlayEl) {
+          overlayEl.style.transform = buildOverlayRotateTransform(interaction.layer, deg) || '';
         }
         pendingPatchRef.current = { id: interaction.id, patch: { rotate: deg } };
         setHudText(`${deg}°`);
@@ -510,6 +533,27 @@ export function CanvasStage({
         }`}
       >
         <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={onUndo}
+            disabled={!canUndo}
+            aria-label="Undo"
+            title="Undo (Ctrl+Z)"
+            className="flex h-7 w-7 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onRedo}
+            disabled={!canRedo}
+            aria-label="Redo"
+            title="Redo (Ctrl+Shift+Z)"
+            className="flex h-7 w-7 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+          </button>
+          <span className="mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
           <button
             type="button"
             onClick={() => onZoomChange(100)}
@@ -729,13 +773,12 @@ export function CanvasStage({
             <div className="pointer-events-none absolute inset-x-0 top-1/2 z-30 h-px -translate-y-1/2 bg-[#d9a45b]" />
           )}
 
-          {/* Layer Stack */}
+          {/* Layer Stack (clipped at exact page border in true document z-order so canvas matches thumbnails, preview, PDF, and PNG) */}
+          <div className="absolute inset-0 overflow-hidden pointer-events-none">
           {page.layers.map((layer) => {
             if (layer.visible === false) return null;
-            const isSelected = layer.id === selectedId && !drawMode;
             const isInteracting = interaction?.id === layer.id;
             const isEditing = editingTextId === layer.id;
-            const transforms = buildTransformString(layer);
 
             return (
               <div
@@ -757,28 +800,21 @@ export function CanvasStage({
                   top: `${layer.y}%`,
                   width: `${layer.w}%`,
                   height: `${layer.h}%`,
-                  opacity: layer.opacity ?? 1,
-                  filter: layer.blur ? `blur(${layer.blur}px)` : undefined,
-                  mixBlendMode: layer.blend || 'normal',
-                  transform: transforms || undefined,
+                  ...buildLayerVisualStyle(layer, textScale),
                   touchAction: !layer.locked && !drawMode && !isEditing ? 'none' : 'auto',
                   willChange: isInteracting ? 'left, top, width, height, transform' : undefined,
-                  boxShadow:
-                    layer.shadow && layer.type !== 'text'
-                      ? '0 10px 28px rgba(0, 0, 0, 0.22)'
-                      : undefined,
                 }}
-                className={`absolute ${
+                className={`pointer-events-auto absolute ${
                   layer.locked
                     ? 'cursor-default'
                     : isEditing
                       ? 'cursor-text'
                       : isInteracting
-                        ? 'cursor-grabbing z-30'
+                        ? 'cursor-grabbing'
                         : 'cursor-grab'
                 } ${
-                  isSelected
-                    ? 'z-20 outline outline-2 outline-[#d9a45b]'
+                  layer.id === selectedId
+                    ? ''
                     : 'hover:outline hover:outline-1 hover:outline-[#d9a45b]/60'
                 }`}
               >
@@ -788,26 +824,50 @@ export function CanvasStage({
                   interactive={false}
                   isEditingText={false}
                 />
+              </div>
+            );
+          })}
+          </div>
 
-                {isSelected && !layer.locked && !isEditing && (
+          {/* Separate sharp z-30 selection outline & handles overlay (never alters layer z-order or inherits blur/opacity) */}
+          {(() => {
+            const sel =
+              !drawMode && selectedId
+                ? page.layers.find((l) => l.id === selectedId && l.visible !== false)
+                : null;
+            if (!sel || editingTextId === sel.id) return null;
+            const isInteracting = interaction?.id === sel.id;
+            return (
+              <div
+                data-selection-overlay=""
+                style={{
+                  left: `${sel.x}%`,
+                  top: `${sel.y}%`,
+                  width: `${sel.w}%`,
+                  height: `${sel.h}%`,
+                  transform: buildOverlayRotateTransform(sel) || undefined,
+                }}
+                className="pointer-events-none absolute z-30 outline outline-2 outline-[#d9a45b]"
+              >
+                {/* Layer label tag */}
+                <span className="pointer-events-none absolute -top-6 left-0 max-w-[140px] truncate rounded bg-[#d9a45b] px-1.5 py-0.5 text-[10px] font-semibold text-[#111318] shadow-sm">
+                  {sel.name}
+                </span>
+
+                {!sel.locked && (
                   <>
-                    {/* Layer label tag */}
-                    <span className="pointer-events-none absolute -top-6 left-0 max-w-[140px] truncate rounded bg-[#d9a45b] px-1.5 py-0.5 text-[10px] font-semibold text-[#111318] shadow-sm">
-                      {layer.name}
-                    </span>
-
                     {/* Single-tap mobile text editor trigger anchored below box so it never collides with rotation handle */}
-                    {layer.type === 'text' && !isInteracting && (
+                    {sel.type === 'text' && !isInteracting && (
                       <button
                         type="button"
-                        aria-label={`Edit text for ${layer.name}`}
+                        aria-label={`Edit text for ${sel.name}`}
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
                           onBeginInteraction();
-                          onEditingTextIdChange(layer.id);
+                          onEditingTextIdChange(sel.id);
                         }}
-                        className="absolute -bottom-8 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 rounded bg-[#14171f] px-2 py-1 text-[10px] font-semibold text-[#f2d09a] ring-1 ring-[#d9a45b]/80 shadow-md hover:bg-[#1f2432] transition-colors whitespace-nowrap z-30"
+                        className="pointer-events-auto absolute -bottom-8 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 rounded bg-[#14171f] px-2 py-1 text-[10px] font-semibold text-[#f2d09a] ring-1 ring-[#d9a45b]/80 shadow-md hover:bg-[#1f2432] transition-colors whitespace-nowrap z-30"
                       >
                         <Pencil className="h-2.5 w-2.5" />
                         <span>Edit text</span>
@@ -817,10 +877,10 @@ export function CanvasStage({
                     {/* Rotation handle with generous touch hit area */}
                     <button
                       type="button"
-                      aria-label={`Rotate ${layer.name}`}
+                      aria-label={`Rotate ${sel.name}`}
                       style={{ touchAction: 'none' }}
-                      onPointerDown={(e) => startLayerRotate(e, layer)}
-                      className="absolute -top-10 left-1/2 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full"
+                      onPointerDown={(e) => startLayerRotate(e, sel)}
+                      className="pointer-events-auto absolute -top-10 left-1/2 flex h-7 w-7 -translate-x-1/2 items-center justify-center rounded-full"
                     >
                       <span className="flex h-5 w-5 items-center justify-center rounded-full border border-[#d9a45b] bg-[#14171f] text-[#d9a45b] shadow-sm hover:scale-110 transition-transform">
                         <RotateCw className="h-2.5 w-2.5" />
@@ -833,8 +893,8 @@ export function CanvasStage({
                         key={handle}
                         aria-label={`Resize ${handle}`}
                         style={{ touchAction: 'none' }}
-                        onPointerDown={(e) => startLayerResize(e, layer, handle)}
-                        className={`absolute flex h-7 w-7 items-center justify-center ${HANDLE_STYLES[handle]}`}
+                        onPointerDown={(e) => startLayerResize(e, sel, handle)}
+                        className={`pointer-events-auto absolute flex h-7 w-7 items-center justify-center ${HANDLE_STYLES[handle]}`}
                       >
                         <span
                           className={`h-3 w-3 border border-[#d9a45b] bg-white shadow-sm ${
@@ -847,7 +907,7 @@ export function CanvasStage({
                 )}
               </div>
             );
-          })}
+          })()}
 
           {/* Live drag / resize / rotate HUD readout */}
           {interaction && (
@@ -894,8 +954,7 @@ export function CanvasStage({
         >
           {book.pages.map((p, idx) => {
             const active = idx === pageIndex;
-            const thumbW = 54;
-            const thumbH = Math.round(thumbW / aspect);
+            const thumbDims = computeThumbnailDimensions(aspect, 54, 68);
             return (
               <button
                 key={p.id}
@@ -905,8 +964,8 @@ export function CanvasStage({
               >
                 <div
                   style={{
-                    width: `${thumbW}px`,
-                    height: `${Math.min(70, thumbH)}px`,
+                    width: `${thumbDims.width}px`,
+                    height: `${thumbDims.height}px`,
                     background: p.background || '#fffdf8',
                   }}
                   className={`relative overflow-hidden rounded-[2px] shadow-sm transition-all ${
@@ -924,11 +983,11 @@ export function CanvasStage({
                           top: `${l.y}%`,
                           width: `${l.w}%`,
                           height: `${l.h}%`,
-                          opacity: l.opacity ?? 1,
+                          ...buildLayerVisualStyle(l, thumbDims.scale),
                         }}
                         className="absolute overflow-hidden"
                       >
-                        <LayerContent layer={l} scale={0.12} />
+                        <LayerContent layer={l} scale={thumbDims.scale} />
                       </div>
                     ),
                   )}

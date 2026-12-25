@@ -20,6 +20,7 @@ import {
   type StarterAsset,
   type UploadedFont,
 } from './core/model';
+import { buildLayerVisualStyle } from './core/renderStyle';
 import { createStarterBook } from './core/templates';
 import { isValidBook, validateBook } from './core/validation';
 import { computeLayoutProfile, type LayoutPreference } from './core/viewport';
@@ -252,28 +253,26 @@ export default function App() {
   }, [book]);
 
   const handleUndo = useCallback(() => {
-    setHistory((prev) => {
-      if (prev.length === 0) return prev;
-      const previous = prev[prev.length - 1];
-      setFuture((f) => [cloneValue(book), ...f.slice(0, 59)]);
-      setBook(previous);
-      setPageIndex((i) => Math.min(i, Math.max(0, previous.pages.length - 1)));
-      setSelectedId(null);
-      return prev.slice(0, -1);
-    });
-  }, [book]);
+    if (history.length === 0) return;
+    const previous = history[history.length - 1];
+    setHistory((prev) => prev.slice(0, -1));
+    setFuture((f) => [cloneValue(book), ...f.slice(0, 59)]);
+    setBook(previous);
+    setPageIndex((i) => Math.min(i, Math.max(0, previous.pages.length - 1)));
+    setSelectedId(null);
+    setEditingTextId(null);
+  }, [book, history]);
 
   const handleRedo = useCallback(() => {
-    setFuture((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev[0];
-      setHistory((h) => [...h.slice(-59), cloneValue(book)]);
-      setBook(next);
-      setPageIndex((i) => Math.min(i, Math.max(0, next.pages.length - 1)));
-      setSelectedId(null);
-      return prev.slice(1);
-    });
-  }, [book]);
+    if (future.length === 0) return;
+    const next = future[0];
+    setFuture((prev) => prev.slice(1));
+    setHistory((h) => [...h.slice(-59), cloneValue(book)]);
+    setBook(next);
+    setPageIndex((i) => Math.min(i, Math.max(0, next.pages.length - 1)));
+    setSelectedId(null);
+    setEditingTextId(null);
+  }, [book, future]);
 
   const mutatePage = useCallback(
     (updater: (p: BookPage) => BookPage, recordUndo = true) => {
@@ -734,10 +733,6 @@ export default function App() {
           setDrawMode(false);
           setEditingTextId(null);
         }}
-        canUndo={history.length > 0}
-        canRedo={future.length > 0}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
         dark={dark}
         onToggleTheme={() => setDark((d) => !d)}
         onOpenExport={() => setExportOpen(true)}
@@ -832,6 +827,10 @@ export default function App() {
             layoutProfile={layoutProfile}
             editingTextId={editingTextId}
             uploadedFonts={uploadedFonts}
+            canUndo={history.length > 0}
+            canRedo={future.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
             onTriggerFontUpload={() => fontInputRef.current?.click()}
             onLayoutPreferenceChange={(pref) => {
               setLayoutPreference(pref);
@@ -1053,8 +1052,10 @@ export default function App() {
               background: p.background || '#fffdf8',
             }}
           >
-            {p.layers.map((l) =>
-              l.visible === false ? null : (
+            {p.layers.map((l) => {
+              if (l.visible === false) return null;
+              const printScale = (book.pageSize.width * 96) / 620;
+              return (
                 <div
                   key={l.id}
                   style={{
@@ -1063,16 +1064,13 @@ export default function App() {
                     top: `${l.y}%`,
                     width: `${l.w}%`,
                     height: `${l.h}%`,
-                    opacity: l.opacity ?? 1,
-                    filter: l.blur ? `blur(${l.blur}px)` : undefined,
-                    mixBlendMode: l.blend || 'normal',
-                    transform: l.rotate ? `rotate(${l.rotate}deg)` : undefined,
+                    ...buildLayerVisualStyle(l, printScale),
                   }}
                 >
-                  <LayerContent layer={l} scale={(book.pageSize.width * 96) / 620} />
+                  <LayerContent layer={l} scale={printScale} />
                 </div>
-              ),
-            )}
+              );
+            })}
           </section>
         ))}
       </div>

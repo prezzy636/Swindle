@@ -135,7 +135,8 @@ export function ExportModal({
             type="button"
             onClick={() => {
               onClose();
-              setTimeout(onPrint, 120);
+              onNotify('Opening print / PDF dialog…');
+              onPrint();
             }}
             className="flex w-full items-center gap-3.5 rounded-lg border border-neutral-200 dark:border-white/[0.08] p-3.5 text-left hover:border-[#d9a45b] transition-colors"
           >

@@ -1,4 +1,4 @@
-import { Download, Moon, Redo2, Sun, Undo2 } from 'lucide-react';
+import { Download, Moon, Sun } from 'lucide-react';
 
 export type WorkspaceMode = 'studio' | 'templates' | 'preview';
 
@@ -7,10 +7,6 @@ interface TopBarProps {
   onTitleChange: (title: string) => void;
   mode: WorkspaceMode;
   onModeChange: (mode: WorkspaceMode) => void;
-  canUndo: boolean;
-  canRedo: boolean;
-  onUndo: () => void;
-  onRedo: () => void;
   dark: boolean;
   onToggleTheme: () => void;
   onOpenExport: () => void;
@@ -23,10 +19,6 @@ export function TopBar({
   onTitleChange,
   mode,
   onModeChange,
-  canUndo,
-  canRedo,
-  onUndo,
-  onRedo,
   dark,
   onToggleTheme,
   onOpenExport,
@@ -88,30 +80,8 @@ export function TopBar({
         })}
       </nav>
 
-      {/* Zone 3: Undo/Redo, Theme, Primary Export */}
+      {/* Zone 3: Theme, Primary Export */}
       <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-        <div className="hidden lg:flex items-center gap-0.5 mr-1">
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={!canUndo}
-            aria-label="Undo (Ctrl+Z)"
-            title="Undo (Ctrl+Z)"
-            className="flex h-8 w-8 items-center justify-center rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.07] disabled:opacity-35 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b]"
-          >
-            <Undo2 className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            onClick={onRedo}
-            disabled={!canRedo}
-            aria-label="Redo (Ctrl+Shift+Z)"
-            title="Redo (Ctrl+Shift+Z)"
-            className="flex h-8 w-8 items-center justify-center rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.07] disabled:opacity-35 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b]"
-          >
-            <Redo2 className="h-4 w-4" />
-          </button>
-        </div>
 
         <button
           type="button"

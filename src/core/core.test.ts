@@ -20,6 +20,12 @@ import {
   TEMPLATE_SPECS,
 } from './templates';
 import { computeFitPageWidth, computeLayoutProfile } from './viewport';
+import {
+  buildLayerTransform,
+  computeObjectFitRect,
+  computeScaledBlur,
+  computeThumbnailDimensions,
+} from './renderStyle';
 
 test('moveLayer translates and clamps within bounds', () => {
   const moved = moveLayer({ x: 10, y: 20, w: 30, h: 40 }, { dx: 15, dy: -80 });
@@ -228,4 +234,46 @@ test('FONT_OPTIONS provides a rich categorized list of unique book fonts', () =>
     );
   }
 });
+
+test('renderStyle helpers compute consistent transforms, blur scaling, object-fit rects, and thumbnails', () => {
+  const tx = buildLayerTransform({
+    id: 'l1',
+    type: 'image',
+    name: 'Fox',
+    x: 0,
+    y: 0,
+    w: 50,
+    h: 50,
+    rotate: 12,
+    skewX: 4,
+    flipX: true,
+  });
+  assert.equal(tx, 'rotate(12deg) skewX(4deg) scaleX(-1)');
+
+  // Blur scales proportionally to reference 620px width
+  assert.equal(computeScaledBlur(10, 0.5), 5);
+  assert.equal(computeScaledBlur(10, 2), 20);
+  assert.equal(computeScaledBlur(0, 1), 0);
+
+  // Cover fit crops wider image symmetrically
+  const cover = computeObjectFitRect(1600, 800, 0, 0, 100, 100, 'cover');
+  assert.equal(cover.w, 200);
+  assert.equal(cover.h, 100);
+  assert.equal(cover.x, -50);
+  assert.equal(cover.y, 0);
+
+  // Contain fit letterboxes wider image cleanly
+  const contain = computeObjectFitRect(1600, 800, 0, 0, 100, 100, 'contain');
+  assert.equal(contain.w, 100);
+  assert.equal(contain.h, 50);
+  assert.equal(contain.x, 0);
+  assert.equal(contain.y, 25);
+
+  // Thumbnail dimensions preserve exact aspect ratio without squashing
+  const portraitThumb = computeThumbnailDimensions(8.5 / 11, 54, 68);
+  assert.ok(portraitThumb.height <= 68);
+  assert.ok(Math.abs(portraitThumb.width / portraitThumb.height - 8.5 / 11) < 0.03);
+  assert.equal(portraitThumb.scale, portraitThumb.width / 620);
+});
+
 

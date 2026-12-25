@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { createId, type BookDocument, type BookPage, type Layer } from './model';
+import { computeObjectFitRect, computeScaledBlur } from './renderStyle';
 import { buildShapeInnerSvg } from './shapes';
 
 function escapeXml(value: string): string {
@@ -167,11 +168,64 @@ export async function exportBookAsEpub(book: BookDocument): Promise<{ filename: 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
+    if (/^https?:/i.test(src) && !src.startsWith(window.location.origin)) {
+      img.crossOrigin = 'anonymous';
+    }
     img.onload = () => resolve(img);
     img.onerror = reject;
     img.src = src;
   });
+}
+
+function waitForFontsSafe(timeoutMs = 1200): Promise<void> {
+  if (!document.fonts?.ready) return Promise.resolve();
+  return Promise.race([
+    document.fonts.ready.then(() => undefined).catch(() => undefined),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
+function traceRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radiusPct: number,
+): void {
+  const r = Math.max(0, Math.min(Math.min(w, h) / 2, (radiusPct / 100) * Math.min(w, h)));
+  ctx.beginPath();
+  if (r <= 0.1) {
+    ctx.rect(x, y, w, h);
+    return;
+  }
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function mapBlendMode(blend: Layer['blend']): GlobalCompositeOperation {
+  switch (blend) {
+    case 'multiply':
+      return 'multiply';
+    case 'screen':
+      return 'screen';
+    case 'overlay':
+      return 'overlay';
+    case 'darken':
+      return 'darken';
+    case 'lighten':
+      return 'lighten';
+    default:
+      return 'source-over';
+  }
 }
 
 function drawWrappedText(
@@ -180,16 +234,34 @@ function drawWrappedText(
   px: number,
   py: number,
   pw: number,
+  ph: number,
   scaleFactor: number,
 ): void {
-  const fontSize = Math.round((layer.fontSize ?? 18) * scaleFactor);
+  const fontSize = Math.max(2, (layer.fontSize ?? 24) * scaleFactor);
   const lineHeight = fontSize * (layer.lineHeight ?? 1.25);
   const weight = layer.bold ? '700' : '400';
   const style = layer.italic ? 'italic' : 'normal';
-  ctx.font = `${style} ${weight} ${fontSize}px ${layer.fontFamily || 'Georgia, serif'}`;
+  ctx.font = `${style} ${weight} ${fontSize}px ${layer.fontFamily || '"Fraunces", Georgia, serif'}`;
   ctx.fillStyle = layer.fill || '#1e2028';
   ctx.textBaseline = 'top';
   ctx.textAlign = layer.align || 'left';
+
+  if ('letterSpacing' in ctx && typeof layer.letterSpacing === 'number' && layer.letterSpacing !== 0) {
+    (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing =
+      `${(layer.letterSpacing * scaleFactor).toFixed(2)}px`;
+  }
+
+  if (layer.shadow) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 12 * scaleFactor;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 2 * scaleFactor;
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(px, py, pw, ph);
+  ctx.clip();
 
   const anchorX =
     layer.align === 'center' ? px + pw / 2 : layer.align === 'right' ? px + pw : px;
@@ -212,14 +284,17 @@ function drawWrappedText(
     ctx.fillText(line, anchorX, cursorY);
     cursorY += lineHeight;
   }
+  ctx.restore();
 }
 
-/** Rasterize a single page cleanly to PNG using HTML5 Canvas. */
+/** Rasterize a single page with full visual parity (z-order, blur, blend, fit, transforms, shadows) to PNG. */
 export async function exportPageAsPng(
   page: BookPage,
   book: BookDocument,
   pageNumber: number,
 ): Promise<string> {
+  await waitForFontsSafe();
+
   const width = 1275;
   const aspect = (book.pageSize.height || 11) / (book.pageSize.width || 8.5);
   const height = Math.round(width * aspect);
@@ -240,21 +315,61 @@ export async function exportPageAsPng(
     const py = (layer.y / 100) * height;
     const pw = (layer.w / 100) * width;
     const ph = (layer.h / 100) * height;
+    const blurPx = computeScaledBlur(layer.blur, scaleFactor);
 
     ctx.save();
     ctx.globalAlpha = layer.opacity ?? 1;
+    ctx.globalCompositeOperation = mapBlendMode(layer.blend);
+
     const cx = px + pw / 2;
     const cy = py + ph / 2;
-    if (layer.rotate) {
+    if (layer.rotate || layer.skewX || layer.skewY || layer.flipX || layer.flipY) {
       ctx.translate(cx, cy);
-      ctx.rotate((layer.rotate * Math.PI) / 180);
+      if (layer.rotate) ctx.rotate((layer.rotate * Math.PI) / 180);
+      if (layer.skewX || layer.skewY) {
+        ctx.transform(
+          1,
+          Math.tan(((layer.skewY ?? 0) * Math.PI) / 180),
+          Math.tan(((layer.skewX ?? 0) * Math.PI) / 180),
+          1,
+          0,
+          0,
+        );
+      }
+      if (layer.flipX || layer.flipY) {
+        ctx.scale(layer.flipX ? -1 : 1, layer.flipY ? -1 : 1);
+      }
       ctx.translate(-cx, -cy);
+    }
+
+    if (layer.shadow && layer.type !== 'text') {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.22)';
+      ctx.shadowBlur = 28 * scaleFactor;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 10 * scaleFactor;
+    }
+
+    if (blurPx > 0 && 'filter' in ctx) {
+      ctx.filter = `blur(${blurPx}px)`;
     }
 
     if (layer.type === 'image' && layer.src) {
       try {
         const img = await loadImage(layer.src);
-        ctx.drawImage(img, px, py, pw, ph);
+        const dest = computeObjectFitRect(
+          img.naturalWidth || img.width,
+          img.naturalHeight || img.height,
+          px,
+          py,
+          pw,
+          ph,
+          layer.fit || 'cover',
+        );
+        ctx.save();
+        traceRoundedRect(ctx, px, py, pw, ph, layer.radius ?? 0);
+        ctx.clip();
+        ctx.drawImage(img, dest.x, dest.y, dest.w, dest.h);
+        ctx.restore();
       } catch {
         ctx.fillStyle = '#d6cfc4';
         ctx.fillRect(px, py, pw, ph);
@@ -270,8 +385,14 @@ export async function exportPageAsPng(
         URL.revokeObjectURL(url);
       }
     } else if (layer.type === 'panel') {
+      traceRoundedRect(ctx, px, py, pw, ph, layer.radius ?? 0);
       ctx.fillStyle = layer.fill || '#e9e1d5';
-      ctx.fillRect(px, py, pw, ph);
+      ctx.fill();
+      if (layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0) {
+        ctx.strokeStyle = layer.stroke;
+        ctx.lineWidth = (layer.strokeWidth ?? 0) * scaleFactor;
+        ctx.stroke();
+      }
     } else if (layer.type === 'drawing' && layer.path) {
       const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${layer.path}" fill="none" stroke="${layer.fill || '#20232a'}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
       const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
@@ -283,7 +404,7 @@ export async function exportPageAsPng(
         URL.revokeObjectURL(url);
       }
     } else if (layer.type === 'text') {
-      drawWrappedText(ctx, layer, px, py, pw, scaleFactor);
+      drawWrappedText(ctx, layer, px, py, pw, ph, scaleFactor);
     }
 
     ctx.restore();
