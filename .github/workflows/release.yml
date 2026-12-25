@@ -32,8 +32,20 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Configure Android SDK
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+          SDKMANAGER="$SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          else
+            echo "Warning: sdkmanager not found at $SDKMANAGER; relying on pre-installed SDK packages"
+          fi
 
       - name: Install web dependencies
         run: npm install --legacy-peer-deps
@@ -68,9 +80,7 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.version || github.ref_name }}"
           SAFE_TAG="${TAG//\//-}"
-          if command -v sdkmanager >/dev/null 2>&1; then
-            yes | sdkmanager "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
-          fi
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > android/local.properties
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
