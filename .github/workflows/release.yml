@@ -26,13 +26,22 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install dependencies
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install web dependencies
         run: npm install --legacy-peer-deps
 
       - name: Build production web app
         run: npm run build
 
-      - name: Package release archives
+      - name: Package web app archives
         shell: bash
         run: |
           TAG="${{ github.event.inputs.version || github.ref_name }}"
@@ -40,8 +49,40 @@ jobs:
           mkdir -p release_assets
           (cd dist && zip -r "../release_assets/Swindle-web-app-${SAFE_TAG}.zip" .)
           tar -czf "release_assets/Swindle-web-app-${SAFE_TAG}.tar.gz" -C dist .
-          (cd release_assets && sha256sum "Swindle-web-app-${SAFE_TAG}.zip" "Swindle-web-app-${SAFE_TAG}.tar.gz" > SHA256SUMS.txt)
-          ls -la release_assets
+
+      - name: Install Capacitor Android wrapper
+        run: |
+          npm install --no-save --legacy-peer-deps \
+            @capacitor/core@7 \
+            @capacitor/cli@7 \
+            @capacitor/android@7
+
+      - name: Generate and sync Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Build Android APK
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.version || github.ref_name }}"
+          SAFE_TAG="${TAG//\//-}"
+          if command -v sdkmanager >/dev/null 2>&1; then
+            yes | sdkmanager "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+          fi
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cd ..
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release_assets/Swindle-${SAFE_TAG}.apk"
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd release_assets
+          sha256sum Swindle-*.apk Swindle-web-app-*.zip Swindle-web-app-*.tar.gz > SHA256SUMS.txt
+          ls -lh
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -50,6 +91,7 @@ jobs:
           name: Swindle ${{ github.event.inputs.version || github.ref_name }}
           generate_release_notes: true
           files: |
+            release_assets/*.apk
             release_assets/*.zip
             release_assets/*.tar.gz
             release_assets/SHA256SUMS.txt

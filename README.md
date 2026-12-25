@@ -48,17 +48,28 @@ To enable it:
 2. Under **Build and deployment → Source**, choose **GitHub Actions**.
 3. Push to `main` (or trigger **Deploy to GitHub Pages** manually from the **Actions** tab).
 
+## Building the Android APK (GitHub Releases)
+
+This repository includes a GitHub Actions workflow (`.github/workflows/release.yml`) that wraps the built web app with **Capacitor 7**, compiles an installable **Android debug APK** (`Swindle-<version>.apk`), packages the web app archives (`.zip` / `.tar.gz`), generates `SHA256SUMS.txt`, and publishes everything to **GitHub Releases**.
+
+To publish a release:
+1. Open the **Actions** tab in GitHub and select **Build & Publish Release**.
+2. Click **Run workflow**, enter a version tag (for example `v1.0.0`), and start the run.
+   *(Pushing a Git tag matching `v*.*.*` also triggers it automatically.)*
+3. Once finished, download `Swindle-<version>.apk` from the **Releases** page on your Android device (allow *Install unknown apps* if prompted).
+
 ## Project Structure
 
 ```text
 .github/
-  workflows/    GitHub Pages build and deployment workflow
+  workflows/         GitHub Pages deploy and Android APK release workflows
+capacitor.config.json  Capacitor wrapper configuration for Android builds
 src/
-  components/   Studio UI (top bar, tool drawers, canvas stage, inspector, preview, templates, export modal)
-  core/         Pure TypeScript document model, geometry/scaling helpers, viewport profiles, validation, shapes, templates, and export
-  hooks/        Live visual viewport metrics hook for mobile soft-keyboard resilience
-  assets/       Bundled studio illustrations
-public/         Web manifest and app icons
+  components/        Studio UI (top bar, tool drawers, canvas stage, inspector, preview, templates, export modal)
+  core/              Pure TypeScript document model, geometry/scaling helpers, viewport profiles, validation, shapes, templates, and export
+  hooks/             Live visual viewport metrics hook for mobile soft-keyboard resilience
+  assets/            Bundled studio illustrations
+public/              Web manifest and app icons
 ```
 
 ## Data & Privacy

@@ -1,0 +1,11 @@
+{
+  "appId": "io.github.prezzy636.swindle",
+  "appName": "Swindle",
+  "webDir": "dist",
+  "android": {
+    "backgroundColor": "#11131a"
+  },
+  "server": {
+    "androidScheme": "https"
+  }
+}
