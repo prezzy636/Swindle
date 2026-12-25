@@ -8,7 +8,14 @@ import { PreviewView } from './components/PreviewView';
 import { RightInspector } from './components/RightInspector';
 import { TemplatesView } from './components/TemplatesView';
 import { TopBar, type WorkspaceMode } from './components/TopBar';
-import { alignLayer, snapToPage, type AlignMode } from './core/geometry';
+import { exportPageAsImage } from './core/export';
+import {
+  alignLayer,
+  bringLayerBackToPage,
+  isLayerOutOfView,
+  type AlignMode,
+} from './core/geometry';
+import { splitTextAtBoundary } from './core/richText';
 import {
   createEmptyHistory,
   pushHistorySnapshot,
@@ -240,7 +247,13 @@ export default function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [savedLabel, setSavedLabel] = useState('Saved on this device');
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
+  const [overflowPrompt, setOverflowPrompt] = useState<{
+    layerId: string;
+    text: string;
+    visibleFraction: number;
+  } | null>(null);
   const [customTemplates, setCustomTemplates] = useState<CustomTemplate[]>(loadCustomTemplates);
   const [uploadedAssets, setUploadedAssets] = useState<StarterAsset[]>([]);
   const [uploadedFonts, setUploadedFonts] = useState<UploadedFont[]>(loadUploadedFonts);
@@ -375,22 +388,55 @@ export default function App() {
   }, []);
 
   // Autosave book changes cleanly to IndexedDB (far higher quota than localStorage)
+  // and flush immediately when the phone backgrounds/closes the app.
+  const latestBookRef = useRef(book);
+  latestBookRef.current = book;
+  const hydratedRef = useRef(hydrated);
+  hydratedRef.current = hydrated;
+
+  const flushBookSave = useCallback(async (showFeedback = false) => {
+    if (!hydratedRef.current) return;
+    if (showFeedback) setSaveState('saving');
+    const res = await idbSet(BOOK_STORAGE_KEY, { version: 3, book: latestBookRef.current });
+    if (res.ok) {
+      const timeLabel = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      setSavedLabel(`Saved at ${timeLabel}`);
+      setStorageWarning(null);
+      setSaveState('saved');
+      if (showFeedback) {
+        notify(`Saved "${latestBookRef.current.title || 'Book'}" on this device.`);
+      }
+    } else {
+      setSaveState('error');
+      setSavedLabel('Save failed — export backup');
+      setStorageWarning(
+        'Could not save your latest changes to device storage. Export a JSON backup or PDF right away.',
+      );
+      if (showFeedback) {
+        notify('Save failed — export a JSON backup right away.');
+      }
+    }
+  }, [notify]);
+
   useEffect(() => {
     if (!hydrated) return;
-    const timer = window.setTimeout(async () => {
-      const res = await idbSet(BOOK_STORAGE_KEY, { version: 3, book });
-      if (res.ok) {
-        setSavedLabel('Saved on this device');
-        setStorageWarning(null);
-      } else {
-        setSavedLabel('Save failed — export backup');
-        setStorageWarning(
-          'Could not save your latest changes to device storage. Export a JSON backup or PDF right away.',
-        );
-      }
+    const timer = window.setTimeout(() => {
+      void flushBookSave();
     }, 450);
     return () => window.clearTimeout(timer);
-  }, [book, hydrated]);
+  }, [book, hydrated, flushBookSave]);
+
+  useEffect(() => {
+    const onHide = () => {
+      void flushBookSave();
+    };
+    window.addEventListener('pagehide', onHide);
+    document.addEventListener('visibilitychange', onHide);
+    return () => {
+      window.removeEventListener('pagehide', onHide);
+      document.removeEventListener('visibilitychange', onHide);
+    };
+  }, [flushBookSave]);
 
   // Persist uploaded asset library to IndexedDB
   useEffect(() => {
@@ -942,6 +988,13 @@ export default function App() {
   }, [mode, selectedId, editingTextId, page.layers, handleUndo, handleRedo, handleDuplicateLayer, handleDeleteLayer, handleUpdateLayer]);
 
   const hideMobileNav = layoutProfile.isKeyboardOpen || editingTextId !== null;
+  const isFocusTextEditing =
+    mode === 'studio' &&
+    editingTextId !== null &&
+    (layoutProfile.isCompactPortrait ||
+      layoutProfile.isCompactLandscape ||
+      layoutProfile.isKeyboardOpen ||
+      viewportMetrics.height <= 560);
   const rootStyle: React.CSSProperties = {
     height: layoutProfile.isKeyboardOpen ? `${viewportMetrics.height}px` : '100dvh',
     transform:
@@ -955,21 +1008,25 @@ export default function App() {
       style={rootStyle}
       className="flex flex-col overflow-hidden bg-[#f4f2ee] text-[#17191f] dark:bg-[#0f1116] dark:text-[#f2f0ec]"
     >
-      <TopBar
-        title={book.title}
-        onTitleChange={(nextTitle) => setBook((prev) => ({ ...prev, title: nextTitle }))}
-        mode={mode}
-        onModeChange={(nextMode) => {
-          setMode(nextMode);
-          setDrawMode(false);
-          setEditingTextId(null);
-        }}
-        dark={dark}
-        onToggleTheme={() => setDark((d) => !d)}
-        onOpenExport={() => setExportOpen(true)}
-        savedLabel={savedLabel}
-        compact={layoutProfile.chromeCompact}
-      />
+      {!isFocusTextEditing && (
+        <TopBar
+          title={book.title}
+          onTitleChange={(nextTitle) => setBook((prev) => ({ ...prev, title: nextTitle }))}
+          mode={mode}
+          onModeChange={(nextMode) => {
+            setMode(nextMode);
+            setDrawMode(false);
+            setEditingTextId(null);
+          }}
+          dark={dark}
+          onToggleTheme={() => setDark((d) => !d)}
+          onOpenExport={() => setExportOpen(true)}
+          onSaveNow={() => void flushBookSave(true)}
+          saveState={saveState}
+          savedLabel={savedLabel}
+          compact={layoutProfile.chromeCompact}
+        />
+      )}
 
       {mode === 'studio' && (
         <main className="flex min-h-0 flex-1 overflow-hidden">
@@ -1060,6 +1117,7 @@ export default function App() {
             layoutPreference={layoutPreference}
             layoutProfile={layoutProfile}
             editingTextId={editingTextId}
+            focusTextEditing={isFocusTextEditing}
             uploadedFonts={uploadedFonts}
             canUndo={historyState.past.length > 0}
             canRedo={historyState.future.length > 0}
@@ -1086,6 +1144,42 @@ export default function App() {
               setEditingTextId(null);
             }}
             onAddPage={handleAddPage}
+            onDeletePage={handleDeletePage}
+            onSavePage={(idx) => {
+              const targetPage = book.pages[idx];
+              if (!targetPage) return;
+              void exportPageAsImage(targetPage, book, idx + 1, 'png')
+                .then((res) => {
+                  notify(
+                    res.save.mode === 'documents' && res.save.location
+                      ? `Saved ${res.filename} to ${res.save.location}.`
+                      : res.save.mode === 'share'
+                        ? `Choose where to save ${res.filename}.`
+                        : `Saved ${res.filename}.`,
+                  );
+                })
+                .catch((err) => notify(err instanceof Error ? err.message : 'Could not save page.'));
+            }}
+            onInspectPage={(idx) => {
+              setPageIndex(idx);
+              setSelectedId(null);
+              setEditingTextId(null);
+              setMobileLeftOpen(false);
+              setMobileRightOpen(true);
+            }}
+            onDuplicateLayer={handleDuplicateLayer}
+            onDeleteLayer={handleDeleteLayer}
+            onInspectLayer={(layerId) => {
+              setSelectedId(layerId);
+              setEditingTextId(null);
+              setMobileLeftOpen(false);
+              setMobileRightOpen(true);
+            }}
+            onTextOverflow={(layerId, text, visibleFraction) => {
+              setOverflowPrompt((prev) =>
+                prev && prev.layerId === layerId ? prev : { layerId, text, visibleFraction },
+              );
+            }}
             onBeginInteraction={pushHistory}
             onUpdateLayer={handleUpdateLayer}
             onCommitDrawing={({ x, y, w, h, path }) => {
@@ -1106,14 +1200,44 @@ export default function App() {
               setDrawMode(true); // Stay in draw mode until user clicks Done or Esc
             }}
             onSnapSelectedToPage={() => {
-              if (!selectedLayer) return;
-              const fitted = snapToPage(selectedLayer);
-              handleUpdateLayer(
-                selectedLayer.id,
-                { x: fitted.x, y: fitted.y, w: fitted.w, h: fitted.h },
+              const outOfView = page.layers.filter(
+                (l) => l.visible !== false && !l.locked && isLayerOutOfView(l),
+              );
+              const targets =
+                selectedLayer && !selectedLayer.locked && (isLayerOutOfView(selectedLayer) || outOfView.length === 0)
+                  ? [selectedLayer]
+                  : outOfView;
+
+              if (targets.length === 0) {
+                notify('All layers are already inside the page.');
+                return;
+              }
+
+              const targetIds = new Set(targets.map((t) => t.id));
+              mutatePage(
+                (p) => ({
+                  ...p,
+                  layers: p.layers.map((l) => {
+                    if (!targetIds.has(l.id)) return l;
+                    const fitted = bringLayerBackToPage(l);
+                    const patch: Partial<Layer> = {
+                      x: fitted.x,
+                      y: fitted.y,
+                      w: fitted.w,
+                      h: fitted.h,
+                    };
+                    if (fitted.fontSize !== undefined) patch.fontSize = fitted.fontSize;
+                    return { ...l, ...patch };
+                  }),
+                }),
                 true,
               );
-              notify('Snapped layer cleanly inside the page.');
+              setSelectedId(targets[0].id);
+              notify(
+                targets.length === 1
+                  ? `Pulled "${targets[0].name}" back onto the canvas.`
+                  : `Pulled ${targets.length} layers back onto the canvas.`,
+              );
             }}
           />
 
@@ -1238,6 +1362,147 @@ export default function App() {
         onNotify={notify}
       />
 
+      {/* Text overflow split / continue prompt */}
+      {overflowPrompt && (() => {
+        const targetLayer = page.layers.find((l) => l.id === overflowPrompt.layerId && l.type === 'text');
+        if (!targetLayer) return null;
+        const preferredSplit = Math.round(
+          overflowPrompt.text.length * Math.max(0.25, Math.min(0.85, overflowPrompt.visibleFraction)),
+        );
+        const handleContinueOnNewPage = () => {
+          const split = splitTextAtBoundary(overflowPrompt.text, targetLayer.textSpans, preferredSplit);
+          if (!split.restText.trim()) {
+            setOverflowPrompt(null);
+            return;
+          }
+          pushHistory();
+          const newPageId = createId();
+          const contLayer: Layer = {
+            ...cloneValue(targetLayer),
+            id: createId(),
+            name: `${targetLayer.name} (cont.)`,
+            x: 10,
+            y: 10,
+            w: 80,
+            h: 80,
+            text: split.restText,
+            textSpans: split.restSpans,
+          };
+          const newPage: BookPage = {
+            id: newPageId,
+            name: `Page ${book.pages.length + 1}`,
+            background: page.background || '#fffdf8',
+            layers: [contLayer],
+          };
+          setBook((prev) => {
+            const nextPages = [...prev.pages];
+            nextPages[pageIndex] = {
+              ...nextPages[pageIndex],
+              layers: nextPages[pageIndex].layers.map((l) =>
+                l.id === targetLayer.id
+                  ? { ...l, text: split.firstText, textSpans: split.firstSpans }
+                  : l,
+              ),
+            };
+            nextPages.splice(pageIndex + 1, 0, newPage);
+            return { ...prev, pages: nextPages };
+          });
+          setPageIndex(pageIndex + 1);
+          setSelectedId(contLayer.id);
+          setEditingTextId(contLayer.id);
+          setOverflowPrompt(null);
+          notify('Moved overflowing text onto a new page.');
+        };
+
+        const handleSplitSamePage = () => {
+          const split = splitTextAtBoundary(
+            overflowPrompt.text,
+            targetLayer.textSpans,
+            Math.round(overflowPrompt.text.length * 0.5),
+          );
+          if (!split.restText.trim()) {
+            setOverflowPrompt(null);
+            return;
+          }
+          pushHistory();
+          const halfH = Math.max(20, Math.min(44, Math.round(targetLayer.h * 0.48)));
+          const secondY = Math.min(96 - halfH, targetLayer.y + halfH + 3);
+          const secondLayer: Layer = {
+            ...cloneValue(targetLayer),
+            id: createId(),
+            name: `${targetLayer.name} (part 2)`,
+            x: targetLayer.x,
+            y: secondY,
+            w: targetLayer.w,
+            h: halfH,
+            text: split.restText,
+            textSpans: split.restSpans,
+          };
+          mutatePage(
+            (p) => ({
+              ...p,
+              layers: [
+                ...p.layers.map((l) =>
+                  l.id === targetLayer.id
+                    ? { ...l, h: halfH, text: split.firstText, textSpans: split.firstSpans }
+                    : l,
+                ),
+                secondLayer,
+              ],
+            }),
+            false,
+          );
+          setSelectedId(secondLayer.id);
+          setEditingTextId(null);
+          setOverflowPrompt(null);
+          notify('Split text into two parts on this page.');
+        };
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Text longer than box"
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
+          >
+            <div className="w-full max-w-sm rounded-xl border border-[#d9a45b]/50 bg-white dark:bg-[#171b25] p-5 shadow-2xl space-y-3">
+              <h3
+                className="text-base font-semibold text-neutral-900 dark:text-[#f2f0ec]"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                Text is longer than this box
+              </h3>
+              <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
+                Choose how to fit the extra text cleanly in your book:
+              </p>
+              <div className="space-y-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleContinueOnNewPage}
+                  className="w-full rounded-lg bg-[#d9a45b] px-3.5 py-2.5 text-left text-xs font-semibold text-[#111318] hover:bg-[#e5b46e] transition-colors"
+                >
+                  Continue on a new blank page
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSplitSamePage}
+                  className="w-full rounded-lg border border-neutral-200 dark:border-white/15 px-3.5 py-2.5 text-left text-xs font-medium text-neutral-800 dark:text-neutral-100 hover:border-[#d9a45b] transition-colors"
+                >
+                  Split into two boxes on this page
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOverflowPrompt(null)}
+                  className="w-full rounded-lg px-3.5 py-2 text-center text-xs text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
+                >
+                  Keep typing in this box
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Storage failure warning banner */}
       {storageWarning && (
         <div
@@ -1256,7 +1521,7 @@ export default function App() {
       )}
 
       {/* Clean toast notification banner (replaces alert) */}
-      {toast && (
+      {toast && !exportOpen && (
         <div
           role="status"
           aria-live="polite"

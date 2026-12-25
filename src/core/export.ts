@@ -1,12 +1,22 @@
 import JSZip from 'jszip';
 import { createId, type BookDocument, type BookPage, type Layer } from './model';
 import { isNativePlatform, saveExportBlob, type NativeSaveResult } from './nativeBridge';
-import { buildPdfFromJpegs, dataUrlToBytes, extractPdfTextRuns, type PdfJpegPage } from './pdf';
+import {
+  buildPdfFromJpegs,
+  buildVectorPdf,
+  dataUrlToBytes,
+  extractPdfTextRuns,
+  parseColorToRgb,
+  type PdfEmbeddedImage,
+  type PdfJpegPage,
+  type PdfVectorPage,
+} from './pdf';
 import { computeObjectFitRect, computeScaledBlur } from './renderStyle';
 import { buildStyledSegments } from './richText';
 import { buildShapeInnerSvg } from './shapes';
 
 export type ImageExportFormat = 'png' | 'jpeg' | 'webp' | 'svg';
+export type PdfExportMode = 'vector' | 'flattened';
 
 function escapeXml(value: string): string {
   return String(value)
@@ -79,7 +89,145 @@ async function resolveImageBinary(src: string): Promise<{ data: Uint8Array; ext:
   }
 }
 
-/** Generate an accessible EPUB 3 archive locally using JSZip (no CDN required). */
+function buildLayerCssTransform(layer: Layer): string {
+  const parts: string[] = [];
+  if (layer.rotate) parts.push(`rotate(${layer.rotate}deg)`);
+  if (layer.skewX) parts.push(`skewX(${layer.skewX}deg)`);
+  if (layer.skewY) parts.push(`skewY(${layer.skewY}deg)`);
+  if (layer.flipX) parts.push('scaleX(-1)');
+  if (layer.flipY) parts.push('scaleY(-1)');
+  return parts.length > 0 ? `transform:${parts.join(' ')};transform-origin:center center;` : '';
+}
+
+function renderTextLayerInnerHtml(layer: Layer): string {
+  const baseFill = layer.fill || '#1e2028';
+  const baseBold = Boolean(layer.bold);
+  const baseItalic = Boolean(layer.italic);
+  const baseUnderline = Boolean(layer.underline);
+  const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+  const segments = buildStyledSegments(String(layer.text || ''), layer.textSpans, {
+    fill: baseFill,
+    bold: baseBold,
+    italic: baseItalic,
+    underline: baseUnderline,
+    fontFamily: baseFontFamily,
+  });
+  return segments
+    .map((seg) => {
+      const hasDiff =
+        seg.fill !== baseFill ||
+        seg.bold !== baseBold ||
+        seg.italic !== baseItalic ||
+        seg.underline !== baseUnderline ||
+        seg.fontFamily !== baseFontFamily;
+      const safe = escapeXml(seg.text).replace(/\n/g, '<br/>');
+      if (!hasDiff) return safe;
+      const spanStyle = `color:${escapeXml(seg.fill)};font-family:${escapeXml(seg.fontFamily)};font-weight:${seg.bold ? 'bold' : 'normal'};font-style:${seg.italic ? 'italic' : 'normal'};text-decoration:${seg.underline ? 'underline' : 'none'};`;
+      return `<span style="${spanStyle}">${safe}</span>`;
+    })
+    .join('');
+}
+
+/** Build a truthful percentage-positioned XHTML page for EPUB 3 (real selectable HTML text + vector shapes + images). */
+export function buildEpubPageXhtml(
+  page: BookPage,
+  book: BookDocument,
+  imageSrcMap: Record<string, string>,
+): string {
+  const pageW = Math.max(1, book.pageSize.width || 8.5);
+  const pageH = Math.max(1, book.pageSize.height || 11);
+  const layerHtml: string[] = [];
+
+  for (const layer of page.layers) {
+    if (layer.visible === false) continue;
+    const opacity = layer.opacity ?? 1;
+    const tx = buildLayerCssTransform(layer);
+    const basePos = `position:absolute;left:${layer.x}%;top:${layer.y}%;width:${layer.w}%;height:${layer.h}%;opacity:${opacity};${tx}box-sizing:border-box;overflow:hidden;`;
+
+    if (layer.type === 'text') {
+      const baseFill = layer.fill || '#1e2028';
+      const baseBold = Boolean(layer.bold);
+      const baseItalic = Boolean(layer.italic);
+      const baseUnderline = Boolean(layer.underline);
+      const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+      const fontCqw = (((layer.fontSize ?? 24) / 620) * 100).toFixed(3);
+      const fallbackPx = Math.max(10, Math.round((layer.fontSize ?? 24) * 0.85));
+      const letterCqw = (((layer.letterSpacing ?? 0) / 620) * 100).toFixed(4);
+      const shadow = layer.shadow ? 'text-shadow:0 2px 10px rgba(0,0,0,0.4);' : '';
+      const style = `${basePos}color:${escapeXml(baseFill)};font-family:${escapeXml(baseFontFamily)};font-size:${fallbackPx}px;font-size:${fontCqw}cqw;line-height:${layer.lineHeight ?? 1.3};letter-spacing:${letterCqw}cqw;text-align:${layer.align || 'left'};font-weight:${baseBold ? '700' : '400'};font-style:${baseItalic ? 'italic' : 'normal'};text-decoration:${baseUnderline ? 'underline' : 'none'};${shadow}white-space:pre-wrap;word-wrap:break-word;margin:0;`;
+      layerHtml.push(`<div data-layer-type="text" style="${style}">${renderTextLayerInnerHtml(layer)}</div>`);
+    } else if (layer.type === 'image' && imageSrcMap[layer.id]) {
+      const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || '');
+      const role = layer.decorative ? ' role="presentation"' : '';
+      const fit = layer.fit || 'cover';
+      const radius = layer.radius ? `border-radius:${layer.radius}%;` : '';
+      layerHtml.push(
+        `<div data-layer-type="image" style="${basePos}${radius}"><img src="${escapeXml(imageSrcMap[layer.id])}" alt="${alt}"${role} style="display:block;width:100%;height:100%;object-fit:${fit};"/></div>`,
+      );
+    } else if (layer.type === 'shape' || layer.type === '3d') {
+      const src = imageSrcMap[layer.id];
+      if (src) {
+        const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || 'Vector shape');
+        const role = layer.decorative ? ' role="presentation"' : '';
+        layerHtml.push(
+          `<div data-layer-type="shape" style="${basePos}"><img src="${escapeXml(src)}" alt="${alt}"${role} style="display:block;width:100%;height:100%;object-fit:fill;"/></div>`,
+        );
+      } else {
+        layerHtml.push(
+          `<div data-layer-type="shape" style="${basePos}"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="display:block;width:100%;height:100%;">${buildShapeInnerSvg(layer)}</svg></div>`,
+        );
+      }
+    } else if (layer.type === 'drawing' && layer.path) {
+      const src = imageSrcMap[layer.id];
+      if (src) {
+        const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || 'Drawing');
+        const role = layer.decorative ? ' role="presentation"' : '';
+        layerHtml.push(
+          `<div data-layer-type="drawing" style="${basePos}"><img src="${escapeXml(src)}" alt="${alt}"${role} style="display:block;width:100%;height:100%;object-fit:fill;"/></div>`,
+        );
+      } else {
+        const stroke = escapeXml(layer.fill || '#20232a');
+        const strokeW = layer.strokeWidth || 3;
+        layerHtml.push(
+          `<div data-layer-type="drawing" style="${basePos}"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="display:block;width:100%;height:100%;"><path d="${escapeXml(layer.path)}" fill="none" stroke="${stroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`,
+        );
+      }
+    } else if (layer.type === 'panel') {
+      const bg = escapeXml(layer.fill || '#e9e1d5');
+      const border =
+        layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
+          ? `border:${Math.round(layer.strokeWidth ?? 1)}px solid ${escapeXml(layer.stroke)};`
+          : '';
+      const radius = layer.radius ? `border-radius:${layer.radius}%;` : '';
+      layerHtml.push(
+        `<div data-layer-type="panel" role="presentation" style="${basePos}background:${bg};${border}${radius}"></div>`,
+      );
+    }
+  }
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${escapeXml(book.meta.language || 'en')}">
+<head>
+  <meta charset="utf-8"/>
+  <title>${escapeXml(page.name || 'Page')}</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #14171f; }
+    .sf-wrap { display: flex; justify-content: center; padding: 12px; box-sizing: border-box; }
+    .sf-page { position: relative; width: 100%; max-width: 720px; aspect-ratio: ${pageW} / ${pageH}; overflow: hidden; container-type: inline-size; background: ${escapeXml(page.background || '#fffdf8')}; box-shadow: 0 8px 32px rgba(0,0,0,0.35); }
+  </style>
+</head>
+<body>
+  <div class="sf-wrap">
+    <section class="sf-page" aria-label="${escapeXml(page.name || 'Page')}">
+      ${layerHtml.join('\n      ')}
+    </section>
+  </div>
+</body>
+</html>`;
+}
+
+/** Generate an accessible EPUB 3 archive locally with truthful positioned real XHTML text, images & vector artwork. */
 export async function exportBookAsEpub(
   book: BookDocument,
 ): Promise<{ filename: string; imageCount: number; save: NativeSaveResult }> {
@@ -106,40 +254,11 @@ export async function exportBookAsEpub(
 
   for (let i = 0; i < book.pages.length; i++) {
     const page = book.pages[i];
-    const parts: string[] = [];
+    const imageSrcMap: Record<string, string> = {};
 
     for (const layer of page.layers) {
       if (layer.visible === false) continue;
-      if (layer.type === 'text') {
-        const baseFill = layer.fill || '#1e2028';
-        const baseBold = Boolean(layer.bold);
-        const baseItalic = Boolean(layer.italic);
-        const baseUnderline = Boolean(layer.underline);
-        const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
-        const style = `color:${escapeXml(baseFill)};font-family:${escapeXml(baseFontFamily)};font-size:${Math.round(layer.fontSize || 18)}px;text-align:${layer.align || 'left'};font-weight:${baseBold ? 'bold' : 'normal'};font-style:${baseItalic ? 'italic' : 'normal'};text-decoration:${baseUnderline ? 'underline' : 'none'};line-height:${layer.lineHeight || 1.4};margin:0 0 1em 0;`;
-        const segments = buildStyledSegments(String(layer.text || ''), layer.textSpans, {
-          fill: baseFill,
-          bold: baseBold,
-          italic: baseItalic,
-          underline: baseUnderline,
-          fontFamily: baseFontFamily,
-        });
-        const innerHtml = segments
-          .map((seg) => {
-            const hasDiff =
-              seg.fill !== baseFill ||
-              seg.bold !== baseBold ||
-              seg.italic !== baseItalic ||
-              seg.underline !== baseUnderline ||
-              seg.fontFamily !== baseFontFamily;
-            const safe = escapeXml(seg.text).replace(/\n/g, '<br/>');
-            if (!hasDiff) return safe;
-            const spanStyle = `color:${escapeXml(seg.fill)};font-family:${escapeXml(seg.fontFamily)};font-weight:${seg.bold ? 'bold' : 'normal'};font-style:${seg.italic ? 'italic' : 'normal'};text-decoration:${seg.underline ? 'underline' : 'none'};`;
-            return `<span style="${spanStyle}">${safe}</span>`;
-          })
-          .join('');
-        parts.push(`<p style="${style}">${innerHtml}</p>`);
-      } else if (layer.type === 'image' && layer.src) {
+      if (layer.type === 'image' && layer.src) {
         const resolved = await resolveImageBinary(layer.src);
         if (resolved) {
           const fname = `img_${i + 1}_${imageCount + 1}.${resolved.ext}`;
@@ -147,59 +266,34 @@ export async function exportBookAsEpub(
           manifest.push(
             `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="${resolved.mime}"/>`,
           );
-          const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || '');
-          const role = layer.decorative ? ' role="presentation"' : '';
-          parts.push(`<figure style="margin:1em 0"><img src="images/${fname}" alt="${alt}"${role} style="max-width:100%;height:auto;border-radius:4px;"/></figure>`);
+          imageSrcMap[layer.id] = `images/${fname}`;
           imageCount++;
         }
       } else if (layer.type === 'shape' || layer.type === '3d') {
-        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet">${buildShapeInnerSvg(layer)}</svg>`;
+        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">${buildShapeInnerSvg(layer)}</svg>`;
         const fname = `vector_${i + 1}_${imageCount + 1}.svg`;
         imgFolder.file(fname, new TextEncoder().encode(svgMarkup));
         manifest.push(
           `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="image/svg+xml"/>`,
         );
-        const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || 'Vector shape');
-        const role = layer.decorative ? ' role="presentation"' : '';
-        parts.push(`<figure style="margin:0.75em 0;text-align:center;"><img src="images/${fname}" alt="${alt}"${role} style="width:${Math.max(12, Math.min(100, Math.round(layer.w || 30)))}%;max-width:360px;height:auto;"/></figure>`);
+        imageSrcMap[layer.id] = `images/${fname}`;
         imageCount++;
       } else if (layer.type === 'drawing' && layer.path) {
         const stroke = escapeXml(layer.fill || '#20232a');
         const strokeW = layer.strokeWidth || 3;
-        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet"><path d="${escapeXml(layer.path)}" fill="none" stroke="${stroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${escapeXml(layer.path)}" fill="none" stroke="${stroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
         const fname = `drawing_${i + 1}_${imageCount + 1}.svg`;
         imgFolder.file(fname, new TextEncoder().encode(svgMarkup));
         manifest.push(
           `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="image/svg+xml"/>`,
         );
-        const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || 'Drawing');
-        const role = layer.decorative ? ' role="presentation"' : '';
-        parts.push(`<figure style="margin:0.75em 0;text-align:center;"><img src="images/${fname}" alt="${alt}"${role} style="width:${Math.max(16, Math.min(100, Math.round(layer.w || 40)))}%;max-width:420px;height:auto;"/></figure>`);
+        imageSrcMap[layer.id] = `images/${fname}`;
         imageCount++;
-      } else if (layer.type === 'panel') {
-        const bg = escapeXml(layer.fill || '#e9e1d5');
-        const border =
-          layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
-            ? `border:${Math.round(layer.strokeWidth ?? 1)}px solid ${escapeXml(layer.stroke)};`
-            : '';
-        const radius = layer.radius ? `border-radius:${Math.round(layer.radius)}px;` : '';
-        const minH = Math.max(24, Math.round((layer.h || 10) * 4));
-        parts.push(`<div role="presentation" style="background:${bg};${border}${radius}min-height:${minH}px;margin:0.75em 0;opacity:${layer.opacity ?? 1};"></div>`);
       }
     }
 
     const pageFile = `page_${i + 1}.xhtml`;
-    const xhtml = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${escapeXml(book.meta.language || 'en')}">
-<head>
-  <meta charset="utf-8"/>
-  <title>${escapeXml(page.name || `Page ${i + 1}`)}</title>
-</head>
-<body style="background:${escapeXml(page.background || '#fffdf8')};font-family:Georgia,serif;padding:24px;max-width:720px;margin:0 auto;">
-  ${parts.join('\n  ')}
-</body>
-</html>`;
+    const xhtml = buildEpubPageXhtml(page, book, imageSrcMap);
     oebps.file(pageFile, xhtml);
     manifest.push(`<item id="page_${i + 1}" href="${pageFile}" media-type="application/xhtml+xml"/>`);
     spine.push(`<itemref idref="page_${i + 1}"/>`);
@@ -800,40 +894,361 @@ export async function exportPageAsPng(
   return exportPageAsImage(page, book, pageNumber, 'png');
 }
 
-/** Generate a real multi-page PDF 1.4 file offline — works inside Android APKs where window.print() is unavailable. */
+async function rasterizeImageLayerToJpeg(
+  layer: Layer,
+  pageBg: string,
+  targetW: number,
+  targetH: number,
+): Promise<PdfEmbeddedImage | null> {
+  if (!layer.src) return null;
+  try {
+    const img = await loadImage(layer.src, 5000);
+    const maxDim = isNativePlatform() ? 1024 : 1400;
+    const scale = Math.min(1, maxDim / Math.max(targetW, targetH, 1));
+    const cw = Math.max(16, Math.round(targetW * scale));
+    const ch = Math.max(16, Math.round(targetH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.fillStyle = pageBg || '#ffffff';
+    ctx.fillRect(0, 0, cw, ch);
+    const dest = computeObjectFitRect(
+      img.naturalWidth || img.width || cw,
+      img.naturalHeight || img.height || ch,
+      0,
+      0,
+      cw,
+      ch,
+      layer.fit || 'cover',
+    );
+    ctx.drawImage(img, dest.x, dest.y, dest.w, dest.h);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    canvas.width = 0;
+    canvas.height = 0;
+    return {
+      jpegBytes: dataUrlToBytes(dataUrl),
+      pixelWidth: cw,
+      pixelHeight: ch,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Generate a multi-page PDF 1.4 file offline.
+ * - Default `'vector'` mode writes REAL visible PDF text (`0 Tr`, RGB colors, standard Type1 fonts),
+ *   vector panels/shapes/drawings, and embedded image XObjects only for images.
+ * - Optional `'flattened'` mode renders exact canvas pixels (for custom .ttf fonts / emojis) with searchable overlay.
+ */
 export async function exportBookAsPdf(
   book: BookDocument,
   onProgress?: (current: number, total: number) => void,
+  mode: PdfExportMode = 'vector',
 ): Promise<{ filename: string; pageCount: number; save: NativeSaveResult }> {
-  await waitForFontsSafe();
-  const targetWidth = isNativePlatform() ? 980 : 1200;
   const pageWidthPt = (book.pageSize.width || 8.5) * 72;
   const pageHeightPt = (book.pageSize.height || 11) * 72;
-  const pdfPages: PdfJpegPage[] = [];
+  let pdfBytes: Uint8Array;
 
-  for (let i = 0; i < book.pages.length; i++) {
-    onProgress?.(i + 1, book.pages.length);
-    const page = book.pages[i];
-    const canvas = await renderPageToCanvas(page, book, targetWidth);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    pdfPages.push({
-      jpegBytes: dataUrlToBytes(dataUrl),
-      pixelWidth: canvas.width,
-      pixelHeight: canvas.height,
-      pageWidthPt,
-      pageHeightPt,
-      textRuns: extractPdfTextRuns(page, pageWidthPt, pageHeightPt),
+  if (mode === 'vector') {
+    const vectorPages: PdfVectorPage[] = [];
+    for (let i = 0; i < book.pages.length; i++) {
+      onProgress?.(i + 1, book.pages.length);
+      const page = book.pages[i];
+      const images: Record<string, PdfEmbeddedImage> = {};
+      for (const layer of page.layers) {
+        if (layer.visible === false) continue;
+        if (layer.type === 'image' && layer.src) {
+          const pw = Math.max(24, (layer.w / 100) * pageWidthPt * 2);
+          const ph = Math.max(24, (layer.h / 100) * pageHeightPt * 2);
+          const embedded = await rasterizeImageLayerToJpeg(layer, page.background || '#fffdf8', pw, ph);
+          if (embedded) images[layer.id] = embedded;
+        }
+      }
+      vectorPages.push({ page, pageWidthPt, pageHeightPt, images });
+    }
+    pdfBytes = buildVectorPdf(vectorPages, {
+      title: book.title,
+      author: book.meta.author,
     });
-    // Free canvas memory promptly on lower-RAM mobile devices
-    canvas.width = 0;
-    canvas.height = 0;
+  } else {
+    await waitForFontsSafe();
+    const targetWidth = isNativePlatform() ? 980 : 1200;
+    const pdfPages: PdfJpegPage[] = [];
+    for (let i = 0; i < book.pages.length; i++) {
+      onProgress?.(i + 1, book.pages.length);
+      const page = book.pages[i];
+      const canvas = await renderPageToCanvas(page, book, targetWidth);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+      pdfPages.push({
+        jpegBytes: dataUrlToBytes(dataUrl),
+        pixelWidth: canvas.width,
+        pixelHeight: canvas.height,
+        pageWidthPt,
+        pageHeightPt,
+        textRuns: extractPdfTextRuns(page, pageWidthPt, pageHeightPt),
+      });
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    pdfBytes = buildPdfFromJpegs(pdfPages);
   }
 
-  const pdfBytes = buildPdfFromJpegs(pdfPages);
-  const pdfBlob = new Blob([pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer], {
-    type: 'application/pdf',
-  });
-  const filename = `${safeSlug(book.title)}.pdf`;
+  const pdfBlob = new Blob(
+    [pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) as ArrayBuffer],
+    { type: 'application/pdf' },
+  );
+  const filename = `${safeSlug(book.title)}${mode === 'flattened' ? '_exact' : ''}.pdf`;
   const save = await saveExportBlob(filename, pdfBlob, 'application/pdf');
-  return { filename, pageCount: pdfPages.length, save };
+  return { filename, pageCount: book.pages.length, save };
+}
+
+function getSortedTextLayers(page: BookPage): Layer[] {
+  return page.layers
+    .filter((l) => l.visible !== false && l.type === 'text' && String(l.text || '').trim().length > 0)
+    .sort((a, b) => (Math.abs(a.y - b.y) < 3 ? a.x - b.x : a.y - b.y));
+}
+
+/** Build a clean Plain Text (.txt) export preserving reading order per page. */
+export function buildBookAsPlainText(book: BookDocument): string {
+  const lines: string[] = [];
+  if (book.title) lines.push(book.title);
+  if (book.meta.author) lines.push(`by ${book.meta.author}`);
+  if (lines.length > 0) lines.push('='.repeat(Math.min(48, Math.max(12, (book.title || 'Book').length))));
+
+  book.pages.forEach((page, idx) => {
+    lines.push('');
+    lines.push(`--- Page ${idx + 1}: ${page.name || `Page ${idx + 1}`} ---`);
+    lines.push('');
+    const textLayers = getSortedTextLayers(page);
+    if (textLayers.length === 0) {
+      lines.push('(No text on this page)');
+    } else {
+      textLayers.forEach((l) => {
+        lines.push(String(l.text || '').trim());
+        lines.push('');
+      });
+    }
+  });
+  return lines.join('\n').trim() + '\n';
+}
+
+export async function exportBookAsTxt(
+  book: BookDocument,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  const text = buildBookAsPlainText(book);
+  const filename = `${safeSlug(book.title)}.txt`;
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const save = await saveExportBlob(filename, blob, 'text/plain');
+  return { filename, save };
+}
+
+/** Build a structured Markdown (.md) export preserving headings vs body text per page. */
+export function buildBookAsMarkdown(book: BookDocument): string {
+  const lines: string[] = [];
+  lines.push(`# ${book.title || 'Untitled Book'}`);
+  if (book.meta.author) lines.push(`\n*By ${book.meta.author}*`);
+  if (book.meta.description) lines.push(`\n> ${book.meta.description}`);
+
+  book.pages.forEach((page, idx) => {
+    lines.push(`\n---\n\n<!-- Page ${idx + 1}: ${page.name || `Page ${idx + 1}`} -->\n`);
+    const textLayers = getSortedTextLayers(page);
+    textLayers.forEach((l) => {
+      const content = String(l.text || '').trim();
+      if (!content) return;
+      if ((l.fontSize ?? 18) >= 28 && !content.includes('\n')) {
+        lines.push(`## ${content}\n`);
+      } else {
+        lines.push(`${content}\n`);
+      }
+    });
+  });
+  return lines.join('\n').trim() + '\n';
+}
+
+export async function exportBookAsMarkdown(
+  book: BookDocument,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  const md = buildBookAsMarkdown(book);
+  const filename = `${safeSlug(book.title)}.md`;
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+  const save = await saveExportBlob(filename, blob, 'text/markdown');
+  return { filename, save };
+}
+
+/** Build a self-contained single-file HTML book with truthful positioned real text, images & vector artwork. */
+export function buildBookAsHtml(book: BookDocument): string {
+  const pageW = Math.max(1, book.pageSize.width || 8.5);
+  const pageH = Math.max(1, book.pageSize.height || 11);
+
+  const pageSections = book.pages
+    .map((page, idx) => {
+      const layers = page.layers
+        .filter((l) => l.visible !== false)
+        .map((layer) => {
+          const opacity = layer.opacity ?? 1;
+          const tx = buildLayerCssTransform(layer);
+          const basePos = `position:absolute;left:${layer.x}%;top:${layer.y}%;width:${layer.w}%;height:${layer.h}%;opacity:${opacity};${tx}box-sizing:border-box;overflow:hidden;`;
+
+          if (layer.type === 'text') {
+            const baseFill = layer.fill || '#1e2028';
+            const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+            const fontCqw = (((layer.fontSize ?? 24) / 620) * 100).toFixed(3);
+            const fallbackPx = Math.max(10, Math.round((layer.fontSize ?? 24) * 0.85));
+            return `<div style="${basePos}color:${escapeXml(baseFill)};font-family:${escapeXml(baseFontFamily)};font-size:${fallbackPx}px;font-size:${fontCqw}cqw;line-height:${layer.lineHeight ?? 1.3};text-align:${layer.align || 'left'};font-weight:${layer.bold ? '700' : '400'};font-style:${layer.italic ? 'italic' : 'normal'};text-decoration:${layer.underline ? 'underline' : 'none'};white-space:pre-wrap;word-wrap:break-word;">${renderTextLayerInnerHtml(layer)}</div>`;
+          }
+          if (layer.type === 'image' && layer.src) {
+            const alt = layer.decorative ? '' : escapeXml(layer.alt || layer.name || '');
+            return `<img src="${escapeXml(layer.src)}" alt="${alt}" style="${basePos}object-fit:${layer.fit || 'cover'};border-radius:${layer.radius ?? 0}%;"/>`;
+          }
+          if (layer.type === 'shape' || layer.type === '3d') {
+            return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="${basePos}">${buildShapeInnerSvg(layer)}</svg>`;
+          }
+          if (layer.type === 'drawing' && layer.path) {
+            return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="${basePos}"><path d="${escapeXml(layer.path)}" fill="none" stroke="${escapeXml(layer.fill || '#20232a')}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+          }
+          if (layer.type === 'panel') {
+            const border =
+              layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
+                ? `border:${Math.round(layer.strokeWidth ?? 1)}px solid ${escapeXml(layer.stroke)};`
+                : '';
+            return `<div style="${basePos}background:${escapeXml(layer.fill || '#e9e1d5')};${border}border-radius:${layer.radius ?? 0}%;"></div>`;
+          }
+          return '';
+        })
+        .join('\n      ');
+      return `<article class="sf-page" aria-label="Page ${idx + 1}: ${escapeXml(page.name || `Page ${idx + 1}`)}" style="background:${escapeXml(page.background || '#fffdf8')};">\n      ${layers}\n    </article>`;
+    })
+    .join('\n    ');
+
+  return `<!DOCTYPE html>
+<html lang="${escapeXml(book.meta.language || 'en')}">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>${escapeXml(book.title || 'StoryForge Book')}</title>
+  <style>
+    body { margin: 0; padding: 24px 12px; background: #14171f; color: #f2f0ec; font-family: Georgia, serif; }
+    header { max-width: 740px; margin: 0 auto 20px; text-align: center; }
+    header h1 { margin: 0; font-size: 1.4rem; }
+    header p { margin: 4px 0 0; color: #a7aebd; font-size: 0.9rem; }
+    main { display: flex; flex-direction: column; align-items: center; gap: 24px; }
+    .sf-page { position: relative; width: 100%; max-width: 740px; aspect-ratio: ${pageW} / ${pageH}; overflow: hidden; container-type: inline-size; box-shadow: 0 18px 48px rgba(0,0,0,0.45); page-break-after: always; }
+    @media print { body { background: white; padding: 0; } header { display: none; } .sf-page { max-width: none; box-shadow: none; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>${escapeXml(book.title || 'Untitled Book')}</h1>
+    ${book.meta.author ? `<p>by ${escapeXml(book.meta.author)}</p>` : ''}
+  </header>
+  <main>
+    ${pageSections}
+  </main>
+</body>
+</html>`;
+}
+
+export async function exportBookAsHtml(
+  book: BookDocument,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  const html = buildBookAsHtml(book);
+  const filename = `${safeSlug(book.title)}.html`;
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+  const save = await saveExportBlob(filename, blob, 'text/html');
+  return { filename, save };
+}
+
+function escapeRtfText(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const code = raw.charCodeAt(i);
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '{') out += '\\{';
+    else if (ch === '}') out += '\\}';
+    else if (ch === '\n') out += '\\line ';
+    else if (ch === '\r') continue;
+    else if (code >= 0x20 && code <= 0x7e) out += ch;
+    else {
+      const signed = code > 32767 ? code - 65536 : code;
+      out += `\\u${signed}?`;
+    }
+  }
+  return out;
+}
+
+/** Build a real editable Rich Text Format (.rtf) document compatible with Word, Google Docs & LibreOffice. */
+export function buildBookAsRtf(book: BookDocument): string {
+  const colors: string[] = ['#1e2028'];
+  const colorIndex = (raw: string | undefined): number => {
+    const key = (raw || '#1e2028').trim().toLowerCase();
+    const existing = colors.indexOf(key);
+    if (existing >= 0) return existing + 1;
+    colors.push(key);
+    return colors.length;
+  };
+
+  // Pre-collect all text colors into the RTF color table
+  book.pages.forEach((page) => {
+    getSortedTextLayers(page).forEach((l) => {
+      colorIndex(l.fill);
+      (l.textSpans || []).forEach((s) => {
+        if (s.fill) colorIndex(s.fill);
+      });
+    });
+  });
+
+  const bodyParts: string[] = [];
+  book.pages.forEach((page, pageIdx) => {
+    if (pageIdx > 0) bodyParts.push('\\page');
+    const textLayers = getSortedTextLayers(page);
+    if (textLayers.length === 0) {
+      bodyParts.push(`\\pard\\sa160\\fs22\\cf1 ${escapeRtfText(page.name || `Page ${pageIdx + 1}`)}\\par`);
+      return;
+    }
+    textLayers.forEach((l) => {
+      const align = l.align === 'center' ? '\\qc' : l.align === 'right' ? '\\qr' : '\\ql';
+      const fsHalfPt = Math.max(16, Math.min(160, Math.round((l.fontSize ?? 18) * 1.5)));
+      const defaults = {
+        fill: l.fill || '#1e2028',
+        bold: Boolean(l.bold),
+        italic: Boolean(l.italic),
+        underline: Boolean(l.underline),
+        fontFamily: l.fontFamily || 'Georgia, serif',
+      };
+      const segments = buildStyledSegments(String(l.text || ''), l.textSpans, defaults);
+      const runs = segments
+        .map((seg) => {
+          const cf = colorIndex(seg.fill);
+          const b = seg.bold ? '\\b' : '\\b0';
+          const it = seg.italic ? '\\i' : '\\i0';
+          const ul = seg.underline ? '\\ul' : '\\ul0';
+          return `{${b}${it}${ul}\\cf${cf}\\fs${fsHalfPt} ${escapeRtfText(seg.text)}}`;
+        })
+        .join('');
+      bodyParts.push(`\\pard${align}\\sa200 ${runs}\\par`);
+    });
+  });
+
+  const colorTable = colors
+    .map((c) => {
+      const [r, g, b] = parseColorToRgb(c);
+      return `\\red${Math.round(r * 255)}\\green${Math.round(g * 255)}\\blue${Math.round(b * 255)};`;
+    })
+    .join('');
+
+  return `{\\rtf1\\ansi\\deff0\n{\\fonttbl{\\f0\\froman Georgia;}{\\f1\\fswiss Arial;}{\\f2\\fmodern Courier New;}}\n{\\colortbl;${colorTable}}\n{\\info{\\title ${escapeRtfText(book.title || 'Untitled Book')}}{\\author ${escapeRtfText(book.meta.author || '')}}}\n${bodyParts.join('\n')}\n}`;
+}
+
+export async function exportBookAsRtf(
+  book: BookDocument,
+): Promise<{ filename: string; save: NativeSaveResult }> {
+  const rtf = buildBookAsRtf(book);
+  const filename = `${safeSlug(book.title)}.rtf`;
+  const blob = new Blob([rtf], { type: 'application/rtf' });
+  const save = await saveExportBlob(filename, blob, 'application/rtf');
+  return { filename, save };
 }

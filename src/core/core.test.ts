@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   alignLayer,
+  bringLayerBackToPage,
   buildDrawingLayerBounds,
   computeSmartGuides,
   isCornerHandle,
+  isLayerOutOfView,
   moveLayer,
   resizeLayer,
   resizeLayerWithContent,
@@ -24,13 +26,18 @@ import {
   computeFitPageWidth,
   computeLayoutProfile,
   computePinchZoom,
+  computeReadingPageWidth,
   MAX_ZOOM,
   MIN_ZOOM,
+  shouldPanInsteadOfDrag,
 } from './viewport';
 import {
   buildPdfFromJpegs,
+  buildVectorPdf,
   encodePdfWinAnsiString,
   extractPdfTextRuns,
+  parseColorToRgb,
+  resolvePdfFontKey,
 } from './pdf';
 import {
   createEmptyHistory,
@@ -39,7 +46,15 @@ import {
   stepUndo,
 } from './history';
 import { sanitizeSvgMarkup, svgMarkupToDataUrl } from './svgSanitize';
-import { buildPageSvgMarkup, normalizeImageExtension } from './export';
+import {
+  buildBookAsHtml,
+  buildBookAsMarkdown,
+  buildBookAsPlainText,
+  buildBookAsRtf,
+  buildEpubPageXhtml,
+  buildPageSvgMarkup,
+  normalizeImageExtension,
+} from './export';
 import {
   buildLayerTransform,
   computeObjectFitRect,
@@ -54,6 +69,7 @@ import {
   extractWordTokens,
   getRangeStyleSummary,
   shiftSpansForTextEdit,
+  splitTextAtBoundary,
   stripSpanProp,
 } from './richText';
 
@@ -210,6 +226,21 @@ test('computeLayoutProfile and computeFitPageWidth handle desktop, portrait, lan
 
   const wideFit = computeFitPageWidth(844, 280, 8.5 / 11, 16, 12);
   assert.equal(wideFit, Math.round((280 - 24) * (8.5 / 11)));
+
+  // Landscape soft keyboard detection with shorter resting height
+  const landscapeKb = computeLayoutProfile({
+    width: 780,
+    height: 220,
+    fullHeight: 360,
+    preference: 'auto',
+  });
+  assert.equal(landscapeKb.isKeyboardOpen, true);
+  assert.equal(landscapeKb.chromeCompact, true);
+  assert.equal(landscapeKb.defaultHideStrip, true);
+
+  // Reading width never shrinks when keyboard reduces vertical height
+  assert.equal(computeReadingPageWidth(360, 344, 6), 348);
+  assert.equal(computeReadingPageWidth(780, 260, 6), 620);
 });
 
 test('resizeLayerWithContent scales text fontSize and locks image aspect ratio on corner handles', () => {
@@ -300,6 +331,25 @@ test('scaleLayerFromCenter scales any layer around its center, adjusts text font
     layerType: 'shape',
   });
   assert.deepEqual(badDist, { x: 10, y: 15, w: 40, h: 20, scale: 1 });
+});
+
+test('isLayerOutOfView and bringLayerBackToPage pull unreachable or oversized layers back onto the page', () => {
+  assert.equal(isLayerOutOfView({ x: 10, y: 10, w: 50, h: 30 }), false);
+  assert.equal(isLayerOutOfView({ x: -5, y: 10, w: 50, h: 30 }), true);
+  assert.equal(isLayerOutOfView({ x: 120, y: 10, w: 20, h: 20 }), true);
+  assert.equal(isLayerOutOfView({ x: 0, y: 0, w: 110, h: 40 }), true);
+
+  // Completely off-canvas image is clamped cleanly inside 0..100
+  const recovered = bringLayerBackToPage({ x: 145, y: -35, w: 30, h: 20, type: 'image' });
+  assert.deepEqual(recovered, { x: 70, y: 0, w: 30, h: 20 });
+
+  // Oversized text shrinks proportionally inside 96% bounds and scales fontSize down
+  const shrunk = bringLayerBackToPage({ x: -20, y: -10, w: 160, h: 80, type: 'text', fontSize: 60 });
+  assert.equal(shrunk.w, 96);
+  assert.equal(shrunk.h, 48);
+  assert.equal(shrunk.x, 0);
+  assert.equal(shrunk.y, 0);
+  assert.equal(shrunk.fontSize, 36);
 });
 
 test('FONT_OPTIONS provides a rich categorized list of unique book fonts', () => {
@@ -569,6 +619,180 @@ test('SVG sanitizer strips scripts/handlers and buildPageSvgMarkup + normalizeIm
   assert.ok(svgOut.includes('M 0 0 L 50 50'));
   assert.ok(svgOut.includes('stroke="#000"'));
 });
+
+test('buildVectorPdf emits real visible 0 Tr text, mapped Type1 fonts, RGB colors, vector paths, and valid xref offsets', () => {
+  assert.equal(resolvePdfFontKey('"Fraunces", Georgia, serif', true, false), 'F6'); // Times-Bold
+  assert.equal(resolvePdfFontKey('"Plus Jakarta Sans", sans-serif', false, true), 'F3'); // Helvetica-Oblique
+  assert.equal(resolvePdfFontKey('"JetBrains Mono", monospace', true, true), 'F12'); // Courier-BoldOblique
+  assert.deepEqual(parseColorToRgb('#ff0080'), [1, 0, 128 / 255]);
+
+  const dummyJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+  const book = createStarterBook();
+  book.pages[0].layers = [
+    { id: 'bg-panel', type: 'panel', name: 'Card', x: 5, y: 5, w: 90, h: 40, fill: '#f0e6d2', stroke: '#2c2722', strokeWidth: 2, radius: 4 },
+    { id: 'vec-star', type: 'shape', name: 'Star', shape: 'star', x: 10, y: 50, w: 20, h: 20, fill: '#d9a45b' },
+    { id: 'brush', type: 'drawing', name: 'Arrow', x: 35, y: 55, w: 30, h: 20, path: 'M 0 50 Q 50 0 100 50', fill: '#1e2028', strokeWidth: 3 },
+    { id: 'photo', type: 'image', name: 'Hero', x: 70, y: 50, w: 20, h: 20, src: 'data:image/jpeg;base64,AAAA' },
+    {
+      id: 'real-txt',
+      type: 'text',
+      name: 'Story',
+      x: 10,
+      y: 12,
+      w: 80,
+      h: 25,
+      text: 'Hello real PDF world',
+      fontFamily: '"Fraunces", Georgia, serif',
+      fontSize: 22,
+      fill: '#c94a38',
+      bold: true,
+      underline: true,
+      align: 'center',
+    },
+  ];
+
+  const pdfBytes = buildVectorPdf(
+    [
+      {
+        page: book.pages[0],
+        pageWidthPt: 612,
+        pageHeightPt: 792,
+        images: { photo: { jpegBytes: dummyJpeg, pixelWidth: 200, pixelHeight: 200 } },
+      },
+    ],
+    { title: 'My Real Book', author: 'Author Name' },
+  );
+  const raw = new TextDecoder('latin1').decode(pdfBytes);
+
+  assert.ok(raw.startsWith('%PDF-1.4\n'));
+  assert.ok(raw.includes('0 Tr\n'), 'Must emit visible 0 Tr text rendering mode');
+  assert.ok(!raw.includes('3 Tr\n'), 'Must NOT emit fake invisible 3 Tr text mode');
+  assert.ok(raw.includes('/BaseFont /Times-Bold'));
+  assert.ok(raw.includes('/F6 '), 'Bold serif should select /F6 Times-Bold');
+  assert.ok(raw.includes('0.788 0.290 0.220 rg'), 'Text RGB color should match #c94a38');
+  assert.ok(raw.includes('(Hello) Tj'));
+  assert.ok(raw.includes('(real) Tj'));
+  assert.ok(raw.includes('(PDF) Tj'));
+  assert.ok(raw.includes('(world) Tj'));
+  assert.ok(raw.includes('/Title (My Real Book)'));
+  assert.ok(raw.includes('/Im0 Do'));
+  assert.ok(raw.includes(' c\n'), 'Quadratic SVG drawing should elevate to cubic Bezier PDF curves');
+  assert.ok(raw.endsWith('%%EOF\n'));
+
+  const xrefMatch = raw.match(/xref\n0 (\d+)\n0000000000 65535 f \n(\d{10}) 00000 n /);
+  assert.ok(xrefMatch);
+  const obj1Off = Number(xrefMatch[2]);
+  assert.equal(raw.slice(obj1Off, obj1Off + 7), '1 0 obj');
+  const sxMatch = raw.match(/startxref\n(\d+)\n%%EOF/);
+  assert.ok(sxMatch);
+  assert.equal(raw.slice(Number(sxMatch[1]), Number(sxMatch[1]) + 4), 'xref');
+});
+
+test('EPUB positioned XHTML and TXT / MD / HTML / RTF builders preserve truthful real text and placement', () => {
+  const book = createStarterBook();
+  book.title = 'Moon Tales';
+  book.meta.author = 'Ada';
+  book.pages[0].layers = [
+    {
+      id: 't-head',
+      type: 'text',
+      name: 'Title',
+      x: 12,
+      y: 18,
+      w: 76,
+      h: 14,
+      text: 'Chapter One',
+      fontSize: 36,
+      bold: true,
+      fill: '#1e2028',
+      textSpans: [{ start: 8, end: 11, fill: '#c94a38', italic: true }],
+    },
+    { id: 'sh', type: 'shape', name: 'Star', shape: 'star', x: 40, y: 50, w: 20, h: 20, fill: '#d9a45b' },
+    { id: 'img', type: 'image', name: 'Cover art', x: 20, y: 40, w: 60, h: 40, src: 'data:image/png;base64,AA==' },
+  ];
+
+  const epubPage = buildEpubPageXhtml(book.pages[0], book, {
+    img: 'images/cover.png',
+    sh: 'images/star.svg',
+  });
+  assert.ok(epubPage.includes('position:absolute;left:12%;top:18%;width:76%;height:14%;'));
+  assert.ok(epubPage.includes('color:#c94a38'));
+  assert.ok(epubPage.includes('Chapter '));
+  assert.ok(epubPage.includes('One'));
+  assert.ok(epubPage.includes('images/cover.png'));
+  assert.ok(epubPage.includes('images/star.svg'));
+
+  const txt = buildBookAsPlainText(book);
+  assert.ok(txt.includes('Moon Tales'));
+  assert.ok(txt.includes('Chapter One'));
+
+  const md = buildBookAsMarkdown(book);
+  assert.ok(md.includes('# Moon Tales'));
+  assert.ok(md.includes('## Chapter One'));
+
+  const html = buildBookAsHtml(book);
+  assert.ok(html.includes('position:absolute;left:12%;top:18%;'));
+  assert.ok(html.includes('Chapter '));
+
+  const rtf = buildBookAsRtf(book);
+  assert.ok(rtf.startsWith('{\\rtf1\\ansi'));
+  assert.ok(rtf.includes('\\colortbl;'));
+  assert.ok(rtf.includes('Chapter '));
+  assert.ok(rtf.includes('One'));
+});
+
+test('splitTextAtBoundary splits cleanly on paragraph/word boundaries and preserves styled textSpans', () => {
+  const text = 'First paragraph here.\n\nSecond paragraph continues with brave words.';
+  const spans = [
+    { start: 6, end: 15, bold: true }, // "paragraph"
+    { start: 55, end: 60, fill: '#2563eb' }, // "brave"
+  ];
+  const res = splitTextAtBoundary(text, spans, 28);
+  assert.equal(res.firstText, 'First paragraph here.');
+  assert.equal(res.restText, 'Second paragraph continues with brave words.');
+  assert.equal(res.firstSpans.length, 1);
+  assert.equal(res.firstText.slice(res.firstSpans[0].start, res.firstSpans[0].end), 'paragraph');
+  assert.equal(res.restSpans.length, 1);
+  assert.equal(res.restText.slice(res.restSpans[0].start, res.restSpans[0].end), 'brave');
+});
+
+test('shouldPanInsteadOfDrag routes touch panning safely when zoomed or in Zoom & Pan mode', () => {
+  // Dedicated Zoom & Pan mode always pans regardless of pointer type or selection
+  assert.equal(
+    shouldPanInsteadOfDrag({ zoomMode: true, zoom: 100, isAlreadySelected: true, pointerType: 'touch' }),
+    true,
+  );
+  assert.equal(
+    shouldPanInsteadOfDrag({ zoomMode: true, zoom: 100, isAlreadySelected: true, pointerType: 'mouse' }),
+    true,
+  );
+
+  // Touching an unselected layer while zoomed in pans instead of dragging the layer off-canvas
+  assert.equal(
+    shouldPanInsteadOfDrag({ zoomMode: false, zoom: 180, isAlreadySelected: false, pointerType: 'touch' }),
+    true,
+  );
+
+  // Touching an already-selected layer while zoomed in still allows intentional dragging
+  assert.equal(
+    shouldPanInsteadOfDrag({ zoomMode: false, zoom: 180, isAlreadySelected: true, pointerType: 'touch' }),
+    false,
+  );
+
+  // Resting zoom (<= 100%) allows normal direct touch dragging
+  assert.equal(
+    shouldPanInsteadOfDrag({ zoomMode: false, zoom: 100, isAlreadySelected: false, pointerType: 'touch' }),
+    false,
+  );
+
+  // Mouse clicks drag layers directly unless Zoom & Pan mode is active
+  assert.equal(
+    shouldPanInsteadOfDrag({ zoomMode: false, zoom: 220, isAlreadySelected: false, pointerType: 'mouse' }),
+    false,
+  );
+});
+
+
 
 
 

@@ -33,8 +33,9 @@ export function computeLayoutProfile({
   preference,
 }: ViewportInput): LayoutProfile {
   const keyboardHeight = Math.max(0, Math.round(fullHeight - height));
-  // Soft keyboard detection: > 130px drop from resting innerHeight on touch/narrow devices
-  const isKeyboardOpen = keyboardHeight > 130 && width <= 1024;
+  // Soft keyboard detection: > 130px drop on portrait/tablet, or > 80px drop on short landscape phones
+  const kbThreshold = fullHeight <= 480 ? 80 : 130;
+  const isKeyboardOpen = keyboardHeight > kbThreshold && width <= 1024;
 
   let layout: EffectiveLayout;
   if (preference === 'portrait') {
@@ -56,8 +57,8 @@ export function computeLayoutProfile({
   const chromeCompact = isCompactLandscape || (isKeyboardOpen && height <= 540);
   const defaultHideStrip = isCompactLandscape || isKeyboardOpen;
 
-  const canvasPaddingX = isCompactLandscape ? 16 : isCompactPortrait ? 16 : 48;
-  const canvasPaddingY = isKeyboardOpen ? 10 : isCompactLandscape ? 12 : isCompactPortrait ? 18 : 40;
+  const canvasPaddingX = isKeyboardOpen ? 6 : isCompactLandscape ? 12 : isCompactPortrait ? 8 : 48;
+  const canvasPaddingY = isKeyboardOpen ? 6 : isCompactLandscape ? 8 : isCompactPortrait ? 8 : 40;
 
   return {
     layout,
@@ -86,6 +87,20 @@ export function computeFitPageWidth(
   return Math.round(Math.min(maxW, maxH * safeAspect, 720));
 }
 
+/**
+ * Width-prioritized page scale used during inline text editing / soft keyboard so the
+ * book page never shrinks tiny when the keyboard reduces vertical viewport height.
+ */
+export function computeReadingPageWidth(
+  containerWidth: number,
+  restingWidth: number,
+  paddingX = 8,
+): number {
+  const safeAvail = Math.max(220, containerWidth - paddingX * 2);
+  const target = Math.max(restingWidth, safeAvail);
+  return Math.round(Math.min(safeAvail, target, 620));
+}
+
 export const MIN_ZOOM = 35;
 export const MAX_ZOOM = 250;
 
@@ -101,4 +116,24 @@ export function computePinchZoom(
   if (!Number.isFinite(currentDistance) || currentDistance <= 0) return initialZoom;
   const raw = Math.round(initialZoom * (currentDistance / initialDistance));
   return Math.max(min, Math.min(max, raw));
+}
+
+/**
+ * Determine whether a pointer press on a canvas layer should pan/navigate the canvas
+ * instead of dragging the layer out of place.
+ * - Always pan when Zoom/Pan mode is active.
+ * - On touch while zoomed in (> 100%), dragging an unselected layer pans the view
+ *   instead of accidentally flinging full-page text/images off canvas.
+ */
+export function shouldPanInsteadOfDrag(params: {
+  zoomMode: boolean;
+  zoom: number;
+  isAlreadySelected: boolean;
+  pointerType: string;
+}): boolean {
+  if (params.zoomMode) return true;
+  if (params.pointerType === 'touch' && params.zoom > 100 && !params.isAlreadySelected) {
+    return true;
+  }
+  return false;
 }

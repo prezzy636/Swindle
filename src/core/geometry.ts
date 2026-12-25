@@ -229,6 +229,53 @@ export function snapToPage(layer: LayerTransform): LayerTransform {
   };
 }
 
+/** Return true if any part of a layer extends outside the 0..100% page canvas. */
+export function isLayerOutOfView(layer: LayerTransform, tolerance = 0.2): boolean {
+  return (
+    layer.x < -tolerance ||
+    layer.y < -tolerance ||
+    layer.x + layer.w > 100 + tolerance ||
+    layer.y + layer.h > 100 + tolerance
+  );
+}
+
+/**
+ * Pull any off-canvas or oversized layer cleanly back inside the visible page.
+ * Oversized layers shrink proportionally (including text fontSize) to fit within 96% bounds.
+ */
+export function bringLayerBackToPage(layer: {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  type?: Layer['type'];
+  fontSize?: number;
+}): ProportionalResizeResult {
+  const maxDim = 96;
+  const safeW = Math.max(MIN_SIZE, layer.w);
+  const safeH = Math.max(MIN_SIZE, layer.h);
+
+  let nextW = safeW;
+  let nextH = safeH;
+  let fontSize: number | undefined;
+
+  if (safeW > maxDim || safeH > maxDim) {
+    const shrinkScale = Math.min(maxDim / safeW, maxDim / safeH);
+    nextW = Math.max(MIN_SIZE, round1(safeW * shrinkScale));
+    nextH = Math.max(MIN_SIZE, round1(safeH * shrinkScale));
+    if (layer.type === 'text' && layer.fontSize !== undefined) {
+      fontSize = round1(clamp(layer.fontSize * shrinkScale, 8, 160));
+    }
+  }
+
+  const nextX = round1(clamp(layer.x, 0, Math.max(0, 100 - nextW)));
+  const nextY = round1(clamp(layer.y, 0, Math.max(0, 100 - nextH)));
+
+  return fontSize !== undefined
+    ? { x: nextX, y: nextY, w: nextW, h: nextH, fontSize }
+    : { x: nextX, y: nextY, w: nextW, h: nextH };
+}
+
 /** Align a layer relative to the page or safe margin. */
 export function alignLayer(layer: LayerTransform, mode: AlignMode, margin = 0): LayerTransform {
   switch (mode) {

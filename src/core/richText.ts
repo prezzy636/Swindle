@@ -372,3 +372,98 @@ export function getRangeStyleSummary(
     hasOverrides,
   };
 }
+
+export interface SplitTextResult {
+  firstText: string;
+  firstSpans: TextSpan[];
+  restText: string;
+  restSpans: TextSpan[];
+  splitIndex: number;
+}
+
+/**
+ * Split text cleanly near `preferredIndex` (preferring paragraph breaks, then
+ * sentence ends, then spaces) while preserving styled `textSpans` accurately in both halves.
+ */
+export function splitTextAtBoundary(
+  text: string,
+  spans: TextSpan[] | undefined,
+  preferredIndex: number,
+): SplitTextResult {
+  const len = text.length;
+  if (len <= 1) {
+    return {
+      firstText: text,
+      firstSpans: normalizeSpans(spans, len),
+      restText: '',
+      restSpans: [],
+      splitIndex: len,
+    };
+  }
+
+  const clamped = Math.max(1, Math.min(len - 1, Math.floor(preferredIndex)));
+  const searchStart = Math.max(1, clamped - Math.min(80, Math.floor(len * 0.25)));
+
+  let splitIdx = -1;
+  // Prefer paragraph break (\n\n) before clamped point
+  const dblNl = text.lastIndexOf('\n\n', clamped);
+  if (dblNl >= searchStart) {
+    splitIdx = dblNl;
+  }
+  // Next prefer single newline
+  if (splitIdx === -1) {
+    const nl = text.lastIndexOf('\n', clamped);
+    if (nl >= searchStart) {
+      splitIdx = nl;
+    }
+  }
+  // Next prefer whitespace word boundary
+  if (splitIdx === -1) {
+    for (let i = clamped; i >= 1; i--) {
+      if (/\s/.test(text[i])) {
+        splitIdx = i;
+        break;
+      }
+    }
+  }
+  if (splitIdx <= 0 || splitIdx >= len) {
+    splitIdx = clamped;
+  }
+
+  const firstRaw = text.slice(0, splitIdx);
+  const firstText = firstRaw.replace(/\s+$/, '');
+  const trimmedHeadEnd = firstText.length;
+
+  let restStart = splitIdx;
+  while (restStart < len && /\s/.test(text[restStart])) {
+    restStart++;
+  }
+  const restText = text.slice(restStart);
+
+  const norm = normalizeSpans(spans, len);
+  const firstSpans = normalizeSpans(
+    norm
+      .filter((s) => s.start < trimmedHeadEnd)
+      .map((s) => ({ ...s, end: Math.min(trimmedHeadEnd, s.end) })),
+    firstText.length,
+  );
+  const restSpans = normalizeSpans(
+    norm
+      .filter((s) => s.end > restStart)
+      .map((s) => ({
+        ...s,
+        start: Math.max(0, s.start - restStart),
+        end: Math.max(0, s.end - restStart),
+      })),
+    restText.length,
+  );
+
+  return {
+    firstText,
+    firstSpans,
+    restText,
+    restSpans,
+    splitIndex: splitIdx,
+  };
+}
+

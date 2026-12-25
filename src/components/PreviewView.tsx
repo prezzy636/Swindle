@@ -1,10 +1,21 @@
 import { useEffect, useRef, useState } from 'react';
-import { BookOpen, ChevronLeft, ChevronRight, FileDown, FileText } from 'lucide-react';
+import {
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  FileDown,
+  FileText,
+  Maximize2,
+  Minus,
+  Plus,
+} from 'lucide-react';
 import { exportBookAsPdf } from '../core/export';
 import type { BookDocument, BookPage } from '../core/model';
 import { buildLayerVisualStyle } from '../core/renderStyle';
-import { computePinchZoom, MAX_ZOOM, MIN_ZOOM } from '../core/viewport';
+import { computeFitPageWidth, computePinchZoom, MIN_ZOOM } from '../core/viewport';
 import { LayerContent } from './LayerContent';
+
+const PREVIEW_MAX_ZOOM = 350;
 
 interface PreviewViewProps {
   book: BookDocument;
@@ -55,8 +66,9 @@ function RenderedPage({
 
 export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }: PreviewViewProps) {
   const [index, setIndex] = useState(initialPageIndex);
-  const [spread, setSpread] = useState(true);
+  const [spread, setSpread] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 768 : true));
   const [zoom, setZoom] = useState(100);
+  const [fitWidth, setFitWidth] = useState(420);
   const [pdfBusy, setPdfBusy] = useState(false);
   const [pdfLabel, setPdfLabel] = useState('Export PDF');
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -66,8 +78,29 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
   const pendingZoomRef = useRef<number | null>(null);
   zoomRef.current = zoom;
 
+  const leftPage = book.pages[index];
+  const rightPage = spread && index > 0 ? book.pages[index + 1] : undefined;
+  const aspect = (book.pageSize.width || 8.5) / (book.pageSize.height || 11);
   const step = spread && index > 0 ? 2 : 1;
   const maxIndex = Math.max(0, book.pages.length - 1);
+
+  // Measure actual preview viewport so pages scale generously on phones, tablets, and desktops
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const padX = rect.width < 640 ? 20 : 64;
+      const padY = rect.width < 640 ? 20 : 48;
+      const availW = rightPage ? (rect.width - padX * 2 - 4) / 2 : rect.width - padX * 2;
+      const fitted = computeFitPageWidth(availW + padX * 2, rect.height, aspect, padX, padY);
+      setFitWidth(Math.max(180, fitted));
+    };
+    measure();
+    const obs = new ResizeObserver(measure);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [aspect, rightPage]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -112,6 +145,8 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
             pinchRef.current.startZoom,
             pinchRef.current.startDist,
             getTouchDist(e.touches),
+            MIN_ZOOM,
+            PREVIEW_MAX_ZOOM,
           ),
         );
       }
@@ -131,9 +166,9 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       const factor = Math.exp(-e.deltaY * 0.0025);
-      let nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(zoomRef.current * factor)));
+      let nextZoom = Math.max(MIN_ZOOM, Math.min(PREVIEW_MAX_ZOOM, Math.round(zoomRef.current * factor)));
       if (nextZoom === zoomRef.current && Math.abs(e.deltaY) >= 2) {
-        nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomRef.current + (e.deltaY < 0 ? 1 : -1)));
+        nextZoom = Math.max(MIN_ZOOM, Math.min(PREVIEW_MAX_ZOOM, zoomRef.current + (e.deltaY < 0 ? 1 : -1)));
       }
       scheduleZoom(nextZoom);
     };
@@ -162,9 +197,11 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
     setPdfBusy(true);
     setPdfLabel(`Page 1/${book.pages.length}...`);
     try {
-      const res = await exportBookAsPdf(book, (cur, total) => {
-        setPdfLabel(`Page ${cur}/${total}...`);
-      });
+      const res = await exportBookAsPdf(
+        book,
+        (cur, total) => setPdfLabel(`Page ${cur}/${total}...`),
+        'vector',
+      );
       if (res.save.mode === 'share') {
         onNotify(
           res.save.location
@@ -212,33 +249,57 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const leftPage = book.pages[index];
-  const rightPage = spread && index > 0 ? book.pages[index + 1] : undefined;
-  const baseWidth = spread && rightPage ? 420 : 520;
-  const pageWidth = Math.round(baseWidth * (zoom / 100));
+  const pageWidth = Math.round(fitWidth * (zoom / 100));
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden bg-[#1a1d26] text-[#f2f0ec]">
       {/* Reader toolbar */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-white/[0.08] bg-[#14171f] px-4 sm:px-6">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="truncate text-sm font-medium">{book.title}</span>
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#14171f] px-2.5 sm:px-6 overflow-x-auto">
+        <div className="flex items-center gap-2 min-w-0 shrink">
+          <span className="max-w-[96px] sm:max-w-[200px] truncate text-xs sm:text-sm font-medium">{book.title}</span>
           <span className="hidden sm:inline text-xs font-mono tabular-nums text-neutral-400">
             {rightPage ? `Pages ${index + 1}–${index + 2}` : `Page ${index + 1}`} of{' '}
             {book.pages.length}
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          {zoom !== 100 && (
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-0.5 rounded-md bg-white/[0.06] px-1 py-0.5">
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.max(MIN_ZOOM, z - 25))}
+              aria-label="Zoom out preview"
+              className="flex h-6 w-6 items-center justify-center rounded text-neutral-300 hover:bg-white/10"
+            >
+              <Minus className="h-3 w-3" />
+            </button>
             <button
               type="button"
               onClick={() => setZoom(100)}
-              className="rounded border border-white/15 px-2 py-1 font-mono text-[11px] tabular-nums text-[#e5b874] hover:border-[#d9a45b]"
+              title="Reset preview zoom to fit"
+              className="min-w-[38px] px-1 font-mono text-[10px] tabular-nums text-[#e5b874] hover:text-white"
             >
               {zoom}%
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() => setZoom((z) => Math.min(PREVIEW_MAX_ZOOM, z + 25))}
+              aria-label="Zoom in preview"
+              className="flex h-6 w-6 items-center justify-center rounded text-neutral-300 hover:bg-white/10"
+            >
+              <Plus className="h-3 w-3" />
+            </button>
+            {zoom !== 100 && (
+              <button
+                type="button"
+                onClick={() => setZoom(100)}
+                aria-label="Fit preview"
+                className="flex h-6 w-6 items-center justify-center rounded text-neutral-300 hover:bg-white/10"
+              >
+                <Maximize2 className="h-3 w-3" />
+              </button>
+            )}
+          </div>
           <div className="hidden sm:flex items-center gap-0.5 rounded-md bg-white/[0.06] p-0.5">
             <button
               type="button"
@@ -265,10 +326,11 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
             type="button"
             disabled={pdfBusy}
             onClick={handleExportPdf}
-            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/15 px-3 text-xs font-medium hover:border-[#d9a45b] hover:text-[#d9a45b] disabled:opacity-50 transition-colors whitespace-nowrap"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-white/15 px-2.5 sm:px-3 text-xs font-medium hover:border-[#d9a45b] hover:text-[#d9a45b] disabled:opacity-50 transition-colors whitespace-nowrap"
           >
             <FileDown className="h-3.5 w-3.5" />
-            <span>{pdfLabel}</span>
+            <span className="hidden sm:inline">{pdfLabel}</span>
+            <span className="sm:hidden">PDF</span>
           </button>
         </div>
       </div>
@@ -277,19 +339,19 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
       <div
         ref={stageRef}
         style={{ touchAction: 'pan-x pan-y' }}
-        className="relative flex flex-1 items-center justify-center overflow-auto p-6 sm:p-10"
+        className="relative flex flex-1 overflow-auto p-3 sm:p-10"
       >
         <button
           type="button"
           onClick={goPrev}
           disabled={index === 0}
           aria-label="Previous page"
-          className="fixed left-4 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
+          className="fixed left-2 sm:left-4 top-1/2 z-20 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
         >
           <ChevronLeft className="h-5 w-5" />
         </button>
 
-        <div className={`flex items-center justify-center ${rightPage ? 'gap-0.5' : ''}`}>
+        <div className={`m-auto flex shrink-0 items-center justify-center ${rightPage ? 'gap-0.5' : ''}`}>
           {leftPage && <RenderedPage page={leftPage} book={book} width={pageWidth} />}
           {rightPage && <RenderedPage page={rightPage} book={book} width={pageWidth} />}
         </div>
@@ -299,7 +361,7 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
           onClick={goNext}
           disabled={index + step >= book.pages.length && !(spread && index === 0 && book.pages.length > 1)}
           aria-label="Next page"
-          className="fixed right-4 top-1/2 z-20 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
+          className="fixed right-2 sm:right-4 top-1/2 z-20 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
         >
           <ChevronRight className="h-5 w-5" />
         </button>
