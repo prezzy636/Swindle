@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   BookOpen,
+  FileArchive,
   FileCode2,
   FileJson,
   FileSpreadsheet,
@@ -18,12 +19,13 @@ import {
   exportBookAsMarkdown,
   exportBookAsPdf,
   exportBookAsRtf,
+  exportBookAsSfz,
   exportBookAsTxt,
   exportPageAsImage,
   type ImageExportFormat,
   type PdfExportMode,
 } from '../core/export';
-import type { BookDocument } from '../core/model';
+import type { BookDocument, UploadedFont } from '../core/model';
 import { isNativePlatform, type NativeSaveResult } from '../core/nativeBridge';
 
 interface ExportModalProps {
@@ -31,6 +33,7 @@ interface ExportModalProps {
   onClose: () => void;
   book: BookDocument;
   pageIndex: number;
+  uploadedFonts?: UploadedFont[];
   onPrint: () => void;
   onTriggerImport: () => void;
   onNotify: (msg: string) => void;
@@ -60,12 +63,13 @@ export function ExportModal({
   onClose,
   book,
   pageIndex,
+  uploadedFonts,
   onPrint,
   onTriggerImport,
   onNotify,
 }: ExportModalProps) {
   const [busy, setBusy] = useState<
-    'epub' | 'img' | 'pdf' | 'pdf-exact' | 'rtf' | 'html' | 'md' | 'txt' | 'json' | null
+    'epub' | 'img' | 'pdf' | 'pdf-exact' | 'rtf' | 'html' | 'md' | 'txt' | 'json' | 'sfz' | null
   >(null);
   const [imageFormat, setImageFormat] = useState<ImageExportFormat>('png');
   const [pdfProgress, setPdfProgress] = useState<string>('');
@@ -284,7 +288,14 @@ export function ExportModal({
               onClick={() =>
                 void runAction(
                   'img',
-                  () => exportPageAsImage(book.pages[pageIndex], book, pageIndex + 1, imageFormat),
+                  () =>
+                    exportPageAsImage(
+                      book.pages[pageIndex],
+                      book,
+                      pageIndex + 1,
+                      imageFormat,
+                      uploadedFonts,
+                    ),
                   `${formatMeta.label} export failed.`,
                 )
               }
@@ -320,28 +331,39 @@ export function ExportModal({
             </button>
           )}
 
-          <div className="grid grid-cols-2 gap-2.5 pt-1">
+          <div className="space-y-2 pt-1">
             <button
               type="button"
               disabled={busy !== null}
-              onClick={() => void runAction('json', () => downloadProjectJson(book), 'Backup export failed.')}
-              className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
+              onClick={() => void runAction('sfz', () => exportBookAsSfz(book), 'Compressed archive export failed.')}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#d9a45b]/50 bg-[#d9a45b]/10 py-2.5 px-3 text-xs font-semibold text-[#9a6b2b] dark:text-[#e5b874] hover:bg-[#d9a45b]/20 disabled:opacity-50 transition-colors"
             >
-              <FileJson className="h-4 w-4" />
-              <span>{busy === 'json' ? 'Saving...' : 'Save JSON backup'}</span>
+              <FileArchive className="h-4 w-4 shrink-0" />
+              <span>{busy === 'sfz' ? 'Compressing lossless archive...' : 'Save lossless compressed archive (.sfz)'}</span>
             </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => {
-                onClose();
-                onTriggerImport();
-              }}
-              className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
-            >
-              <Upload className="h-4 w-4" />
-              <span>Open JSON backup</span>
-            </button>
+            <div className="grid grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void runAction('json', () => downloadProjectJson(book), 'Backup export failed.')}
+                className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
+              >
+                <FileJson className="h-4 w-4" />
+                <span>{busy === 'json' ? 'Saving...' : 'Save JSON'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => {
+                  onClose();
+                  onTriggerImport();
+                }}
+                className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 dark:border-white/10 py-2.5 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-50 transition-colors"
+              >
+                <Upload className="h-4 w-4" />
+                <span>Open .sfz / .json</span>
+              </button>
+            </div>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200/80 dark:border-white/[0.08] pt-3 mt-1 text-[11px] text-neutral-500 dark:text-neutral-400">
             <a

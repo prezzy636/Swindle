@@ -12,14 +12,23 @@ import {
 interface TemplatesViewProps {
   customTemplates: CustomTemplate[];
   onStartBook: (book: BookDocument) => void;
+  onRequestBlankBook?: () => void;
   onDeleteCustomTemplate: (id: string) => void;
   onSaveCurrentAsTemplate: (name: string) => void;
   currentBookTitle: string;
 }
 
+function formatSavedDate(iso: string | undefined): string {
+  if (!iso) return 'Saved';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Saved';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
 export function TemplatesView({
   customTemplates,
   onStartBook,
+  onRequestBlankBook,
   onDeleteCustomTemplate,
   onSaveCurrentAsTemplate,
   currentBookTitle,
@@ -78,7 +87,13 @@ export function TemplatesView({
           </div>
           <button
             type="button"
-            onClick={() => onStartBook(createBlankBook('Untitled Storybook', 'portrait'))}
+            onClick={() => {
+              if (onRequestBlankBook) {
+                onRequestBlankBook();
+              } else {
+                onStartBook(createBlankBook('Untitled Storybook', 'portrait'));
+              }
+            }}
             className="inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-md bg-[#d9a45b] px-5 text-sm font-semibold text-[#111318] hover:bg-[#e5b46e] transition-colors whitespace-nowrap"
           >
             <Plus className="h-4 w-4" />
@@ -160,7 +175,7 @@ export function TemplatesView({
                     className="flex flex-1 flex-col text-left"
                   >
                     <div
-                      style={{ background: tpl.book.pages[0]?.background || '#f5eee7' }}
+                      style={{ background: tpl.book?.pages?.[0]?.background || '#f5eee7' }}
                       className="flex aspect-[3/4] items-center justify-center p-6 text-center"
                     >
                       <span
@@ -175,7 +190,10 @@ export function TemplatesView({
                         {tpl.name}
                       </div>
                       <div className="mt-0.5 text-xs text-neutral-500 dark:text-neutral-400">
-                        Custom · {tpl.book.pages.length} pages
+                        Custom · {tpl.book?.pages?.length || 1} {(tpl.book?.pages?.length || 1) === 1 ? 'page' : 'pages'}
+                      </div>
+                      <div className="mt-0.5 text-[11px] font-medium text-[#9a6b2b] dark:text-[#e5b874]">
+                        Saved {formatSavedDate(tpl.savedAt)}
                       </div>
                     </div>
                   </button>

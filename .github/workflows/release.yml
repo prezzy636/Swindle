@@ -2,14 +2,16 @@ name: Build & Publish Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.0.3)"
-        required: true
-        default: "v1.0.3"
+        description: "Release version tag (e.g. v1.0.4)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -20,6 +22,21 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            TAG="${{ github.event.inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          fi
+          SAFE_TAG="${TAG//\//-}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "safe_tag=$SAFE_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -56,8 +73,7 @@ jobs:
       - name: Package web app archives
         shell: bash
         run: |
-          TAG="${{ github.event.inputs.version || github.ref_name }}"
-          SAFE_TAG="${TAG//\//-}"
+          SAFE_TAG="${{ steps.meta.outputs.safe_tag }}"
           mkdir -p release_assets
           (cd dist && zip -r "../release_assets/Swindle-web-app-${SAFE_TAG}.zip" .)
           tar -czf "release_assets/Swindle-web-app-${SAFE_TAG}.tar.gz" -C dist .
@@ -74,17 +90,40 @@ jobs:
       - name: Patch AndroidManifest permissions and largeHeap
         run: python3 scripts/patch-android-manifest.py android/app/src/main/AndroidManifest.xml
 
-      - name: Build Android APK
+      - name: Build offline bundled Android APK
         shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          TAG="${{ github.event.inputs.version || github.ref_name }}"
-          SAFE_TAG="${TAG//\//-}"
+          SAFE_TAG="${{ steps.meta.outputs.safe_tag }}"
           echo "sdk.dir=${ANDROID_SDK_ROOT}" > android/local.properties
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
+          APK_OUT="app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            ./gradlew assembleRelease
+            RAW_REL="app/build/outputs/apk/release/app-release-unsigned.apk"
+            if [ -f "$RAW_REL" ]; then
+              echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+              APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/35.0.0/apksigner"
+              "$APKSIGNER" sign \
+                --ks release.keystore \
+                --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
+                --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+                --key-pass "pass:${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
+                --out app/build/outputs/apk/release/app-release-signed.apk \
+                "$RAW_REL"
+              rm -f release.keystore
+              APK_OUT="app/build/outputs/apk/release/app-release-signed.apk"
+            fi
+          fi
           cd ..
-          cp android/app/build/outputs/apk/debug/app-debug.apk "release_assets/Swindle-${SAFE_TAG}.apk"
+          cp "android/${APK_OUT}" "release_assets/Swindle-${SAFE_TAG}.apk"
 
       - name: Generate SHA-256 checksums
         shell: bash
@@ -96,8 +135,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.version || github.ref_name }}
-          name: Swindle ${{ github.event.inputs.version || github.ref_name }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Swindle ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           files: |
             release_assets/*.apk

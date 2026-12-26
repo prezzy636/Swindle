@@ -1,4 +1,4 @@
-/** Core document types shared by the art editor, templates, and book exporter. */
+/** Core document types shared by the art editor, templates, Story Bible, and book exporter. */
 
 export type LayerKind = 'text' | 'image' | 'shape' | 'drawing' | 'panel' | '3d';
 
@@ -13,6 +13,29 @@ export type ShapeKind =
   | 'cube'
   | 'sphere'
   | 'cylinder';
+
+export type BrushStyle =
+  | 'ink'
+  | 'paint'
+  | 'bold'
+  | 'dust'
+  | 'airbrush'
+  | 'marker'
+  | 'dashed';
+
+export interface DrawingNode {
+  x: number;
+  y: number;
+  mode?: 'smooth' | 'spike';
+}
+
+export interface LayerSafeBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  fontSize?: number;
+}
 
 export type BlendMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'darken' | 'lighten';
 
@@ -47,6 +70,8 @@ export interface Layer {
   locked?: boolean;
   visible?: boolean;
   groupId?: string;
+  allowOutOfBounds?: boolean;
+  lastSafeBounds?: LayerSafeBounds;
   // Text properties
   text?: string;
   fontFamily?: string;
@@ -69,8 +94,27 @@ export interface Layer {
   stroke?: string;
   strokeWidth?: number;
   path?: string;
+  nodes?: DrawingNode[];
+  brushStyle?: BrushStyle;
   [property: string]: unknown;
 }
+
+export type StoryBibleCategory =
+  | 'characters'
+  | 'locations'
+  | 'props'
+  | 'extras'
+  | 'events'
+  | 'themes';
+
+export interface StoryBibleEntry {
+  id: string;
+  category: StoryBibleCategory;
+  name: string;
+  synopsis: string;
+}
+
+export type StoryBible = Record<StoryBibleCategory, StoryBibleEntry[]>;
 
 export interface PageSize {
   width: number;
@@ -99,6 +143,9 @@ export interface BookDocument {
   pageSize: PageSize;
   pages: BookPage[];
   meta: BookMetadata;
+  storyBible?: StoryBible;
+  linkedFileName?: string;
+  linkedFolderLabel?: string;
   [property: string]: unknown;
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   AlignCenter,
   AlignCenterHorizontal,
@@ -25,7 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AlignMode } from '../core/geometry';
-import type { BlendMode, BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
+import type { BlendMode, BookDocument, BookPage, BrushStyle, Layer, UploadedFont } from '../core/model';
 import {
   applyStyleToRange,
   clearStyleInRange,
@@ -36,12 +36,17 @@ import {
   stripSpanProp,
   TEXT_COLOR_SWATCHES,
 } from '../core/richText';
+import { BRUSH_STYLE_OPTIONS } from '../core/shapes';
 import {
   BACKGROUND_SWATCHES,
   FONT_CATEGORIES,
   FONT_OPTIONS,
   PAGE_SIZE_PRESETS,
 } from '../core/templates';
+import { ColorControl } from './ColorControl';
+import { PrecisionHoldSlider } from './PrecisionHoldSlider';
+
+export type EyedropperTarget = 'page-bg' | 'text' | 'layer-fill' | 'layer-stroke' | null;
 
 interface RightInspectorProps {
   mobileOpen: boolean;
@@ -51,6 +56,8 @@ interface RightInspectorProps {
   page: BookPage;
   selectedLayer: Layer | null;
   uploadedFonts: UploadedFont[];
+  eyedropperTarget?: EyedropperTarget;
+  onToggleEyedropper?: (target: Exclude<EyedropperTarget, null>) => void;
   onUpdatePage: (patch: Partial<BookPage>) => void;
   onUpdatePageSize: (width: number, height: number) => void;
   onUpdateLayer: (id: string, patch: Partial<Layer>, recordUndo?: boolean) => void;
@@ -67,7 +74,7 @@ interface RightInspectorProps {
 
 const BLEND_MODES: BlendMode[] = ['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten'];
 
-export function RightInspector({
+export const RightInspector = memo(function RightInspector({
   mobileOpen,
   compactLandscape = false,
   onCloseMobile,
@@ -75,6 +82,8 @@ export function RightInspector({
   page,
   selectedLayer,
   uploadedFonts,
+  eyedropperTarget = null,
+  onToggleEyedropper,
   onUpdatePage,
   onUpdatePageSize,
   onUpdateLayer,
@@ -133,7 +142,9 @@ export function RightInspector({
         <div
           aria-hidden="true"
           onClick={onCloseMobile}
-          className="fixed inset-0 z-40 bg-black/20 lg:hidden"
+          className={`fixed inset-x-0 top-0 z-40 bg-black/20 lg:hidden ${
+            compactLandscape ? 'bottom-12' : 'bottom-14'
+          }`}
         />
       )}
 
@@ -190,7 +201,7 @@ export function RightInspector({
                     Dimensions
                   </span>
                   <select
-                    value={`${book.pageSize.width}x${book.pageSize.height}`}
+                    value={`${book.pageSize?.width || 8.5}x${book.pageSize?.height || 11}`}
                     onChange={(e) => {
                       const preset = PAGE_SIZE_PRESETS.find(
                         (p) => `${p.size.width}x${p.size.height}` === e.target.value,
@@ -208,43 +219,22 @@ export function RightInspector({
                 </label>
               </div>
 
-              <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-4 space-y-2.5">
-                <span className="text-[11px] font-medium text-neutral-500 dark:text-neutral-400">
-                  Page background
-                </span>
-                <div className="flex flex-wrap gap-2">
-                  {BACKGROUND_SWATCHES.map((swatch) => (
-                    <button
-                      key={swatch}
-                      type="button"
-                      aria-label={`Set background ${swatch}`}
-                      onClick={() => onUpdatePage({ background: swatch })}
-                      style={{ background: swatch }}
-                      className={`h-7 w-7 rounded-md border transition-transform hover:scale-105 ${
-                        page.background.toLowerCase() === swatch.toLowerCase()
-                          ? 'border-[#d9a45b] ring-2 ring-[#d9a45b]/40'
-                          : 'border-neutral-300 dark:border-white/20'
-                      }`}
-                    />
-                  ))}
-                  <label
-                    aria-label="Custom background color"
-                    className="relative h-7 w-7 cursor-pointer overflow-hidden rounded-md border border-neutral-300 dark:border-white/20"
-                  >
-                    <input
-                      type="color"
-                      value={page.background.startsWith('#') ? page.background : '#fffdf8'}
-                      onChange={(e) => onUpdatePage({ background: e.target.value })}
-                      className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                    />
-                    <span
-                      style={{ background: page.background }}
-                      className="flex h-full w-full items-center justify-center text-[10px] font-bold mix-blend-difference text-white"
-                    >
-                      +
-                    </span>
-                  </label>
-                </div>
+              <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-4">
+                <ColorControl
+                  label="Page background"
+                  value={page.background || '#fffdf8'}
+                  swatches={BACKGROUND_SWATCHES}
+                  eyedropperActive={eyedropperTarget === 'page-bg'}
+                  onToggleEyedropper={
+                    onToggleEyedropper
+                      ? () => {
+                          onToggleEyedropper('page-bg');
+                          onCloseMobile();
+                        }
+                      : undefined
+                  }
+                  onChange={(c) => onUpdatePage({ background: c })}
+                />
               </div>
 
               <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-4 space-y-2">
@@ -595,40 +585,23 @@ export function RightInspector({
                       </div>
                     )}
 
-                    {/* Whole / selected text color picker + swatches */}
+                    {/* Whole / selected text color picker + swatches + Eyedropper */}
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2 text-[11px] text-neutral-600 dark:text-neutral-300">
-                        <span>{selActive ? 'Selected color' : 'Text color'}</span>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="color"
-                            aria-label={selActive ? 'Selected text color' : 'Whole text color'}
-                            value={activeColor}
-                            onChange={(e) => applyColor(e.target.value, false)}
-                            className="h-6 w-8 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
-                          />
-                          <span className="font-mono text-[10px] tabular-nums text-neutral-500">
-                            {activeColor}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {TEXT_COLOR_SWATCHES.map((swatch) => (
-                          <button
-                            key={swatch}
-                            type="button"
-                            aria-label={`Set ${selActive ? 'selected' : 'whole'} text color ${swatch}`}
-                            onMouseDown={(e) => e.preventDefault()}
-                            onClick={() => applyColor(swatch, false)}
-                            style={{ backgroundColor: swatch }}
-                            className={`h-5 w-5 rounded-full border transition-transform hover:scale-110 ${
-                              activeColor.toLowerCase() === swatch.toLowerCase()
-                                ? 'border-[#d9a45b] ring-2 ring-[#d9a45b]/50'
-                                : 'border-neutral-300 dark:border-white/25'
-                            }`}
-                          />
-                        ))}
-                      </div>
+                      <ColorControl
+                        label={selActive ? 'Selected text color' : 'Text color'}
+                        value={activeColor}
+                        swatches={TEXT_COLOR_SWATCHES}
+                        eyedropperActive={eyedropperTarget === 'text'}
+                        onToggleEyedropper={
+                          onToggleEyedropper
+                            ? () => {
+                                onToggleEyedropper('text');
+                                onCloseMobile();
+                              }
+                            : undefined
+                        }
+                        onChange={(hex) => applyColor(hex, false)}
+                      />
                       {(selActive || hasAnySpans) && (
                         <div className="flex items-center gap-1.5 pt-0.5">
                           {selActive && (
@@ -893,81 +866,119 @@ export function RightInspector({
                   Appearance
                 </h3>
 
-                {selectedLayer.type !== 'image' && (
-                  <label className="flex items-center justify-between gap-2 text-xs text-neutral-700 dark:text-neutral-300">
-                    <span>{selectedLayer.type === 'drawing' ? 'Stroke color' : 'Color / fill'}</span>
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="color"
-                        value={
-                          selectedLayer.fill?.startsWith('#') ? selectedLayer.fill : '#d9a45b'
-                        }
-                        onChange={(e) => onUpdateLayer(selectedLayer.id, { fill: e.target.value })}
-                        className="h-6 w-8 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
-                      />
-                      <span className="font-mono text-[11px] tabular-nums text-neutral-500">
-                        {selectedLayer.fill || '#d9a45b'}
-                      </span>
-                    </div>
-                  </label>
+                {selectedLayer.type !== 'image' && selectedLayer.type !== 'text' && (
+                  <>
+                    <ColorControl
+                      label={selectedLayer.type === 'drawing' ? 'Brush color' : 'Fill color'}
+                      value={selectedLayer.fill || '#d9a45b'}
+                      allowNone={selectedLayer.type !== 'drawing'}
+                      eyedropperActive={eyedropperTarget === 'layer-fill'}
+                      onToggleEyedropper={
+                        onToggleEyedropper
+                          ? () => {
+                              onToggleEyedropper('layer-fill');
+                              onCloseMobile();
+                            }
+                          : undefined
+                      }
+                      onChange={(c) => onUpdateLayer(selectedLayer.id, { fill: c }, true)}
+                    />
+
+                    <ColorControl
+                      label={selectedLayer.type === 'drawing' ? 'Outline color' : 'Stroke color'}
+                      value={selectedLayer.stroke || 'none'}
+                      allowNone
+                      eyedropperActive={eyedropperTarget === 'layer-stroke'}
+                      onToggleEyedropper={
+                        onToggleEyedropper
+                          ? () => {
+                              onToggleEyedropper('layer-stroke');
+                              onCloseMobile();
+                            }
+                          : undefined
+                      }
+                      onChange={(c) =>
+                        onUpdateLayer(
+                          selectedLayer.id,
+                          {
+                            stroke: c,
+                            strokeWidth:
+                              c !== 'none' && !(selectedLayer.strokeWidth && selectedLayer.strokeWidth > 0)
+                                ? 2
+                                : selectedLayer.strokeWidth,
+                          },
+                          true,
+                        )
+                      }
+                    />
+
+                    <PrecisionHoldSlider
+                      label={selectedLayer.type === 'drawing' ? 'Brush size' : 'Stroke width'}
+                      ariaLabel={selectedLayer.type === 'drawing' ? 'Brush size' : 'Stroke width'}
+                      min={selectedLayer.type === 'drawing' ? 1 : 0}
+                      max={20}
+                      unit="px"
+                      value={selectedLayer.strokeWidth ?? (selectedLayer.type === 'drawing' ? 3 : 0)}
+                      onChange={(val) => onUpdateLayer(selectedLayer.id, { strokeWidth: val })}
+                    />
+                  </>
                 )}
 
                 {selectedLayer.type === 'drawing' && (
-                  <label className="block space-y-1">
-                    <div className="flex justify-between text-[10px] text-neutral-500">
-                      <span>Brush width</span>
-                      <span className="font-mono tabular-nums">
-                        {selectedLayer.strokeWidth ?? 3}px
-                      </span>
+                  <div className="space-y-1.5">
+                    <span className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
+                      Brush style
+                    </span>
+                    <div className="grid grid-cols-4 gap-1">
+                      {BRUSH_STYLE_OPTIONS.map((opt) => {
+                        const active = (selectedLayer.brushStyle || 'ink') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            title={opt.desc}
+                            onClick={() =>
+                              onUpdateLayer(
+                                selectedLayer.id,
+                                { brushStyle: opt.id as BrushStyle },
+                                true,
+                              )
+                            }
+                            className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                              active
+                                ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
+                                : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
                     </div>
-                    <input
-                      type="range"
-                      min={1}
-                      max={18}
-                      value={selectedLayer.strokeWidth ?? 3}
-                      onChange={(e) =>
-                        onUpdateLayer(selectedLayer.id, { strokeWidth: Number(e.target.value) })
-                      }
-                      className="studio-slider w-full"
-                    />
-                  </label>
+                  </div>
                 )}
 
-                <label className="block space-y-1">
-                  <div className="flex justify-between text-[10px] text-neutral-500">
-                    <span>Opacity</span>
-                    <span className="font-mono tabular-nums">
-                      {Math.round((selectedLayer.opacity ?? 1) * 100)}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={5}
-                    max={100}
-                    value={Math.round((selectedLayer.opacity ?? 1) * 100)}
-                    onChange={(e) =>
-                      onUpdateLayer(selectedLayer.id, { opacity: Number(e.target.value) / 100 })
-                    }
-                    className="studio-slider w-full"
-                  />
-                </label>
+                <PrecisionHoldSlider
+                  label="Opacity"
+                  ariaLabel="Layer opacity"
+                  min={5}
+                  max={100}
+                  unit="%"
+                  value={Math.round((selectedLayer.opacity ?? 1) * 100)}
+                  onChange={(pct) => onUpdateLayer(selectedLayer.id, { opacity: pct / 100 })}
+                />
 
-                <label className="block space-y-1">
-                  <div className="flex justify-between text-[10px] text-neutral-500">
-                    <span>Blur</span>
-                    <span className="font-mono tabular-nums">{selectedLayer.blur ?? 0}px</span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={20}
-                    value={selectedLayer.blur ?? 0}
-                    onChange={(e) =>
-                      onUpdateLayer(selectedLayer.id, { blur: Number(e.target.value) })
-                    }
-                    className="studio-slider w-full"
-                  />
-                </label>
+                <PrecisionHoldSlider
+                  label="Blur"
+                  ariaLabel="Layer blur"
+                  min={0}
+                  max={100}
+                  unit="%"
+                  value={Math.round(((selectedLayer.blur ?? 0) / 20) * 100)}
+                  onChange={(pct) =>
+                    onUpdateLayer(selectedLayer.id, { blur: Math.round((pct / 100) * 20 * 10) / 10 })
+                  }
+                />
 
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] text-neutral-600 dark:text-neutral-300">
@@ -1015,4 +1026,4 @@ export function RightInspector({
       </aside>
     </>
   );
-}
+});

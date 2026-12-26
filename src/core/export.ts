@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
-import { createId, type BookDocument, type BookPage, type Layer } from './model';
+import { createId, type BookDocument, type BookPage, type Layer, type UploadedFont } from './model';
+import { buildCompressedProjectBlob } from './mediaStore';
 import { isNativePlatform, saveExportBlob, type NativeSaveResult } from './nativeBridge';
 import {
   buildPdfFromJpegs,
@@ -12,8 +13,8 @@ import {
   type PdfVectorPage,
 } from './pdf';
 import { computeObjectFitRect, computeScaledBlur } from './renderStyle';
-import { buildStyledSegments } from './richText';
-import { buildShapeInnerSvg } from './shapes';
+import { buildStyledSegments, type StyledSegment } from './richText';
+import { buildDrawingInnerSvg, buildShapeInnerSvg } from './shapes';
 
 export type ImageExportFormat = 'png' | 'jpeg' | 'webp' | 'svg';
 export type PdfExportMode = 'vector' | 'flattened';
@@ -44,6 +45,16 @@ export async function downloadProjectJson(
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const save = await saveExportBlob(filename, blob, 'application/json');
   return { filename, save };
+}
+
+/** Export a lossless DEFLATE-compressed & media-deduplicated StoryForge archive (.storyforge.sfz). */
+export async function exportBookAsSfz(
+  book: BookDocument,
+): Promise<{ filename: string; save: NativeSaveResult; assetCount: number; savedBytes: number }> {
+  const { blob, uniqueAssets } = await buildCompressedProjectBlob(book);
+  const filename = `${safeSlug(book.title)}.storyforge.sfz`;
+  const save = await saveExportBlob(filename, blob, 'application/zip');
+  return { filename, save, assetCount: uniqueAssets, savedBytes: blob.size };
 }
 
 export function normalizeImageExtension(rawSubtype: string): { ext: string; mime: string } {
@@ -134,8 +145,8 @@ export function buildEpubPageXhtml(
   book: BookDocument,
   imageSrcMap: Record<string, string>,
 ): string {
-  const pageW = Math.max(1, book.pageSize.width || 8.5);
-  const pageH = Math.max(1, book.pageSize.height || 11);
+  const pageW = Math.max(1, book.pageSize?.width || 8.5);
+  const pageH = Math.max(1, book.pageSize?.height || 11);
   const layerHtml: string[] = [];
 
   for (const layer of page.layers) {
@@ -186,10 +197,8 @@ export function buildEpubPageXhtml(
           `<div data-layer-type="drawing" style="${basePos}"><img src="${escapeXml(src)}" alt="${alt}"${role} style="display:block;width:100%;height:100%;object-fit:fill;"/></div>`,
         );
       } else {
-        const stroke = escapeXml(layer.fill || '#20232a');
-        const strokeW = layer.strokeWidth || 3;
         layerHtml.push(
-          `<div data-layer-type="drawing" style="${basePos}"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="display:block;width:100%;height:100%;"><path d="${escapeXml(layer.path)}" fill="none" stroke="${stroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"/></svg></div>`,
+          `<div data-layer-type="drawing" style="${basePos}"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="display:block;width:100%;height:100%;">${buildDrawingInnerSvg(layer)}</svg></div>`,
         );
       }
     } else if (layer.type === 'panel') {
@@ -207,7 +216,7 @@ export function buildEpubPageXhtml(
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${escapeXml(book.meta.language || 'en')}">
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="${escapeXml(book.meta?.language || 'en')}">
 <head>
   <meta charset="utf-8"/>
   <title>${escapeXml(page.name || 'Page')}</title>
@@ -250,6 +259,7 @@ export async function exportBookAsEpub(
   const manifest: string[] = [];
   const spine: string[] = [];
   const navItems: string[] = [];
+  const dedupeRasterMap = new Map<string, string>();
   let imageCount = 0;
 
   for (let i = 0; i < book.pages.length; i++) {
@@ -259,31 +269,36 @@ export async function exportBookAsEpub(
     for (const layer of page.layers) {
       if (layer.visible === false) continue;
       if (layer.type === 'image' && layer.src) {
+        const existingHref = dedupeRasterMap.get(layer.src);
+        if (existingHref) {
+          imageSrcMap[layer.id] = existingHref;
+          continue;
+        }
         const resolved = await resolveImageBinary(layer.src);
         if (resolved) {
-          const fname = `img_${i + 1}_${imageCount + 1}.${resolved.ext}`;
-          imgFolder.file(fname, resolved.data);
+          const fname = `img_${imageCount + 1}.${resolved.ext}`;
+          const href = `images/${fname}`;
+          imgFolder.file(fname, resolved.data, { compression: 'DEFLATE', compressionOptions: { level: 9 } });
           manifest.push(
-            `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="${resolved.mime}"/>`,
+            `<item id="img_${imageCount + 1}" href="${href}" media-type="${resolved.mime}"/>`,
           );
-          imageSrcMap[layer.id] = `images/${fname}`;
+          dedupeRasterMap.set(layer.src, href);
+          imageSrcMap[layer.id] = href;
           imageCount++;
         }
       } else if (layer.type === 'shape' || layer.type === '3d') {
         const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">${buildShapeInnerSvg(layer)}</svg>`;
         const fname = `vector_${i + 1}_${imageCount + 1}.svg`;
-        imgFolder.file(fname, new TextEncoder().encode(svgMarkup));
+        imgFolder.file(fname, new TextEncoder().encode(svgMarkup), { compression: 'DEFLATE', compressionOptions: { level: 9 } });
         manifest.push(
           `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="image/svg+xml"/>`,
         );
         imageSrcMap[layer.id] = `images/${fname}`;
         imageCount++;
       } else if (layer.type === 'drawing' && layer.path) {
-        const stroke = escapeXml(layer.fill || '#20232a');
-        const strokeW = layer.strokeWidth || 3;
-        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${escapeXml(layer.path)}" fill="none" stroke="${stroke}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        const svgMarkup = `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">${buildDrawingInnerSvg(layer)}</svg>`;
         const fname = `drawing_${i + 1}_${imageCount + 1}.svg`;
-        imgFolder.file(fname, new TextEncoder().encode(svgMarkup));
+        imgFolder.file(fname, new TextEncoder().encode(svgMarkup), { compression: 'DEFLATE', compressionOptions: { level: 9 } });
         manifest.push(
           `<item id="img_${imageCount + 1}" href="images/${fname}" media-type="image/svg+xml"/>`,
         );
@@ -294,7 +309,7 @@ export async function exportBookAsEpub(
 
     const pageFile = `page_${i + 1}.xhtml`;
     const xhtml = buildEpubPageXhtml(page, book, imageSrcMap);
-    oebps.file(pageFile, xhtml);
+    oebps.file(pageFile, xhtml, { compression: 'DEFLATE', compressionOptions: { level: 9 } });
     manifest.push(`<item id="page_${i + 1}" href="${pageFile}" media-type="application/xhtml+xml"/>`);
     spine.push(`<itemref idref="page_${i + 1}"/>`);
     navItems.push(`<li><a href="${pageFile}">${escapeXml(page.name || `Page ${i + 1}`)}</a></li>`);
@@ -312,6 +327,7 @@ export async function exportBookAsEpub(
   </nav>
 </body>
 </html>`,
+    { compression: 'DEFLATE', compressionOptions: { level: 9 } },
   );
   manifest.push('<item id="nav" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/>');
 
@@ -322,18 +338,24 @@ export async function exportBookAsEpub(
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
     <dc:identifier id="uid">urn:uuid:${createId()}-${createId()}</dc:identifier>
     <dc:title>${escapeXml(book.title || 'Untitled Book')}</dc:title>
-    <dc:language>${escapeXml(book.meta.language || 'en')}</dc:language>
-    ${book.meta.author ? `<dc:creator>${escapeXml(book.meta.author)}</dc:creator>` : ''}
-    ${book.meta.description ? `<dc:description>${escapeXml(book.meta.description)}</dc:description>` : ''}
-    ${book.meta.rights ? `<dc:rights>${escapeXml(book.meta.rights)}</dc:rights>` : ''}
+    <dc:language>${escapeXml(book.meta?.language || 'en')}</dc:language>
+    ${book.meta?.author ? `<dc:creator>${escapeXml(book.meta.author)}</dc:creator>` : ''}
+    ${book.meta?.description ? `<dc:description>${escapeXml(book.meta.description)}</dc:description>` : ''}
+    ${book.meta?.rights ? `<dc:rights>${escapeXml(book.meta.rights)}</dc:rights>` : ''}
     <meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}</meta>
   </metadata>
   <manifest>${manifest.join('\n    ')}</manifest>
   <spine>${spine.join('\n    ')}</spine>
 </package>`,
+    { compression: 'DEFLATE', compressionOptions: { level: 9 } },
   );
 
-  const blob = await zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    mimeType: 'application/epub+zip',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 9 },
+  });
   const filename = `${safeSlug(book.title)}.epub`;
   const save = await saveExportBlob(filename, blob, 'application/epub+zip');
   return { filename, imageCount, save };
@@ -625,7 +647,7 @@ async function renderPageToCanvas(
   book: BookDocument,
   width: number,
 ): Promise<HTMLCanvasElement> {
-  const aspect = (book.pageSize.height || 11) / (book.pageSize.width || 8.5);
+  const aspect = (book.pageSize?.height || 11) / (book.pageSize?.width || 8.5);
   const height = Math.max(1, Math.round(width * aspect));
   const scaleFactor = width / 620;
 
@@ -721,7 +743,7 @@ async function renderPageToCanvas(
         ctx.stroke();
       }
     } else if (layer.type === 'drawing' && layer.path) {
-      const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${layer.path}" fill="none" stroke="${layer.fill || '#20232a'}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+      const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none">${buildDrawingInnerSvg(layer)}</svg>`;
       try {
         const img = await loadImage(svgToDataUrl(svgMarkup), 3000);
         ctx.drawImage(img, px, py, pw, ph);
@@ -753,13 +775,125 @@ function buildSvgLayerTransform(layer: Layer, px: number, py: number, pw: number
   return ops.length > 0 ? ` transform="${ops.join(' ')}"` : '';
 }
 
-/** Build a clean, scalable vector SVG document representing a single page. */
-export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
-  const width = Math.round((book.pageSize.width || 8.5) * 72);
-  const height = Math.round((book.pageSize.height || 11) * 72);
+/** Estimate and word-wrap styled text segments inside a target SVG pixel width `maxWidth`. */
+export function wrapSvgStyledLines(
+  segments: StyledSegment[],
+  maxWidth: number,
+  fontSize: number,
+  letterSpacing = 0,
+): StyledSegment[][] {
+  const safeMaxW = Math.max(fontSize * 1.5, maxWidth);
+  const measureWidth = (text: string, bold: boolean): number => {
+    let w = 0;
+    const boldMult = bold ? 1.055 : 1;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      const base =
+        ch === ' ' || ch === '\t'
+          ? 0.28
+          : /[ilIjtfr.,:;!|']/.test(ch)
+            ? 0.32
+            : /[mwMWQGHO@]/.test(ch)
+              ? 0.78
+              : 0.54;
+      w += fontSize * base * boldMult + letterSpacing;
+    }
+    return w;
+  };
+
+  interface Token {
+    seg: StyledSegment;
+    width: number;
+    isNewline: boolean;
+    isSpace: boolean;
+  }
+
+  const tokens: Token[] = [];
+  for (const seg of segments) {
+    const parts = seg.text.split(/(\n|[ \t]+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part === '\n') {
+        tokens.push({ seg: { ...seg, text: '' }, width: 0, isNewline: true, isSpace: false });
+        continue;
+      }
+      const isSpace = /^[ \t]+$/.test(part);
+      tokens.push({
+        seg: { ...seg, text: part },
+        width: measureWidth(part, seg.bold),
+        isNewline: false,
+        isSpace,
+      });
+    }
+  }
+
+  const lines: StyledSegment[][] = [[]];
+  let lineWidth = 0;
+
+  const pushSeg = (target: StyledSegment[], seg: StyledSegment) => {
+    const last = target[target.length - 1];
+    if (
+      last &&
+      last.fill === seg.fill &&
+      last.bold === seg.bold &&
+      last.italic === seg.italic &&
+      last.underline === seg.underline &&
+      last.fontFamily === seg.fontFamily
+    ) {
+      last.text += seg.text;
+    } else {
+      target.push({ ...seg });
+    }
+  };
+
+  for (const tok of tokens) {
+    if (tok.isNewline) {
+      lines.push([]);
+      lineWidth = 0;
+      continue;
+    }
+    const curLine = lines[lines.length - 1];
+    if (tok.isSpace && curLine.length === 0) continue;
+    if (!tok.isSpace && curLine.length > 0 && lineWidth + tok.width > safeMaxW) {
+      while (curLine.length > 0 && /^[ \t]+$/.test(curLine[curLine.length - 1].text)) {
+        curLine.pop();
+      }
+      lines.push([{ ...tok.seg }]);
+      lineWidth = tok.width;
+    } else {
+      pushSeg(curLine, tok.seg);
+      lineWidth += tok.width;
+    }
+  }
+  return lines;
+}
+
+export interface BuildSvgOptions {
+  uploadedFonts?: UploadedFont[];
+  resolvedImages?: Record<string, string>;
+}
+
+/** Build a clean, scalable vector SVG document representing a single page (with word-wrapping, filters, embedded fonts & brushes). */
+export function buildPageSvgMarkup(
+  page: BookPage,
+  book: BookDocument,
+  options: BuildSvgOptions = {},
+): string {
+  const width = Math.round((book.pageSize?.width || 8.5) * 72);
+  const height = Math.round((book.pageSize?.height || 11) * 72);
   const scaleFactor = width / 620;
   const defs: string[] = [];
   const body: string[] = [];
+
+  if (options.uploadedFonts && options.uploadedFonts.length > 0) {
+    const fontCss = options.uploadedFonts
+      .map(
+        (f) =>
+          `@font-face{font-family:'${f.family.replace(/'/g, '')}';src:url('${f.dataUrl}');}`,
+      )
+      .join('\n');
+    defs.push(`<style type="text/css"><![CDATA[${fontCss}]]></style>`);
+  }
 
   body.push(`<rect x="0" y="0" width="${width}" height="${height}" fill="${escapeXml(page.background || '#fffdf8')}"/>`);
 
@@ -772,10 +906,29 @@ export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
     const opacity = layer.opacity ?? 1;
     const tx = buildSvgLayerTransform(layer, px, py, pw, ph);
     const clipId = `clip_${idx}`;
+    const fxId = `fx_${idx}`;
+    const blurPx = computeScaledBlur(layer.blur, scaleFactor);
+    const hasFilter = blurPx > 0.1 || Boolean(layer.shadow);
+
+    if (hasFilter) {
+      const fxOps: string[] = [];
+      if (blurPx > 0.1) {
+        fxOps.push(`<feGaussianBlur stdDeviation="${(blurPx / 1.4).toFixed(2)}"/>`);
+      }
+      if (layer.shadow) {
+        fxOps.push(
+          `<feDropShadow dx="0" dy="${(6 * scaleFactor).toFixed(1)}" stdDeviation="${(8 * scaleFactor).toFixed(1)}" flood-color="#000000" flood-opacity="0.28"/>`,
+        );
+      }
+      defs.push(`<filter id="${fxId}" x="-20%" y="-20%" width="140%" height="140%">${fxOps.join('')}</filter>`);
+    }
+
+    const filterAttr = hasFilter ? ` filter="url(#${fxId})"` : '';
     const blendStyle = layer.blend && layer.blend !== 'normal' ? ` style="mix-blend-mode:${escapeXml(layer.blend)}"` : '';
-    const openGroup = `<g opacity="${opacity}"${tx}${blendStyle}>`;
+    const openGroup = `<g opacity="${opacity}"${tx}${filterAttr}${blendStyle}>`;
 
     if (layer.type === 'image' && layer.src) {
+      const href = options.resolvedImages?.[layer.id] || layer.src;
       const r = Math.max(0, Math.min(Math.min(pw, ph) / 2, ((layer.radius ?? 0) / 100) * Math.min(pw, ph)));
       let clipAttr = '';
       if (r > 0.1) {
@@ -789,7 +942,7 @@ export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
             ? 'none'
             : 'xMidYMid meet';
       const titleTag = layer.decorative ? '' : `<title>${escapeXml(layer.alt || layer.name || 'Image')}</title>`;
-      body.push(`${openGroup}<image href="${escapeXml(layer.src)}" x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" preserveAspectRatio="${par}"${clipAttr}>${titleTag}</image></g>`);
+      body.push(`${openGroup}<image href="${escapeXml(href)}" x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" preserveAspectRatio="${par}"${clipAttr}>${titleTag}</image></g>`);
     } else if (layer.type === 'shape' || layer.type === '3d') {
       body.push(`${openGroup}<svg x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" viewBox="0 0 100 100" preserveAspectRatio="none">${buildShapeInnerSvg(layer)}</svg></g>`);
     } else if (layer.type === 'panel') {
@@ -798,12 +951,14 @@ export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
         layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
           ? ` stroke="${escapeXml(layer.stroke)}" stroke-width="${((layer.strokeWidth ?? 0) * scaleFactor).toFixed(2)}"`
           : '';
-      body.push(`${openGroup}<rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" rx="${r.toFixed(2)}" ry="${r.toFixed(2)}" fill="${escapeXml(layer.fill || '#e9e1d5')}"${stroke}/></g>`);
+      const fill = layer.fill === 'none' ? 'none' : layer.fill || '#e9e1d5';
+      body.push(`${openGroup}<rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" rx="${r.toFixed(2)}" ry="${r.toFixed(2)}" fill="${escapeXml(fill)}"${stroke}/></g>`);
     } else if (layer.type === 'drawing' && layer.path) {
-      body.push(`${openGroup}<svg x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${escapeXml(layer.path)}" fill="none" stroke="${escapeXml(layer.fill || '#20232a')}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg></g>`);
+      body.push(`${openGroup}<svg x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}" viewBox="0 0 100 100" preserveAspectRatio="none">${buildDrawingInnerSvg(layer)}</svg></g>`);
     } else if (layer.type === 'text') {
       const fontSize = Math.max(2, (layer.fontSize ?? 24) * scaleFactor);
       const lineHeight = fontSize * (layer.lineHeight ?? 1.25);
+      const letterSp = (layer.letterSpacing ?? 0) * scaleFactor;
       const baseFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
       const baseFill = layer.fill || '#1e2028';
       const anchor = layer.align === 'center' ? 'middle' : layer.align === 'right' ? 'end' : 'start';
@@ -817,17 +972,10 @@ export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
         fontFamily: baseFamily,
       });
 
-      // Split segments into explicit lines while preserving per-run styles
-      const lines: Array<typeof segments> = [[]];
-      for (const seg of segments) {
-        const parts = seg.text.split('\n');
-        parts.forEach((part, pIdx) => {
-          if (pIdx > 0) lines.push([]);
-          if (part.length > 0) lines[lines.length - 1].push({ ...seg, text: part });
-        });
-      }
+      const lines = wrapSvgStyledLines(segments, pw, fontSize, letterSp);
 
       defs.push(`<clipPath id="${clipId}"><rect x="${px.toFixed(2)}" y="${py.toFixed(2)}" width="${pw.toFixed(2)}" height="${ph.toFixed(2)}"/></clipPath>`);
+      const lsAttr = letterSp !== 0 ? ` letter-spacing="${letterSp.toFixed(2)}"` : '';
       const textEls = lines
         .map((lineSegs, li) => {
           const y = py + fontSize * 0.88 + li * lineHeight;
@@ -837,7 +985,7 @@ export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
               return `<tspan fill="${escapeXml(seg.fill)}" font-family="${escapeXml(seg.fontFamily)}" font-weight="${seg.bold ? 700 : 400}" font-style="${seg.italic ? 'italic' : 'normal'}"${deco}>${escapeXml(seg.text)}</tspan>`;
             })
             .join('');
-          return `<text x="${anchorX.toFixed(2)}" y="${y.toFixed(2)}" font-size="${fontSize.toFixed(2)}" text-anchor="${anchor}" xml:space="preserve">${tspans}</text>`;
+          return `<text x="${anchorX.toFixed(2)}" y="${y.toFixed(2)}" font-size="${fontSize.toFixed(2)}" text-anchor="${anchor}"${lsAttr} xml:space="preserve">${tspans}</text>`;
         })
         .join('');
       body.push(`${openGroup}<g clip-path="url(#${clipId})">${textEls}</g></g>`);
@@ -848,13 +996,35 @@ export function buildPageSvgMarkup(page: BookPage, book: BookDocument): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${defsBlock}${body.join('')}</svg>`;
 }
 
-/** Export a single page as a true scalable vector SVG file. */
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + chunk)));
+  }
+  return btoa(binary);
+}
+
+/** Export a single page as a true standalone scalable vector SVG file (with images inlined + custom fonts embedded). */
 export async function exportPageAsSvg(
   page: BookPage,
   book: BookDocument,
   pageNumber: number,
+  uploadedFonts?: UploadedFont[],
 ): Promise<{ filename: string; save: NativeSaveResult }> {
-  const svgMarkup = buildPageSvgMarkup(page, book);
+  const resolvedImages: Record<string, string> = {};
+  for (const layer of page.layers) {
+    if (layer.visible === false || layer.type !== 'image' || !layer.src) continue;
+    if (layer.src.startsWith('data:')) {
+      resolvedImages[layer.id] = layer.src;
+      continue;
+    }
+    const bin = await resolveImageBinary(layer.src);
+    if (bin) {
+      resolvedImages[layer.id] = `data:${bin.mime};base64,${uint8ToBase64(bin.data)}`;
+    }
+  }
+  const svgMarkup = buildPageSvgMarkup(page, book, { uploadedFonts, resolvedImages });
   const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
   const filename = `${safeSlug(book.title)}_page_${pageNumber}.svg`;
   const save = await saveExportBlob(filename, blob, 'image/svg+xml');
@@ -867,9 +1037,10 @@ export async function exportPageAsImage(
   book: BookDocument,
   pageNumber: number,
   format: ImageExportFormat,
+  uploadedFonts?: UploadedFont[],
 ): Promise<{ filename: string; save: NativeSaveResult }> {
   if (format === 'svg') {
-    return exportPageAsSvg(page, book, pageNumber);
+    return exportPageAsSvg(page, book, pageNumber, uploadedFonts);
   }
   await waitForFontsSafe();
   const width = isNativePlatform() ? 1020 : 1275;
@@ -948,8 +1119,8 @@ export async function exportBookAsPdf(
   onProgress?: (current: number, total: number) => void,
   mode: PdfExportMode = 'vector',
 ): Promise<{ filename: string; pageCount: number; save: NativeSaveResult }> {
-  const pageWidthPt = (book.pageSize.width || 8.5) * 72;
-  const pageHeightPt = (book.pageSize.height || 11) * 72;
+  const pageWidthPt = (book.pageSize?.width || 8.5) * 72;
+  const pageHeightPt = (book.pageSize?.height || 11) * 72;
   let pdfBytes: Uint8Array;
 
   if (mode === 'vector') {
@@ -971,7 +1142,7 @@ export async function exportBookAsPdf(
     }
     pdfBytes = buildVectorPdf(vectorPages, {
       title: book.title,
-      author: book.meta.author,
+      author: book.meta?.author,
     });
   } else {
     await waitForFontsSafe();
@@ -1015,7 +1186,7 @@ function getSortedTextLayers(page: BookPage): Layer[] {
 export function buildBookAsPlainText(book: BookDocument): string {
   const lines: string[] = [];
   if (book.title) lines.push(book.title);
-  if (book.meta.author) lines.push(`by ${book.meta.author}`);
+  if (book.meta?.author) lines.push(`by ${book.meta.author}`);
   if (lines.length > 0) lines.push('='.repeat(Math.min(48, Math.max(12, (book.title || 'Book').length))));
 
   book.pages.forEach((page, idx) => {
@@ -1049,8 +1220,8 @@ export async function exportBookAsTxt(
 export function buildBookAsMarkdown(book: BookDocument): string {
   const lines: string[] = [];
   lines.push(`# ${book.title || 'Untitled Book'}`);
-  if (book.meta.author) lines.push(`\n*By ${book.meta.author}*`);
-  if (book.meta.description) lines.push(`\n> ${book.meta.description}`);
+  if (book.meta?.author) lines.push(`\n*By ${book.meta.author}*`);
+  if (book.meta?.description) lines.push(`\n> ${book.meta.description}`);
 
   book.pages.forEach((page, idx) => {
     lines.push(`\n---\n\n<!-- Page ${idx + 1}: ${page.name || `Page ${idx + 1}`} -->\n`);
@@ -1080,8 +1251,8 @@ export async function exportBookAsMarkdown(
 
 /** Build a self-contained single-file HTML book with truthful positioned real text, images & vector artwork. */
 export function buildBookAsHtml(book: BookDocument): string {
-  const pageW = Math.max(1, book.pageSize.width || 8.5);
-  const pageH = Math.max(1, book.pageSize.height || 11);
+  const pageW = Math.max(1, book.pageSize?.width || 8.5);
+  const pageH = Math.max(1, book.pageSize?.height || 11);
 
   const pageSections = book.pages
     .map((page, idx) => {
@@ -1107,14 +1278,15 @@ export function buildBookAsHtml(book: BookDocument): string {
             return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="${basePos}">${buildShapeInnerSvg(layer)}</svg>`;
           }
           if (layer.type === 'drawing' && layer.path) {
-            return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="${basePos}"><path d="${escapeXml(layer.path)}" fill="none" stroke="${escapeXml(layer.fill || '#20232a')}" stroke-width="${layer.strokeWidth || 3}" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+            return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none" style="${basePos}">${buildDrawingInnerSvg(layer)}</svg>`;
           }
           if (layer.type === 'panel') {
             const border =
               layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
                 ? `border:${Math.round(layer.strokeWidth ?? 1)}px solid ${escapeXml(layer.stroke)};`
                 : '';
-            return `<div style="${basePos}background:${escapeXml(layer.fill || '#e9e1d5')};${border}border-radius:${layer.radius ?? 0}%;"></div>`;
+            const bg = layer.fill === 'none' ? 'transparent' : layer.fill || '#e9e1d5';
+            return `<div style="${basePos}background:${escapeXml(bg)};${border}border-radius:${layer.radius ?? 0}%;"></div>`;
           }
           return '';
         })
@@ -1124,7 +1296,7 @@ export function buildBookAsHtml(book: BookDocument): string {
     .join('\n    ');
 
   return `<!DOCTYPE html>
-<html lang="${escapeXml(book.meta.language || 'en')}">
+<html lang="${escapeXml(book.meta?.language || 'en')}">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
@@ -1142,7 +1314,7 @@ export function buildBookAsHtml(book: BookDocument): string {
 <body>
   <header>
     <h1>${escapeXml(book.title || 'Untitled Book')}</h1>
-    ${book.meta.author ? `<p>by ${escapeXml(book.meta.author)}</p>` : ''}
+    ${book.meta?.author ? `<p>by ${escapeXml(book.meta.author)}</p>` : ''}
   </header>
   <main>
     ${pageSections}
@@ -1240,7 +1412,7 @@ export function buildBookAsRtf(book: BookDocument): string {
     })
     .join('');
 
-  return `{\\rtf1\\ansi\\deff0\n{\\fonttbl{\\f0\\froman Georgia;}{\\f1\\fswiss Arial;}{\\f2\\fmodern Courier New;}}\n{\\colortbl;${colorTable}}\n{\\info{\\title ${escapeRtfText(book.title || 'Untitled Book')}}{\\author ${escapeRtfText(book.meta.author || '')}}}\n${bodyParts.join('\n')}\n}`;
+  return `{\\rtf1\\ansi\\deff0\n{\\fonttbl{\\f0\\froman Georgia;}{\\f1\\fswiss Arial;}{\\f2\\fmodern Courier New;}}\n{\\colortbl;${colorTable}}\n{\\info{\\title ${escapeRtfText(book.title || 'Untitled Book')}}{\\author ${escapeRtfText(book.meta?.author || '')}}}\n${bodyParts.join('\n')}\n}`;
 }
 
 export async function exportBookAsRtf(
@@ -1252,3 +1424,40 @@ export async function exportBookAsRtf(
   const save = await saveExportBlob(filename, blob, 'application/rtf');
   return { filename, save };
 }
+
+/** Sample rendered hex color at page-relative percentage coordinates `(xPct, yPct)` for the Eyedropper tool. */
+export async function sampleRenderedPageColorAt(
+  page: BookPage,
+  book: BookDocument,
+  xPct: number,
+  yPct: number,
+): Promise<string | null> {
+  const clampedX = Math.max(0, Math.min(99.9, xPct));
+  const clampedY = Math.max(0, Math.min(99.9, yPct));
+  try {
+    const canvas = await renderPageToCanvas(page, book, 420);
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const px = Math.max(0, Math.min(canvas.width - 1, Math.round((clampedX / 100) * canvas.width)));
+      const py = Math.max(0, Math.min(canvas.height - 1, Math.round((clampedY / 100) * canvas.height)));
+      const pixel = ctx.getImageData(px, py, 1, 1).data;
+      canvas.width = 0;
+      canvas.height = 0;
+      const toHex = (n: number) => n.toString(16).padStart(2, '0');
+      return `#${toHex(pixel[0])}${toHex(pixel[1])}${toHex(pixel[2])}`;
+    }
+  } catch {
+    // CORS-tainted canvas fallback: match topmost layer color at (xPct, yPct)
+  }
+
+  for (let i = page.layers.length - 1; i >= 0; i--) {
+    const l = page.layers[i];
+    if (l.visible === false) continue;
+    if (clampedX >= l.x && clampedX <= l.x + l.w && clampedY >= l.y && clampedY <= l.y + l.h) {
+      if (l.fill && l.fill !== 'none' && l.fill.startsWith('#')) return l.fill;
+      if (l.stroke && l.stroke !== 'none' && l.stroke.startsWith('#')) return l.stroke;
+    }
+  }
+  return page.background?.startsWith('#') ? page.background : '#fffdf8';
+}
+

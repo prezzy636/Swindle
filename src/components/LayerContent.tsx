@@ -2,7 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import type { Layer, TextSpan } from '../core/model';
 import { buildStyledSegments, shiftSpansForTextEdit } from '../core/richText';
-import { buildShapeInnerSvg } from '../core/shapes';
+import { buildDrawingInnerSvg, buildShapeInnerSvg } from '../core/shapes';
 
 export interface TextSelectionRange {
   start: number;
@@ -15,6 +15,7 @@ interface LayerContentProps {
   interactive?: boolean;
   isEditingText?: boolean;
   selectionRange?: TextSelectionRange | null;
+  pendingCaretPos?: number | null;
   onTextChange?: (nextText: string, nextSpans: TextSpan[]) => void;
   onSelectionChange?: (range: TextSelectionRange) => void;
   onOverflowCheck?: (info: { scrollHeight: number; clientHeight: number; text: string }) => void;
@@ -195,6 +196,7 @@ interface InlineCanvasEditorProps {
   layer: Layer;
   style: React.CSSProperties;
   selectionRange?: TextSelectionRange | null;
+  pendingCaretPos?: number | null;
   onTextChange: (nextText: string, nextSpans: TextSpan[]) => void;
   onSelectionChange?: (range: TextSelectionRange) => void;
   onOverflowCheck?: (info: { scrollHeight: number; clientHeight: number; text: string }) => void;
@@ -205,6 +207,7 @@ function InlineCanvasEditor({
   layer,
   style,
   selectionRange,
+  pendingCaretPos,
   onTextChange,
   onSelectionChange,
   onOverflowCheck,
@@ -233,7 +236,7 @@ function InlineCanvasEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer.id]);
 
-  // Sync external changes (toolbar formatting spans, undo/redo, or overflow split)
+  // Sync external changes (toolbar formatting spans, Story Bible mention insert, undo/redo, or overflow split)
   useEffect(() => {
     const el = editRef.current;
     if (!el) return;
@@ -251,11 +254,16 @@ function InlineCanvasEditor({
     lastTextRef.current = incomingText;
     lastSpansJsonRef.current = incomingSpansJson;
 
-    if (savedSel) {
-      const maxLen = incomingText.length;
+    const maxLen = incomingText.length;
+    if (typeof pendingCaretPos === 'number' && Number.isFinite(pendingCaretPos)) {
+      const clamped = Math.max(0, Math.min(maxLen, pendingCaretPos));
+      el.focus();
+      setSelectionOffsets(el, clamped, clamped);
+      onSelectionChange?.({ start: clamped, end: clamped });
+    } else if (savedSel) {
       setSelectionOffsets(el, Math.min(savedSel.start, maxLen), Math.min(savedSel.end, maxLen));
     }
-  }, [layer, layer.text, layer.textSpans, layer.fill, layer.bold, layer.italic, layer.underline, layer.fontFamily]);
+  }, [layer, layer.text, layer.textSpans, layer.fill, layer.bold, layer.italic, layer.underline, layer.fontFamily, pendingCaretPos, onSelectionChange]);
 
   // Listen to native selectionchange while editing inside the canvas page
   useEffect(() => {
@@ -378,6 +386,7 @@ export const LayerContent = memo(function LayerContent({
   interactive = false,
   isEditingText = false,
   selectionRange = null,
+  pendingCaretPos = null,
   onTextChange,
   onSelectionChange,
   onOverflowCheck,
@@ -412,6 +421,7 @@ export const LayerContent = memo(function LayerContent({
           layer={layer}
           style={textStyle}
           selectionRange={selectionRange}
+          pendingCaretPos={pendingCaretPos}
           onTextChange={onTextChange}
           onSelectionChange={onSelectionChange}
           onOverflowCheck={onOverflowCheck}
@@ -503,7 +513,7 @@ export const LayerContent = memo(function LayerContent({
     return (
       <div
         style={{
-          background: layer.fill || '#e9e1d5',
+          background: layer.fill === 'none' ? 'transparent' : layer.fill || '#e9e1d5',
           borderRadius: `${layer.radius ?? 0}%`,
           border:
             layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0
@@ -521,17 +531,8 @@ export const LayerContent = memo(function LayerContent({
         viewBox="0 0 100 100"
         preserveAspectRatio="none"
         className="block h-full w-full pointer-events-none overflow-visible"
-      >
-        <path
-          d={layer.path || ''}
-          fill="none"
-          stroke={layer.fill || '#20232a'}
-          strokeWidth={layer.strokeWidth ?? 3}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          vectorEffect="non-scaling-stroke"
-        />
-      </svg>
+        dangerouslySetInnerHTML={{ __html: buildDrawingInnerSvg(layer) }}
+      />
     );
   }
 

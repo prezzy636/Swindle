@@ -15,6 +15,20 @@
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" href="./icons/storyforge.svg" type="image/svg+xml" />
+    <script>
+      (function () {
+        try {
+          if (localStorage.getItem('storyforge-theme-v3') === 'light') {
+            document.documentElement.classList.remove('dark');
+          }
+        } catch (e) {}
+        window.setTimeout(function () {
+          if (window.__STORYFORGE_BOOTED__) return;
+          var el = document.getElementById('sf-boot-fallback');
+          if (el) el.style.display = 'flex';
+        }, 4500);
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -23,7 +37,26 @@
     />
   </head>
   <body class="bg-[#f4f2ee] text-[#17191f] dark:bg-[#0f1116] dark:text-[#f2f0ec] antialiased overflow-hidden">
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="sf-boot-fallback"
+        style="display:none;min-height:100vh;align-items:center;justify-content:center;padding:24px;background:#0f1116;color:#f2f0ec;font-family:system-ui,-apple-system,sans-serif"
+      >
+        <div style="max-width:360px;background:#171b25;border:1px solid rgba(217,164,91,0.45);border-radius:12px;padding:20px;text-align:center">
+          <div style="font-size:16px;font-weight:600;margin-bottom:8px">StoryForge Studio couldn&apos;t finish loading</div>
+          <div style="font-size:12px;opacity:0.8;line-height:1.5;margin-bottom:14px">
+            If your browser or Android WebView cached an older build, tap Reload below.
+          </div>
+          <button
+            type="button"
+            onclick="try{localStorage.removeItem('storyforge-studio-book-v3')}catch(e){}location.reload();"
+            style="background:#d9a45b;color:#111318;border:0;border-radius:8px;padding:10px 16px;font-size:12px;font-weight:600;cursor:pointer"
+          >
+            Reload cleanly
+          </button>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

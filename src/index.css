@@ -41,36 +41,6 @@ html:not(.dark) .studio-dot-grid {
   background-image: radial-gradient(circle, rgba(23, 25, 31, 0.09) 1px, transparent 1px);
 }
 
-/* Custom sleek range sliders */
-input[type="range"].studio-slider {
-  -webkit-appearance: none;
-  appearance: none;
-  height: 4px;
-  border-radius: 999px;
-  background: rgba(148, 154, 168, 0.28);
-  outline: none;
-}
-
-input[type="range"].studio-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 999px;
-  background: #d9a45b;
-  border: 2px solid #0f1116;
-  cursor: pointer;
-  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-html:not(.dark) input[type="range"].studio-slider::-webkit-slider-thumb {
-  border-color: #ffffff;
-}
-
-input[type="range"].studio-slider::-webkit-slider-thumb:hover {
-  transform: scale(1.15);
-}
-
 /* Native in-app printing container (offscreen so images/fonts decode before Print is clicked) */
 #storyforge-print-root {
   position: fixed;

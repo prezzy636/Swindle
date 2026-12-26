@@ -38,7 +38,7 @@ function RenderedPage({
     <div
       style={{
         width: `${width}px`,
-        aspectRatio: `${book.pageSize.width} / ${book.pageSize.height}`,
+        aspectRatio: `${book.pageSize?.width || 8.5} / ${book.pageSize?.height || 11}`,
         background: page.background || '#fffdf8',
       }}
       className="relative shrink-0 overflow-hidden shadow-[0_24px_70px_rgba(0,0,0,0.4)]"
@@ -80,7 +80,7 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
 
   const leftPage = book.pages[index];
   const rightPage = spread && index > 0 ? book.pages[index + 1] : undefined;
-  const aspect = (book.pageSize.width || 8.5) / (book.pageSize.height || 11);
+  const aspect = (book.pageSize?.width || 8.5) / (book.pageSize?.height || 11);
   const step = spread && index > 0 ? 2 : 1;
   const maxIndex = Math.max(0, book.pages.length - 1);
 

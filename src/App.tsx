@@ -1,21 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { FilePlus2, Layers, Plus, SlidersHorizontal } from 'lucide-react';
-import { CanvasStage } from './components/CanvasStage';
+import { memo, useCallback, useDeferredValue, useEffect, useRef, useState } from 'react';
+import {
+  BookMarked,
+  BookOpen,
+  FilePlus2,
+  ImagePlus,
+  Layers,
+  Plus,
+  SlidersHorizontal,
+} from 'lucide-react';
+import { CanvasStage, type BrushSettings } from './components/CanvasStage';
+import { DeviceFileDialog } from './components/DeviceFileDialog';
 import { ExportModal } from './components/ExportModal';
 import { LayerContent } from './components/LayerContent';
 import { LeftSidebar, type LeftTab } from './components/LeftSidebar';
 import { PreviewView } from './components/PreviewView';
-import { RightInspector } from './components/RightInspector';
+import { RightInspector, type EyedropperTarget } from './components/RightInspector';
 import { TemplatesView } from './components/TemplatesView';
 import { TopBar, type WorkspaceMode } from './components/TopBar';
+import { parseImportedBookFile, syncToBoundDeviceFile } from './core/deviceFiles';
 import { exportPageAsImage } from './core/export';
 import {
   alignLayer,
-  bringLayerBackToPage,
   isLayerOutOfView,
+  restoreLayerToSafeBounds,
   type AlignMode,
 } from './core/geometry';
-import { splitTextAtBoundary } from './core/richText';
 import {
   createEmptyHistory,
   pushHistorySnapshot,
@@ -29,17 +38,29 @@ import {
   type BookDocument,
   type BookPage,
   type CustomTemplate,
+  type DrawingNode,
   type Layer,
   type ShapeKind,
   type StarterAsset,
+  type StoryBible,
+  type StoryBibleEntry,
   type UploadedFont,
 } from './core/model';
 import { pickImageViaNative } from './core/nativeBridge';
 import { buildLayerVisualStyle } from './core/renderStyle';
+import { splitTextAtBoundary } from './core/richText';
 import { idbSet, loadWithMigration } from './core/storage';
+import { applyStoryMention, normalizeStoryBible, type StoryMentionMatch } from './core/storyBible';
 import { svgMarkupToDataUrl } from './core/svgSanitize';
-import { createStarterBook } from './core/templates';
-import { isValidBook, validateBook } from './core/validation';
+import { createBlankBook, createStarterBook } from './core/templates';
+import {
+  isValidBook,
+  normalizeBookDocument,
+  normalizeCustomTemplates,
+  normalizeStarterAssets,
+  normalizeUploadedFonts,
+  validateBook,
+} from './core/validation';
 import { computeLayoutProfile, type LayoutPreference } from './core/viewport';
 import { useViewportMetrics } from './hooks/useViewportMetrics';
 
@@ -50,19 +71,29 @@ const LAYOUT_STORAGE_KEY = 'storyforge-layout-pref-v1';
 const CUSTOM_FONTS_STORAGE_KEY = 'storyforge-custom-fonts-v1';
 const UPLOADED_ASSETS_STORAGE_KEY = 'storyforge-uploaded-assets-v1';
 
+function withSafeBoundsSnapshot(layer: Layer): Layer {
+  if (layer.locked || layer.visible === false) return layer;
+  if (!isLayerOutOfView(layer)) {
+    return {
+      ...layer,
+      allowOutOfBounds: false,
+      lastSafeBounds: {
+        x: layer.x,
+        y: layer.y,
+        w: layer.w,
+        h: layer.h,
+        ...(layer.fontSize !== undefined ? { fontSize: layer.fontSize } : {}),
+      },
+    };
+  }
+  return layer;
+}
+
 function loadUploadedFonts(): UploadedFont[] {
   try {
     const raw = localStorage.getItem(CUSTOM_FONTS_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        return parsed.filter(
-          (f): f is UploadedFont =>
-            typeof f?.name === 'string' &&
-            typeof f?.family === 'string' &&
-            typeof f?.dataUrl === 'string',
-        );
-      }
+      return normalizeUploadedFonts(JSON.parse(raw));
     }
   } catch {
     // ignore storage errors
@@ -85,8 +116,8 @@ function loadInitialBook(): BookDocument {
     const raw = localStorage.getItem(BOOK_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      const candidate = parsed?.book || parsed;
-      if (isValidBook(candidate)) return candidate;
+      const normalized = normalizeBookDocument(parsed?.book || parsed);
+      if (normalized) return normalized;
     }
   } catch {
     // ignore storage errors and fall back to starter book
@@ -98,8 +129,7 @@ function loadCustomTemplates(): CustomTemplate[] {
   try {
     const raw = localStorage.getItem(TEMPLATES_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      return normalizeCustomTemplates(JSON.parse(raw));
     }
   } catch {
     // ignore
@@ -142,8 +172,6 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
 }
 
 async function detachFileToBlob(file: File, fallbackMime?: string): Promise<Blob> {
-  // Detaching into an in-memory Blob avoids Android WebView content:// URI revocation
-  // when reading selected gallery/document files inside Capacitor APKs.
   const mime = fallbackMime || file.type || 'application/octet-stream';
   try {
     const buffer = await file.arrayBuffer();
@@ -216,7 +244,6 @@ async function compressImageFile(file: File): Promise<string> {
     }
     return dataUrlFallback ?? (await blobToDataUrl(blob));
   } catch (err) {
-    // If decoding failed but FileReader works, surface a clear error
     if (err instanceof Error && /Could not decode/i.test(err.message)) {
       throw new Error('Could not open this image format. Try PNG, JPEG, or WebP.');
     }
@@ -227,6 +254,68 @@ async function compressImageFile(file: File): Promise<string> {
     }
   }
 }
+
+const PrintPageItem = memo(function PrintPageItem({
+  page,
+  widthIn,
+  heightIn,
+  scale,
+}: {
+  page: BookPage;
+  widthIn: number;
+  heightIn: number;
+  scale: number;
+}) {
+  return (
+    <section
+      className="storyforge-print-page"
+      style={{
+        width: `${widthIn}in`,
+        height: `${heightIn}in`,
+        background: page.background || '#fffdf8',
+      }}
+    >
+      {page.layers.map((l) => {
+        if (l.visible === false) return null;
+        return (
+          <div
+            key={l.id}
+            style={{
+              position: 'absolute',
+              left: `${l.x}%`,
+              top: `${l.y}%`,
+              width: `${l.w}%`,
+              height: `${l.h}%`,
+              ...buildLayerVisualStyle(l, scale),
+            }}
+            data-print-size={`${widthIn}x${heightIn}`}
+          >
+            <LayerContent layer={l} scale={scale} />
+          </div>
+        );
+      })}
+    </section>
+  );
+});
+
+const PrintRoot = memo(function PrintRoot({ book }: { book: BookDocument }) {
+  const printW = book.pageSize?.width || 8.5;
+  const printH = book.pageSize?.height || 11;
+  const scale = (printW * 96) / 620;
+  return (
+    <div id="storyforge-print-root">
+      {book.pages.map((p) => (
+        <PrintPageItem
+          key={p.id}
+          page={p}
+          widthIn={printW}
+          heightIn={printH}
+          scale={scale}
+        />
+      ))}
+    </div>
+  );
+});
 
 export default function App() {
   const [book, setBook] = useState<BookDocument>(loadInitialBook);
@@ -243,7 +332,18 @@ export default function App() {
   const [gridSnap, setGridSnap] = useState(false);
   const [showStrip, setShowStrip] = useState(true);
   const [drawMode, setDrawMode] = useState(false);
-  const [brush, setBrush] = useState({ color: '#d9a45b', width: 4 });
+  const [brush, setBrush] = useState<BrushSettings>({
+    color: '#d9a45b',
+    width: 4,
+    style: 'ink',
+    eraser: false,
+  });
+  const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
+  const [deviceFileDialog, setDeviceFileDialog] = useState<{
+    mode: 'create-blank' | 'link-existing';
+    blankSeed?: BookDocument;
+  } | null>(null);
+  const [pendingCaretPos, setPendingCaretPos] = useState<number | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [savedLabel, setSavedLabel] = useState('Saved on this device');
@@ -282,6 +382,7 @@ export default function App() {
   const fontInputRef = useRef<HTMLInputElement | null>(null);
   const replaceImageTargetRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const saveResetTimerRef = useRef<number | null>(null);
 
   const page: BookPage = book.pages[pageIndex] || book.pages[0];
   const selectedLayer: Layer | null = page.layers.find((l) => l.id === selectedId) || null;
@@ -290,6 +391,13 @@ export default function App() {
     setToast(message);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (saveResetTimerRef.current) window.clearTimeout(saveResetTimerRef.current);
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
   }, []);
 
   // Sync dark mode class onto <html>
@@ -302,7 +410,7 @@ export default function App() {
     }
   }, [dark]);
 
-  // Re-register saved custom fonts with document.fonts on startup
+  // Re-register saved custom fonts
   useEffect(() => {
     let active = true;
     const registerSaved = async () => {
@@ -333,30 +441,28 @@ export default function App() {
     }
   }, [layoutPreference]);
 
-  // Auto-hide page thumbnail strip when entering compact phone-landscape so the page fills the screen
+  // Auto-hide page thumbnail strip when entering compact phone-landscape
   useEffect(() => {
     if (layoutProfile.isCompactLandscape) {
       setShowStrip(false);
     }
   }, [layoutProfile.isCompactLandscape]);
 
-  // Hydrate heavy state (book with photos, templates, fonts, uploaded library) from IndexedDB
+  // Hydrate heavy state from IndexedDB
   useEffect(() => {
     let cancelled = false;
     const hydrate = async () => {
       try {
-        const storedBook = await loadWithMigration<{ version?: number; book?: BookDocument } | BookDocument>(
-          BOOK_STORAGE_KEY,
-          (val): val is { version?: number; book?: BookDocument } | BookDocument => {
-            if (!val || typeof val !== 'object') return false;
-            const candidate = (val as { book?: unknown }).book ?? val;
-            return isValidBook(candidate);
-          },
-        );
+        const storedBook = await loadWithMigration<
+          { version?: number; book?: BookDocument } | BookDocument
+        >(BOOK_STORAGE_KEY, (val): val is { version?: number; book?: BookDocument } | BookDocument => {
+          return normalizeBookDocument(val) !== null;
+        });
         if (!cancelled && storedBook) {
-          const candidate = ((storedBook as { book?: BookDocument }).book || storedBook) as BookDocument;
-          if (isValidBook(candidate)) {
-            setBook(candidate);
+          const normalized = normalizeBookDocument(storedBook);
+          if (normalized) {
+            setBook(normalized);
+            setPageIndex((cur) => Math.min(cur, Math.max(0, normalized.pages.length - 1)));
           }
         }
 
@@ -364,19 +470,19 @@ export default function App() {
           TEMPLATES_STORAGE_KEY,
           (val): val is CustomTemplate[] => Array.isArray(val),
         );
-        if (!cancelled && storedTemplates) setCustomTemplates(storedTemplates);
+        if (!cancelled && storedTemplates) setCustomTemplates(normalizeCustomTemplates(storedTemplates));
 
         const storedFonts = await loadWithMigration<UploadedFont[]>(
           CUSTOM_FONTS_STORAGE_KEY,
           (val): val is UploadedFont[] => Array.isArray(val),
         );
-        if (!cancelled && storedFonts) setUploadedFonts(storedFonts);
+        if (!cancelled && storedFonts) setUploadedFonts(normalizeUploadedFonts(storedFonts));
 
         const storedAssets = await loadWithMigration<StarterAsset[]>(
           UPLOADED_ASSETS_STORAGE_KEY,
           (val): val is StarterAsset[] => Array.isArray(val),
         );
-        if (!cancelled && storedAssets) setUploadedAssets(storedAssets);
+        if (!cancelled && storedAssets) setUploadedAssets(normalizeStarterAssets(storedAssets));
       } finally {
         if (!cancelled) setHydrated(true);
       }
@@ -387,42 +493,67 @@ export default function App() {
     };
   }, []);
 
-  // Autosave book changes cleanly to IndexedDB (far higher quota than localStorage)
-  // and flush immediately when the phone backgrounds/closes the app.
   const latestBookRef = useRef(book);
   latestBookRef.current = book;
   const hydratedRef = useRef(hydrated);
   hydratedRef.current = hydrated;
 
-  const flushBookSave = useCallback(async (showFeedback = false) => {
-    if (!hydratedRef.current) return;
-    if (showFeedback) setSaveState('saving');
-    const res = await idbSet(BOOK_STORAGE_KEY, { version: 3, book: latestBookRef.current });
-    if (res.ok) {
-      const timeLabel = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-      setSavedLabel(`Saved at ${timeLabel}`);
-      setStorageWarning(null);
-      setSaveState('saved');
+  const flushBookSave = useCallback(
+    async (showFeedback = false) => {
+      if (!hydratedRef.current) return;
       if (showFeedback) {
-        notify(`Saved "${latestBookRef.current.title || 'Book'}" on this device.`);
+        setSaveState('saving');
+        // Snapshot in-bounds safe coordinates across active page on manual save
+        setBook((prev) => ({
+          ...prev,
+          pages: prev.pages.map((p, idx) =>
+            idx === pageIndex
+              ? { ...p, layers: p.layers.map((l) => withSafeBoundsSnapshot(l)) }
+              : p,
+          ),
+        }));
       }
-    } else {
-      setSaveState('error');
-      setSavedLabel('Save failed — export backup');
-      setStorageWarning(
-        'Could not save your latest changes to device storage. Export a JSON backup or PDF right away.',
-      );
-      if (showFeedback) {
-        notify('Save failed — export a JSON backup right away.');
+
+      const currentBook = latestBookRef.current;
+      const res = await idbSet(BOOK_STORAGE_KEY, { version: 3, book: currentBook });
+      if (res.ok) {
+        const syncedFile = await syncToBoundDeviceFile(currentBook);
+        const timeLabel = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        setSavedLabel(
+          syncedFile ? `Saved to ${syncedFile} (${timeLabel})` : `Saved at ${timeLabel}`,
+        );
+        setStorageWarning(null);
+        setSaveState('saved');
+        if (saveResetTimerRef.current) window.clearTimeout(saveResetTimerRef.current);
+        saveResetTimerRef.current = window.setTimeout(() => {
+          setSaveState((cur) => (cur === 'saved' ? 'idle' : cur));
+        }, 2400);
+        if (showFeedback) {
+          notify(
+            syncedFile
+              ? `Saved "${currentBook.title || 'Book'}" & synced ${syncedFile}.`
+              : `Saved "${currentBook.title || 'Book'}" on this device.`,
+          );
+        }
+      } else {
+        setSaveState('error');
+        setSavedLabel('Save failed — export backup');
+        setStorageWarning(
+          'Could not save your latest changes to device storage. Export a compressed .sfz backup or PDF right away.',
+        );
+        if (showFeedback) {
+          notify('Save failed — export a compressed .sfz backup right away.');
+        }
       }
-    }
-  }, [notify]);
+    },
+    [notify, pageIndex],
+  );
 
   useEffect(() => {
     if (!hydrated) return;
     const timer = window.setTimeout(() => {
       void flushBookSave();
-    }, 450);
+    }, 900);
     return () => window.clearTimeout(timer);
   }, [book, hydrated, flushBookSave]);
 
@@ -438,7 +569,6 @@ export default function App() {
     };
   }, [flushBookSave]);
 
-  // Persist uploaded asset library to IndexedDB
   useEffect(() => {
     if (!hydrated) return;
     const timer = window.setTimeout(() => {
@@ -487,7 +617,6 @@ export default function App() {
 
   const handleUpdateLayer = useCallback(
     (id: string, patch: Partial<Layer>, recordUndo = true) => {
-      // Coalesce continuous typing and slider drags into one undo step per field
       const keys = Object.keys(patch).sort().join(',');
       const coalesceKey =
         recordUndo &&
@@ -516,10 +645,25 @@ export default function App() {
         )
           ? `layer:${id}:${keys}`
           : undefined;
+      const geoTouched =
+        'x' in patch ||
+        'y' in patch ||
+        'w' in patch ||
+        'h' in patch ||
+        'fontSize' in patch ||
+        'nodes' in patch;
+
       mutatePage(
         (p) => ({
           ...p,
-          layers: p.layers.map((l) => (l.id === id ? { ...l, ...patch } : l)),
+          layers: p.layers.map((l) => {
+            if (l.id !== id) return l;
+            const merged = { ...l, ...patch };
+            if (geoTouched && patch.allowOutOfBounds === undefined) {
+              return withSafeBoundsSnapshot(merged);
+            }
+            return merged;
+          }),
         }),
         recordUndo,
         coalesceKey,
@@ -530,55 +674,74 @@ export default function App() {
 
   const handleAddLayer = useCallback(
     (layer: Layer) => {
-      mutatePage((p) => ({ ...p, layers: [...p.layers, layer] }), true);
-      setSelectedId(layer.id);
+      const snapshotted = withSafeBoundsSnapshot(layer);
+      mutatePage((p) => ({ ...p, layers: [...p.layers, snapshotted] }), true);
+      setSelectedId(snapshotted.id);
       setDrawMode(false);
     },
     [mutatePage],
   );
 
-  const handleAddText = (variant: 'heading' | 'body') => {
+  const makeTextLayer = (
+    variant: 'heading' | 'body',
+    coords?: { x: number; y: number },
+  ): Layer => {
     const isDarkBg = ['#141c28', '#131d2d', '#1b2333', '#17202c', '#23201e'].includes(
-      page.background.toLowerCase(),
+      (page.background || '#fffdf8').toLowerCase(),
     );
-    const layer: Layer =
-      variant === 'heading'
-        ? {
-            id: createId(),
-            type: 'text',
-            name: `Heading ${page.layers.length + 1}`,
-            x: 12,
-            y: 16,
-            w: 76,
-            h: 12,
-            text: 'Chapter Heading',
-            fontFamily: '"Fraunces", Georgia, serif',
-            fontSize: 38,
-            lineHeight: 1.12,
-            bold: true,
-            align: 'center',
-            fill: isDarkBg ? '#f7f1e6' : '#1d2028',
-            opacity: 1,
-            visible: true,
-          }
-        : {
-            id: createId(),
-            type: 'text',
-            name: `Text ${page.layers.length + 1}`,
-            x: 14,
-            y: 36,
-            w: 72,
-            h: 18,
-            text: 'Double-click to edit your story text right on the page.',
-            fontFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
-            fontSize: 18,
-            lineHeight: 1.55,
-            align: 'left',
-            fill: isDarkBg ? '#ece6da' : '#2a2d34',
-            opacity: 1,
-            visible: true,
-          };
+    if (variant === 'heading') {
+      const w = coords ? 64 : 76;
+      const h = 12;
+      return {
+        id: createId(),
+        type: 'text',
+        name: `Heading ${page.layers.length + 1}`,
+        x: coords ? Math.max(2, Math.min(100 - w, coords.x)) : 12,
+        y: coords ? Math.max(2, Math.min(100 - h, coords.y)) : 16,
+        w,
+        h,
+        text: 'Chapter Heading',
+        fontFamily: '"Fraunces", Georgia, serif',
+        fontSize: 38,
+        lineHeight: 1.12,
+        bold: true,
+        align: coords ? 'left' : 'center',
+        fill: isDarkBg ? '#f7f1e6' : '#1d2028',
+        opacity: 1,
+        visible: true,
+      };
+    }
+    const w = coords ? 64 : 72;
+    const h = 18;
+    return {
+      id: createId(),
+      type: 'text',
+      name: `Text ${page.layers.length + 1}`,
+      x: coords ? Math.max(2, Math.min(100 - w, coords.x)) : 14,
+      y: coords ? Math.max(2, Math.min(100 - h, coords.y)) : 36,
+      w,
+      h,
+      text: 'Double-click to edit your story text right on the page.',
+      fontFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
+      fontSize: 18,
+      lineHeight: 1.55,
+      align: 'left',
+      fill: isDarkBg ? '#ece6da' : '#2a2d34',
+      opacity: 1,
+      visible: true,
+    };
+  };
+
+  const handleAddText = (variant: 'heading' | 'body') => {
+    const layer = makeTextLayer(variant);
     handleAddLayer(layer);
+    setMobileLeftOpen(false);
+  };
+
+  const handleInsertTextAt = (variant: 'heading' | 'body', xPct: number, yPct: number) => {
+    const layer = makeTextLayer(variant, { x: xPct, y: yPct });
+    handleAddLayer(layer);
+    setEditingTextId(layer.id);
     setMobileLeftOpen(false);
   };
 
@@ -645,13 +808,13 @@ export default function App() {
     (id: string) => {
       const target = page.layers.find((l) => l.id === id);
       if (!target) return;
-      const copy: Layer = {
+      const copy = withSafeBoundsSnapshot({
         ...cloneValue(target),
         id: createId(),
         name: `${target.name} copy`,
         x: Math.min(92, target.x + 3),
         y: Math.min(92, target.y + 3),
-      };
+      });
       mutatePage((p) => ({ ...p, layers: [...p.layers, copy] }), true);
       setSelectedId(copy.id);
     },
@@ -678,11 +841,87 @@ export default function App() {
     }, true);
   };
 
+  const handleMoveLayerToIndex = (id: string, toActualIdx: number) => {
+    mutatePage((p) => {
+      const arr = [...p.layers];
+      const fromIdx = arr.findIndex((l) => l.id === id);
+      const clampedTo = Math.max(0, Math.min(arr.length - 1, toActualIdx));
+      if (fromIdx === -1 || fromIdx === clampedTo) return p;
+      const [item] = arr.splice(fromIdx, 1);
+      arr.splice(clampedTo, 0, item);
+      return { ...p, layers: arr };
+    }, true);
+  };
+
+  const handleReorderLayerOrder = (id: string, orderMode: 'front' | 'back' | 'up' | 'down') => {
+    if (orderMode === 'up' || orderMode === 'down') {
+      handleReorderLayer(id, orderMode);
+      return;
+    }
+    handleMoveLayerToIndex(id, orderMode === 'front' ? page.layers.length - 1 : 0);
+  };
+
   const handleAlignLayer = (id: string, align: AlignMode) => {
     const target = page.layers.find((l) => l.id === id);
     if (!target) return;
-    const next = alignLayer(target, align, align === 'left' || align === 'right' || align === 'top' || align === 'bottom' ? 7 : 0);
+    const next = alignLayer(
+      target,
+      align,
+      align === 'left' || align === 'right' || align === 'top' || align === 'bottom' ? 7 : 0,
+    );
     handleUpdateLayer(id, { x: next.x, y: next.y }, true);
+  };
+
+  const handlePickEyedropperColor = (hex: string) => {
+    const target = eyedropperTarget;
+    setEyedropperTarget(null);
+    if (!target) return;
+    if (target === 'page-bg') {
+      mutatePage((p) => ({ ...p, background: hex }), true);
+      notify(`Page background set to ${hex}.`);
+      return;
+    }
+    if (!selectedLayer) return;
+    if (target === 'text' || target === 'layer-fill') {
+      handleUpdateLayer(selectedLayer.id, { fill: hex }, true);
+      notify(`Sampled ${hex}.`);
+    } else if (target === 'layer-stroke') {
+      handleUpdateLayer(
+        selectedLayer.id,
+        {
+          stroke: hex,
+          strokeWidth:
+            selectedLayer.strokeWidth && selectedLayer.strokeWidth > 0
+              ? selectedLayer.strokeWidth
+              : 2,
+        },
+        true,
+      );
+      notify(`Stroke color set to ${hex}.`);
+    }
+  };
+
+  const handleInsertStoryMention = (
+    layerId: string,
+    match: StoryMentionMatch,
+    entry: StoryBibleEntry,
+  ) => {
+    const target = page.layers.find((l) => l.id === layerId && l.type === 'text');
+    if (!target) return;
+    const applied = applyStoryMention(
+      target.text || '',
+      target.textSpans,
+      match.triggerStart,
+      match.triggerEnd,
+      entry.name,
+    );
+    setPendingCaretPos(applied.caretPos);
+    handleUpdateLayer(
+      layerId,
+      { text: applied.nextText, textSpans: applied.nextSpans },
+      true,
+    );
+    window.setTimeout(() => setPendingCaretPos(null), 120);
   };
 
   const handleAddPage = () => {
@@ -717,17 +956,43 @@ export default function App() {
     setSelectedId(null);
   };
 
+  const handleMovePageToIndex = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      if (fromIdx === toIdx) return;
+      pushHistory();
+      setBook((prev) => {
+        const clampedFrom = Math.max(0, Math.min(prev.pages.length - 1, fromIdx));
+        const clampedTo = Math.max(0, Math.min(prev.pages.length - 1, toIdx));
+        if (clampedFrom === clampedTo) return prev;
+        const pages = [...prev.pages];
+        const [moved] = pages.splice(clampedFrom, 1);
+        pages.splice(clampedTo, 0, moved);
+        return { ...prev, pages };
+      });
+      setPageIndex((cur) => {
+        if (cur === fromIdx) return toIdx;
+        if (fromIdx < cur && toIdx >= cur) return cur - 1;
+        if (fromIdx > cur && toIdx <= cur) return cur + 1;
+        return cur;
+      });
+      setSelectedId(null);
+    },
+    [pushHistory],
+  );
+
   const handleMovePage = (idx: number, dir: 'up' | 'down') => {
     const target = dir === 'up' ? idx - 1 : idx + 1;
     if (target < 0 || target >= book.pages.length) return;
-    pushHistory();
-    setBook((prev) => {
-      const pages = [...prev.pages];
-      [pages[idx], pages[target]] = [pages[target], pages[idx]];
-      return { ...prev, pages };
-    });
-    setPageIndex(target);
+    handleMovePageToIndex(idx, target);
   };
+
+  const handleDeleteUploadedAsset = useCallback(
+    (id: string) => {
+      setUploadedAssets((prev) => prev.filter((a) => a.id !== id));
+      notify('Removed upload from library.');
+    },
+    [notify],
+  );
 
   const handleDeletePage = (idx: number) => {
     if (book.pages.length <= 1) return;
@@ -860,14 +1125,34 @@ export default function App() {
       input.value = '';
       return;
     }
+    const lowerName = (file.name || '').toLowerCase();
+    if (/\.(pdf|epub)$/.test(lowerName)) {
+      input.value = '';
+      notify(
+        'PDF and EPUB exports cannot be reopened for editing. Choose a saved .sfz or .json backup.',
+      );
+      return;
+    }
+    if (/\.(svg|png|jpe?g|webp|gif)$/.test(lowerName)) {
+      input.value = '';
+      notify('That is an image file. Use Upload image or Import SVG to add it to your page.');
+      return;
+    }
+    if (/\.(txt|md|rtf|html?)$/.test(lowerName)) {
+      input.value = '';
+      notify('Exported text files cannot be reopened as a project. Choose a .sfz or .json backup.');
+      return;
+    }
     try {
-      const blob = await detachFileToBlob(file, 'application/json');
-      const text = await blob.text();
-      const parsed = JSON.parse(text);
-      const candidate = parsed?.book || parsed;
-      const issues = validateBook(candidate);
+      const rawCandidate = await parseImportedBookFile(file);
+      const issues = validateBook(rawCandidate);
       if (issues.some((i) => i.severity === 'error')) {
         notify(`Invalid project: ${issues[0].message}`);
+        return;
+      }
+      const candidate = normalizeBookDocument(rawCandidate);
+      if (!candidate || !isValidBook(candidate)) {
+        notify('Invalid project format.');
         return;
       }
       pushHistory();
@@ -877,7 +1162,7 @@ export default function App() {
       setMode('studio');
       notify(`Opened "${candidate.title || 'Project'}".`);
     } catch {
-      notify('Could not parse this project backup file.');
+      notify('Could not read this file. Please choose a valid StoryForge .sfz or .json backup.');
     } finally {
       input.value = '';
     }
@@ -949,6 +1234,7 @@ export default function App() {
       }
 
       if (e.key === 'Escape') {
+        setEyedropperTarget(null);
         setDrawMode(false);
         setSelectedId(null);
         setExportOpen(false);
@@ -985,7 +1271,19 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mode, selectedId, editingTextId, page.layers, handleUndo, handleRedo, handleDuplicateLayer, handleDeleteLayer, handleUpdateLayer]);
+  }, [
+    mode,
+    selectedId,
+    editingTextId,
+    page.layers,
+    handleUndo,
+    handleRedo,
+    handleDuplicateLayer,
+    handleDeleteLayer,
+    handleUpdateLayer,
+  ]);
+
+  const deferredBook = useDeferredValue(book);
 
   const hideMobileNav = layoutProfile.isKeyboardOpen || editingTextId !== null;
   const isFocusTextEditing =
@@ -1016,6 +1314,7 @@ export default function App() {
           onModeChange={(nextMode) => {
             setMode(nextMode);
             setDrawMode(false);
+            setEyedropperTarget(null);
             setEditingTextId(null);
           }}
           dark={dark}
@@ -1046,6 +1345,7 @@ export default function App() {
             onAddPanel={handleAddPanel}
             onStartDraw={() => {
               setDrawMode(true);
+              setEyedropperTarget(null);
               setSelectedId(null);
               setMobileLeftOpen(false);
               notify('Drawing mode active — drag across the page to draw.');
@@ -1059,6 +1359,7 @@ export default function App() {
             }}
             onTriggerFontUpload={() => fontInputRef.current?.click()}
             onInsertAsset={handleInsertAsset}
+            onDeleteUploadedAsset={handleDeleteUploadedAsset}
             onSelectLayer={(id) => {
               setSelectedId(id);
               setMobileLeftOpen(false);
@@ -1072,6 +1373,7 @@ export default function App() {
               if (target) handleUpdateLayer(id, { locked: !target.locked });
             }}
             onReorderLayer={handleReorderLayer}
+            onMoveLayerToIndex={handleMoveLayerToIndex}
             onDuplicateLayer={handleDuplicateLayer}
             onDeleteLayer={handleDeleteLayer}
             onSelectPage={(idx) => {
@@ -1081,6 +1383,7 @@ export default function App() {
             onAddPage={handleAddPage}
             onDuplicatePage={handleDuplicatePage}
             onMovePage={handleMovePage}
+            onMovePageToIndex={handleMovePageToIndex}
             onDeletePage={handleDeletePage}
             onUpdateBookMeta={(patch) =>
               setBook((prev) => ({ ...prev, meta: { ...prev.meta, ...patch } }))
@@ -1089,6 +1392,13 @@ export default function App() {
             onUpdatePageSize={(width, height) => {
               pushHistory();
               setBook((prev) => ({ ...prev, pageSize: { width, height, unit: 'in' } }));
+            }}
+            onUpdateStoryBible={(nextBible: StoryBible) => {
+              setBook((prev) => ({ ...prev, storyBible: normalizeStoryBible(nextBible) }));
+            }}
+            onOpenDeviceFileDialog={() => {
+              setMobileLeftOpen(false);
+              setDeviceFileDialog({ mode: 'link-existing' });
             }}
             onJumpToIssue={(idx, lId) => {
               setPageIndex(idx);
@@ -1119,6 +1429,9 @@ export default function App() {
             editingTextId={editingTextId}
             focusTextEditing={isFocusTextEditing}
             uploadedFonts={uploadedFonts}
+            storyBible={book.storyBible}
+            pendingCaretPos={pendingCaretPos}
+            eyedropperTarget={eyedropperTarget}
             canUndo={historyState.past.length > 0}
             canRedo={historyState.future.length > 0}
             onUndo={handleUndo}
@@ -1135,7 +1448,11 @@ export default function App() {
             onToggleGuides={() => setShowGuides((g) => !g)}
             onToggleGridSnap={() => setGridSnap((s) => !s)}
             onToggleStrip={() => setShowStrip((s) => !s)}
-            onExitDrawMode={() => setDrawMode(false)}
+            onExitDrawMode={() => {
+              setDrawMode(false);
+              setBrush((b) => ({ ...b, eraser: false }));
+              setToast((cur) => (cur && cur.startsWith('Drawing mode') ? null : cur));
+            }}
             onBrushChange={setBrush}
             onSelectLayer={setSelectedId}
             onSelectPage={(idx) => {
@@ -1148,7 +1465,7 @@ export default function App() {
             onSavePage={(idx) => {
               const targetPage = book.pages[idx];
               if (!targetPage) return;
-              void exportPageAsImage(targetPage, book, idx + 1, 'png')
+              void exportPageAsImage(targetPage, book, idx + 1, 'png', uploadedFonts)
                 .then((res) => {
                   notify(
                     res.save.mode === 'documents' && res.save.location
@@ -1175,6 +1492,33 @@ export default function App() {
               setMobileLeftOpen(false);
               setMobileRightOpen(true);
             }}
+            onReorderLayerOrder={handleReorderLayerOrder}
+            onApproveOutOfBounds={(id) => {
+              handleUpdateLayer(id, { allowOutOfBounds: true }, true);
+              notify('Layer extended past page — keeping full bleed.');
+            }}
+            onRestoreSafeBounds={(id) => {
+              const target = page.layers.find((l) => l.id === id);
+              if (!target) return;
+              const restored = restoreLayerToSafeBounds(target);
+              handleUpdateLayer(
+                id,
+                {
+                  x: restored.x,
+                  y: restored.y,
+                  w: restored.w,
+                  h: restored.h,
+                  ...(restored.fontSize !== undefined ? { fontSize: restored.fontSize } : {}),
+                  allowOutOfBounds: false,
+                },
+                true,
+              );
+              notify(`Restored "${target.name}" back to its saved position.`);
+            }}
+            onInsertTextAt={handleInsertTextAt}
+            onInsertStoryMention={handleInsertStoryMention}
+            onPickEyedropperColor={handlePickEyedropperColor}
+            onCancelEyedropper={() => setEyedropperTarget(null)}
             onTextOverflow={(layerId, text, visibleFraction) => {
               setOverflowPrompt((prev) =>
                 prev && prev.layerId === layerId ? prev : { layerId, text, visibleFraction },
@@ -1182,29 +1526,44 @@ export default function App() {
             }}
             onBeginInteraction={pushHistory}
             onUpdateLayer={handleUpdateLayer}
-            onCommitDrawing={({ x, y, w, h, path }) => {
+            onCommitDrawing={({ x, y, w, h, path, nodes }: {
+              x: number;
+              y: number;
+              w: number;
+              h: number;
+              path: string;
+              nodes: DrawingNode[];
+            }) => {
               handleAddLayer({
                 id: createId(),
                 type: 'drawing',
-                name: `Brush stroke`,
+                name: 'Brush stroke',
                 x,
                 y,
                 w,
                 h,
                 path,
+                nodes,
+                brushStyle: brush.style,
                 fill: brush.color,
                 strokeWidth: brush.width,
                 opacity: 1,
                 visible: true,
               });
-              setDrawMode(true); // Stay in draw mode until user clicks Done or Esc
+              setDrawMode(true);
             }}
             onSnapSelectedToPage={() => {
               const outOfView = page.layers.filter(
-                (l) => l.visible !== false && !l.locked && isLayerOutOfView(l),
+                (l) =>
+                  l.visible !== false &&
+                  !l.locked &&
+                  !l.allowOutOfBounds &&
+                  isLayerOutOfView(l),
               );
               const targets =
-                selectedLayer && !selectedLayer.locked && (isLayerOutOfView(selectedLayer) || outOfView.length === 0)
+                selectedLayer &&
+                !selectedLayer.locked &&
+                (isLayerOutOfView(selectedLayer) || outOfView.length === 0)
                   ? [selectedLayer]
                   : outOfView;
 
@@ -1219,14 +1578,15 @@ export default function App() {
                   ...p,
                   layers: p.layers.map((l) => {
                     if (!targetIds.has(l.id)) return l;
-                    const fitted = bringLayerBackToPage(l);
+                    const restored = restoreLayerToSafeBounds(l);
                     const patch: Partial<Layer> = {
-                      x: fitted.x,
-                      y: fitted.y,
-                      w: fitted.w,
-                      h: fitted.h,
+                      x: restored.x,
+                      y: restored.y,
+                      w: restored.w,
+                      h: restored.h,
+                      allowOutOfBounds: false,
                     };
-                    if (fitted.fontSize !== undefined) patch.fontSize = fitted.fontSize;
+                    if (restored.fontSize !== undefined) patch.fontSize = restored.fontSize;
                     return { ...l, ...patch };
                   }),
                 }),
@@ -1235,8 +1595,8 @@ export default function App() {
               setSelectedId(targets[0].id);
               notify(
                 targets.length === 1
-                  ? `Pulled "${targets[0].name}" back onto the canvas.`
-                  : `Pulled ${targets.length} layers back onto the canvas.`,
+                  ? `Restored "${targets[0].name}" back onto the canvas.`
+                  : `Restored ${targets.length} layers back onto the canvas.`,
               );
             }}
           />
@@ -1249,6 +1609,12 @@ export default function App() {
             page={page}
             selectedLayer={selectedLayer}
             uploadedFonts={uploadedFonts}
+            eyedropperTarget={eyedropperTarget}
+            onToggleEyedropper={(target) => {
+              setEyedropperTarget((cur) => (cur === target ? null : target));
+              setDrawMode(false);
+              notify('Tap anywhere on the page to pick a color.');
+            }}
             onUpdatePage={(patch) => mutatePage((p) => ({ ...p, ...patch }), true)}
             onUpdatePageSize={(width, height) => {
               pushHistory();
@@ -1289,6 +1655,12 @@ export default function App() {
             setMode('studio');
             notify(`Opened "${nextBook.title}".`);
           }}
+          onRequestBlankBook={() => {
+            setDeviceFileDialog({
+              mode: 'create-blank',
+              blankSeed: createBlankBook('Untitled Storybook', 'portrait'),
+            });
+          }}
           onDeleteCustomTemplate={handleDeleteCustomTemplate}
           onSaveCurrentAsTemplate={handleSaveAsTemplate}
         />
@@ -1303,12 +1675,12 @@ export default function App() {
         />
       )}
 
-      {/* Mobile Bottom Navigation Bar (Studio mode only; hidden while soft keyboard or text editor is open) */}
+      {/* Mobile Bottom Navigation Bar (ALL 7 Desktop Studio Tools Reachable in Mobile) */}
       {mode === 'studio' && !hideMobileNav && (
         <nav
           aria-label="Mobile studio controls"
-          className={`flex shrink-0 items-center justify-around border-t border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] lg:hidden ${
-            layoutProfile.isCompactLandscape ? 'h-11' : 'h-14'
+          className={`relative z-[60] flex shrink-0 items-center justify-between gap-0.5 overflow-x-auto border-t border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] px-1 lg:hidden ${
+            layoutProfile.isCompactLandscape ? 'h-12' : 'h-14'
           }`}
         >
           {(
@@ -1316,6 +1688,9 @@ export default function App() {
               { id: 'create', label: 'Create', icon: Plus },
               { id: 'layers', label: 'Layers', icon: Layers },
               { id: 'pages', label: 'Pages', icon: FilePlus2 },
+              { id: 'assets', label: 'Assets', icon: ImagePlus },
+              { id: 'bible', label: 'Bible', icon: BookMarked },
+              { id: 'book', label: 'Book', icon: BookOpen },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
             <button
@@ -1326,7 +1701,7 @@ export default function App() {
                 setMobileRightOpen(false);
                 setMobileLeftOpen(true);
               }}
-              className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium ${
+              className={`flex min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium whitespace-nowrap ${
                 mobileLeftOpen && leftTab === id
                   ? 'text-[#d9a45b]'
                   : 'text-neutral-600 dark:text-neutral-400'
@@ -1342,7 +1717,7 @@ export default function App() {
               setMobileLeftOpen(false);
               setMobileRightOpen(true);
             }}
-            className={`flex flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium ${
+            className={`flex min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium whitespace-nowrap ${
               mobileRightOpen ? 'text-[#d9a45b]' : 'text-neutral-600 dark:text-neutral-400'
             }`}
           >
@@ -1352,11 +1727,40 @@ export default function App() {
         </nav>
       )}
 
+      <DeviceFileDialog
+        open={Boolean(deviceFileDialog)}
+        mode={deviceFileDialog?.mode || 'link-existing'}
+        book={deviceFileDialog?.blankSeed || book}
+        onClose={() => setDeviceFileDialog(null)}
+        onCreatedOrLinked={(nextBook, locationLabel) => {
+          pushHistory();
+          setBook(nextBook);
+          if (deviceFileDialog?.mode === 'create-blank') {
+            setPageIndex(0);
+            setSelectedId(null);
+            setMode('studio');
+          }
+          setDeviceFileDialog(null);
+          notify(`Created & linked ${locationLabel}.`);
+        }}
+        onSkipCreateBlank={(title) => {
+          pushHistory();
+          const blank = createBlankBook(title, 'portrait');
+          setBook(blank);
+          setPageIndex(0);
+          setSelectedId(null);
+          setMode('studio');
+          setDeviceFileDialog(null);
+          notify(`Started "${blank.title}".`);
+        }}
+      />
+
       <ExportModal
         open={exportOpen}
         onClose={() => setExportOpen(false)}
         book={book}
         pageIndex={pageIndex}
+        uploadedFonts={uploadedFonts}
         onPrint={() => window.print()}
         onTriggerImport={() => projectInputRef.current?.click()}
         onNotify={notify}
@@ -1520,12 +1924,12 @@ export default function App() {
         </div>
       )}
 
-      {/* Clean toast notification banner (replaces alert) */}
+      {/* Clean toast notification banner */}
       {toast && !exportOpen && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-16 lg:bottom-5 left-1/2 z-[60] -translate-x-1/2 rounded-lg border border-neutral-200 dark:border-white/15 bg-neutral-900 px-4 py-2 text-xs font-medium text-white shadow-xl"
+          className="fixed bottom-16 lg:bottom-5 left-1/2 z-[60] w-max max-w-[92vw] -translate-x-1/2 rounded-lg border border-neutral-200 dark:border-white/15 bg-neutral-900 px-4 py-2 text-center text-xs font-medium text-white shadow-xl"
         >
           {toast}
         </div>
@@ -1549,7 +1953,7 @@ export default function App() {
       <input
         ref={projectInputRef}
         type="file"
-        accept=".json,.storyforge,application/json"
+        accept=".sfz,.json,.storyforge,application/zip,application/json"
         onChange={handleProjectImport}
         className="hidden"
       />
@@ -1561,40 +1965,8 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Native Print / Save as PDF Container */}
-      <div id="storyforge-print-root">
-        {book.pages.map((p) => (
-          <section
-            key={p.id}
-            className="storyforge-print-page"
-            style={{
-              width: `${book.pageSize.width}in`,
-              height: `${book.pageSize.height}in`,
-              background: p.background || '#fffdf8',
-            }}
-          >
-            {p.layers.map((l) => {
-              if (l.visible === false) return null;
-              const printScale = (book.pageSize.width * 96) / 620;
-              return (
-                <div
-                  key={l.id}
-                  style={{
-                    position: 'absolute',
-                    left: `${l.x}%`,
-                    top: `${l.y}%`,
-                    width: `${l.w}%`,
-                    height: `${l.h}%`,
-                    ...buildLayerVisualStyle(l, printScale),
-                  }}
-                >
-                  <LayerContent layer={l} scale={printScale} />
-                </div>
-              );
-            })}
-          </section>
-        ))}
-      </div>
+      {/* Native Print / Save as PDF Container (deferred & per-page memoized) */}
+      <PrintRoot book={deferredBook} />
     </div>
   );
 }

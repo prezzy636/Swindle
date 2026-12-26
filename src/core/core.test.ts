@@ -4,17 +4,32 @@ import {
   alignLayer,
   bringLayerBackToPage,
   buildDrawingLayerBounds,
+  buildPathFromNodes,
   computeSmartGuides,
+  getLayerAbsNodes,
+  insertNodeNearestSegment,
   isCornerHandle,
   isLayerOutOfView,
   moveLayer,
+  repackDrawingNodes,
   resizeLayer,
   resizeLayerWithContent,
+  restoreLayerToSafeBounds,
+  sampleStrokeToAbsNodes,
   scaleLayerFromCenter,
   snapToGrid,
   snapToPage,
 } from './geometry';
-import { checkAccessibility, contrastRatio, isValidBook, validateBook } from './validation';
+import {
+  checkAccessibility,
+  contrastRatio,
+  isValidBook,
+  normalizeBookDocument,
+  normalizeCustomTemplates,
+  normalizeStarterAssets,
+  normalizeUploadedFonts,
+  validateBook,
+} from './validation';
 import {
   buildBookFromTemplate,
   createStarterBook,
@@ -54,7 +69,21 @@ import {
   buildEpubPageXhtml,
   buildPageSvgMarkup,
   normalizeImageExtension,
+  wrapSvgStyledLines,
 } from './export';
+import {
+  buildCompressedProjectBlob,
+  extractDeduplicatedBookPayload,
+  hydrateDeduplicatedBookPayload,
+  readCompressedProjectArchive,
+} from './mediaStore';
+import { buildDrawingInnerSvg } from './shapes';
+import {
+  applyStoryMention,
+  createEmptyStoryBible,
+  detectStoryMentionQuery,
+  filterStoryBibleEntries,
+} from './storyBible';
 import {
   buildLayerTransform,
   computeObjectFitRect,
@@ -105,7 +134,7 @@ test('computeSmartGuides detects center alignment within threshold', () => {
   assert.equal(guides.snappedY, 40);
 });
 
-test('buildDrawingLayerBounds generates normalized SVG quadratic path', () => {
+test('buildDrawingLayerBounds generates normalized SVG pass-through cubic path', () => {
   const res = buildDrawingLayerBounds([
     [10, 20],
     [30, 40],
@@ -115,7 +144,11 @@ test('buildDrawingLayerBounds generates normalized SVG quadratic path', () => {
   assert.equal(res.y, 20);
   assert.equal(res.w, 40);
   assert.equal(res.h, 20);
-  assert.ok(res.path.startsWith('M 0 0 Q'));
+  assert.ok(res.path.startsWith('M 0 0 ') && res.path.includes(' C '));
+  assert.ok(res.nodes.length >= 2);
+  for (const node of res.nodes) {
+    assert.ok(res.path.includes(`${node.x} ${node.y}`));
+  }
 });
 
 test('validateBook and accessibility checker catch missing alt text and contrast issues', () => {
@@ -791,6 +824,292 @@ test('shouldPanInsteadOfDrag routes touch panning safely when zoomed or in Zoom 
     false,
   );
 });
+
+test('drawing nodes support sampling, smooth vs spike paths, repacking, absolute extraction, and nearest-segment insertion', () => {
+  const nodes = sampleStrokeToAbsNodes([
+    [10, 10],
+    [25, 22],
+    [40, 35],
+    [55, 20],
+    [70, 40],
+  ]);
+  assert.ok(nodes.length >= 4 && nodes.length <= 10);
+  assert.equal(nodes[0].x, 10);
+  assert.equal(nodes[nodes.length - 1].x, 70);
+
+  const smoothPath = buildPathFromNodes([
+    { x: 0, y: 0, mode: 'smooth' },
+    { x: 50, y: 100, mode: 'smooth' },
+    { x: 100, y: 0, mode: 'smooth' },
+  ]);
+  assert.ok(smoothPath.startsWith('M 0 0 C '));
+  assert.ok(smoothPath.includes(' 50 100 C '));
+  assert.ok(smoothPath.endsWith(' 100 0'));
+
+  const mixedSpikePath = buildPathFromNodes([
+    { x: 0, y: 0, mode: 'smooth' },
+    { x: 50, y: 100, mode: 'spike' },
+    { x: 100, y: 0, mode: 'smooth' },
+  ]);
+  assert.ok(mixedSpikePath.includes(' 50 100 50 100 C 50 100 '));
+
+  const allSpikePath = buildPathFromNodes([
+    { x: 0, y: 0, mode: 'spike' },
+    { x: 50, y: 100, mode: 'spike' },
+    { x: 100, y: 0, mode: 'spike' },
+  ]);
+  assert.equal(allSpikePath, 'M 0 0 L 50 100 L 100 0');
+
+  const repacked = repackDrawingNodes([
+    { x: 20, y: 10, mode: 'smooth' },
+    { x: 60, y: 50, mode: 'spike' },
+  ]);
+  assert.equal(repacked.x, 20);
+  assert.equal(repacked.y, 10);
+  assert.equal(repacked.w, 40);
+  assert.equal(repacked.h, 40);
+  assert.equal(repacked.nodes[0].x, 0);
+  assert.equal(repacked.nodes[1].x, 100);
+  assert.equal(repacked.nodes[1].mode, 'spike');
+
+  const abs = getLayerAbsNodes({
+    id: 'draw1',
+    type: 'drawing',
+    name: 'Ink',
+    x: repacked.x,
+    y: repacked.y,
+    w: repacked.w,
+    h: repacked.h,
+    path: repacked.path,
+    nodes: repacked.nodes,
+  });
+  assert.equal(abs.length, 2);
+  assert.equal(abs[0].x, 20);
+  assert.equal(abs[1].y, 50);
+
+  const withMid = insertNodeNearestSegment(abs, 40, 30);
+  assert.equal(withMid.length, 3);
+  assert.equal(withMid[1].x, 40);
+  assert.equal(withMid[1].y, 30);
+});
+
+test('restoreLayerToSafeBounds returns exact prior in-bounds coordinates and falls back when absent', () => {
+  const restored = restoreLayerToSafeBounds({
+    x: 115,
+    y: -15,
+    w: 40,
+    h: 25,
+    type: 'text',
+    fontSize: 32,
+    lastSafeBounds: { x: 12, y: 18, w: 40, h: 20, fontSize: 24 },
+  });
+  assert.deepEqual(restored, { x: 12, y: 18, w: 40, h: 20, fontSize: 24 });
+
+  const fallback = restoreLayerToSafeBounds({
+    x: 130,
+    y: -10,
+    w: 30,
+    h: 20,
+    type: 'image',
+  });
+  assert.deepEqual(fallback, { x: 70, y: 0, w: 30, h: 20 });
+});
+
+test('Story Bible detects @/ category shortcuts, filters entries, and inserts bold mention spans with accurate caret', () => {
+  const bible = createEmptyStoryBible();
+  bible.characters.push(
+    { id: 'c1', category: 'characters', name: 'Lyra Vance', synopsis: 'Clockmaker apprentice' },
+    { id: 'c2', category: 'characters', name: 'Kaelen Mercer', synopsis: 'Airship navigator' },
+  );
+  bible.locations.push({
+    id: 'l1',
+    category: 'locations',
+    name: 'Amber Observatory',
+    synopsis: 'Brass dome above the clouds',
+  });
+
+  const match = detectStoryMentionQuery('She met @/ch lyr', 16);
+  assert.ok(match);
+  assert.equal(match.category, 'characters');
+  assert.equal(match.shortcut, '@/ch');
+  assert.equal(match.query, 'lyr');
+
+  const locMatch = detectStoryMentionQuery('Headed to @/lo ', 15);
+  assert.ok(locMatch);
+  assert.equal(locMatch.category, 'locations');
+
+  const filtered = filterStoryBibleEntries(bible, 'characters', 'lyr');
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].name, 'Lyra Vance');
+
+  const applied = applyStoryMention('She met @/ch lyr', [], match.triggerStart, match.triggerEnd, 'Lyra Vance');
+  assert.equal(applied.nextText, 'She met Lyra Vance ');
+  assert.equal(applied.caretPos, 'She met Lyra Vance '.length);
+  assert.ok(applied.nextSpans.some((s) => s.bold && applied.nextText.slice(s.start, s.end) === 'Lyra Vance'));
+});
+
+test('mediaStore deduplicates repeated images across 150 pages and round-trips compressed .sfz archives losslessly', async () => {
+  const book = createStarterBook();
+  book.title = 'Massive Omnibus';
+  const repeatedDataUrl = 'data:image/png;base64,' + 'B'.repeat(4096);
+  const templatePage = book.pages[0];
+  book.pages = Array.from({ length: 150 }, (_, idx) => ({
+    ...templatePage,
+    id: `p_${idx + 1}`,
+    name: `Page ${idx + 1}`,
+    layers: [
+      {
+        id: `img_${idx + 1}`,
+        type: 'image' as const,
+        name: 'Illustration',
+        x: 10,
+        y: 10,
+        w: 80,
+        h: 60,
+        src: repeatedDataUrl,
+      },
+      {
+        id: `txt_${idx + 1}`,
+        type: 'text' as const,
+        name: 'Body',
+        x: 10,
+        y: 75,
+        w: 80,
+        h: 15,
+        text: `Chapter page ${idx + 1} prose content.`,
+      },
+    ],
+  }));
+
+  const deduped = extractDeduplicatedBookPayload(book);
+  assert.equal(deduped.totalReferences, 150);
+  assert.equal(deduped.uniqueAssets, 1);
+
+  const hydrated = hydrateDeduplicatedBookPayload(deduped.payload);
+  assert.equal(hydrated.pages.length, 150);
+  assert.equal(hydrated.pages[149].layers[0].src, repeatedDataUrl);
+
+  const { blob, uniqueAssets, totalReferences } = await buildCompressedProjectBlob(book);
+  assert.equal(uniqueAssets, 1);
+  assert.equal(totalReferences, 150);
+  assert.ok(blob.size < 20_000, `Expected deduplicated compressed archive under 20KB, got ${blob.size}`);
+
+  const unzipped = await readCompressedProjectArchive(await blob.arrayBuffer());
+  assert.equal(unzipped.title, 'Massive Omnibus');
+  assert.equal(unzipped.pages.length, 150);
+  assert.equal(unzipped.pages[42].layers[0].src, repeatedDataUrl);
+});
+
+test('SVG exporter wraps text inside container width, emits blur/shadow filters, and renders all 7 brush styles', () => {
+  const txt = 'This is a deliberately long sentence that must wrap cleanly across multiple SVG lines.';
+  const segs = [
+    {
+      start: 0,
+      end: txt.length,
+      text: txt,
+      fill: '#1e2028',
+      bold: false,
+      italic: false,
+      underline: false,
+      fontFamily: DEFAULT_TEXT_FONT,
+    },
+  ];
+  const wrapped = wrapSvgStyledLines(segs, 160, 18, 0);
+  assert.ok(wrapped.length >= 3, `Expected >= 3 wrapped lines, got ${wrapped.length}`);
+
+  const styles = ['ink', 'paint', 'bold', 'dust', 'airbrush', 'marker', 'dashed'] as const;
+  for (const brushStyle of styles) {
+    const markup = buildDrawingInnerSvg({
+      id: `b_${brushStyle}`,
+      type: 'drawing',
+      name: brushStyle,
+      x: 10,
+      y: 10,
+      w: 50,
+      h: 20,
+      path: 'M 0 0 Q 50 100 100 0',
+      fill: '#c94a38',
+      strokeWidth: 4,
+      brushStyle,
+    });
+    assert.ok(markup.includes('<path '), `Brush ${brushStyle} must emit SVG path`);
+    if (brushStyle === 'paint' || brushStyle === 'airbrush') {
+      assert.ok(markup.includes('feGaussianBlur'), `Brush ${brushStyle} should apply SVG blur filter`);
+    }
+    if (brushStyle === 'dust' || brushStyle === 'dashed') {
+      assert.ok(markup.includes('stroke-dasharray='), `Brush ${brushStyle} should emit stroke-dasharray`);
+    }
+  }
+
+  const book = createStarterBook();
+  book.pages[0].layers.push({
+    id: 'fx-shape',
+    type: 'shape',
+    name: 'Blurred Glow Star',
+    shape: 'star',
+    x: 20,
+    y: 20,
+    w: 30,
+    h: 30,
+    fill: '#d9a45b',
+    blur: 6,
+    shadow: true,
+  });
+  const svgDoc = buildPageSvgMarkup(book.pages[0], book, {
+    uploadedFonts: [{ name: 'Custom.ttf', family: 'CustomTestFont', dataUrl: 'data:font/ttf;base64,AA==' }],
+  });
+  assert.ok(svgDoc.includes('<feGaussianBlur'));
+  assert.ok(svgDoc.includes('<feDropShadow'));
+  assert.ok(svgDoc.includes("font-family:'CustomTestFont'"));
+});
+
+test('normalizeBookDocument repairs partial legacy v1.0.2 saves without crashing checkAccessibility or exports', () => {
+  const legacySave = {
+    version: 1,
+    book: {
+      title: 'Legacy Save',
+      pages: [
+        {
+          id: 'p1',
+          layers: [
+            { id: 'l1', type: 'text', x: 10, y: 10, w: 60, h: 15, text: 'Hello legacy', fill: '#111111' },
+            null,
+            { id: 'l2', type: 'image', x: 5, y: 30, w: 'bad', h: 20, src: 'data:image/png;base64,AA==' },
+          ],
+        },
+      ],
+    },
+  };
+
+  const normalized = normalizeBookDocument(legacySave);
+  assert.ok(normalized);
+  assert.equal(isValidBook(normalized), true);
+  assert.equal(normalized.pageSize.width, 8.5);
+  assert.equal(normalized.pageSize.height, 11);
+  assert.equal(normalized.meta.language, 'en');
+  assert.equal(normalized.pages[0].background, '#fffdf8');
+  assert.equal(normalized.pages[0].layers.length, 2);
+  assert.equal(normalized.pages[0].layers[0].name, 'Text 1');
+  assert.equal(normalized.pages[0].layers[1].w, 60);
+
+  // Also ensure checkAccessibility never throws even on raw unnormalized partial data
+  const partialRaw = legacySave.book as unknown as Parameters<typeof checkAccessibility>[0];
+  assert.doesNotThrow(() => checkAccessibility(partialRaw));
+
+  // Invalid pageSize width/height is rejected by validateBook and repaired by normalizeBookDocument
+  const badSize = { ...normalized, pageSize: { width: -5, height: 0, unit: 'in' } };
+  assert.equal(isValidBook(badSize), false);
+  const repairedSize = normalizeBookDocument(badSize);
+  assert.equal(repairedSize?.pageSize.width, 8.5);
+  assert.equal(repairedSize?.pageSize.height, 11);
+
+  // Corrupted entries in templates/assets/fonts are filtered cleanly
+  assert.equal(normalizeCustomTemplates([null, { id: 'bad' }, { id: 'ok', name: 'T', book: legacySave.book }]).length, 1);
+  assert.equal(normalizeStarterAssets([null, { id: 'a1', title: 'Pic', src: 'x', category: 'U', alt: '' }]).length, 1);
+  assert.equal(normalizeUploadedFonts([null, { name: 'F', family: 'FF', dataUrl: '' }, { name: 'F2', family: 'FF2', dataUrl: 'data:font/ttf;base64,AA==' }]).length, 1);
+});
+
+
 
 
 

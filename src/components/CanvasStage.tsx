@@ -1,8 +1,15 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowDownToLine,
+  ArrowUp,
+  ArrowUpToLine,
+  BookMarked,
   Copy,
   Download,
+  Eraser,
   Grid3X3,
+  Heading1,
   LayoutGrid,
   LocateFixed,
   Lock,
@@ -10,8 +17,10 @@ import {
   Maximize2,
   Minus,
   Monitor,
+  Move,
   Pencil,
   PenTool,
+  Pipette,
   Plus,
   Redo2,
   RotateCw,
@@ -19,22 +28,43 @@ import {
   SlidersHorizontal,
   Smartphone,
   Trash2,
+  Type,
   Undo2,
   Unlock,
   X,
 } from 'lucide-react';
+import { sampleRenderedPageColorAt } from '../core/export';
 import {
   buildDrawingLayerBounds,
   computeSmartGuides,
+  getLayerAbsNodes,
+  insertNodeNearestSegment,
   isCornerHandle,
   isLayerOutOfView,
   moveLayer,
+  repackDrawingNodes,
   resizeLayerWithContent,
   scaleLayerFromCenter,
   snapToGrid,
   type ResizeHandle,
 } from '../core/geometry';
-import type { BookDocument, BookPage, Layer, UploadedFont } from '../core/model';
+import type {
+  BookDocument,
+  BookPage,
+  BrushStyle,
+  DrawingNode,
+  Layer,
+  StoryBible,
+  StoryBibleEntry,
+  UploadedFont,
+} from '../core/model';
+import { BRUSH_STYLE_OPTIONS } from '../core/shapes';
+import {
+  detectStoryMentionQuery,
+  filterStoryBibleEntries,
+  STORY_BIBLE_CATEGORIES,
+  type StoryMentionMatch,
+} from '../core/storyBible';
 import {
   computeFitPageWidth,
   computePinchZoom,
@@ -51,11 +81,102 @@ import {
   computeThumbnailDimensions,
 } from '../core/renderStyle';
 import { LayerContent, type TextSelectionRange } from './LayerContent';
+import { PrecisionHoldSlider } from './PrecisionHoldSlider';
+import type { EyedropperTarget } from './RightInspector';
 import { TextEditorBar } from './TextEditorBar';
 
-interface BrushSettings {
+interface StripThumbProps {
+  page: BookPage;
+  idx: number;
+  active: boolean;
+  width: number;
+  height: number;
+  scale: number;
+  onSelect: (idx: number) => void;
+  onOpenMenu: (idx: number) => void;
+  lastTapRef: React.MutableRefObject<{ idx: number; time: number } | null>;
+}
+
+const StripPageThumbnail = memo(function StripPageThumbnail({
+  page,
+  idx,
+  active,
+  width,
+  height,
+  scale,
+  onSelect,
+  onOpenMenu,
+  lastTapRef,
+}: StripThumbProps) {
+  return (
+    <button
+      type="button"
+      title="Double-tap for page actions (Inspect / Save / Delete)"
+      onClick={() => {
+        const now = Date.now();
+        const prev = lastTapRef.current;
+        if (prev && prev.idx === idx && now - prev.time < 360) {
+          lastTapRef.current = null;
+          onSelect(idx);
+          onOpenMenu(idx);
+          return;
+        }
+        lastTapRef.current = { idx, time: now };
+        onSelect(idx);
+      }}
+      onDoubleClick={(e) => {
+        e.preventDefault();
+        onSelect(idx);
+        onOpenMenu(idx);
+      }}
+      className="group flex shrink-0 flex-col items-center gap-1 focus-visible:outline-none"
+    >
+      <div
+        style={{
+          width: `${width}px`,
+          height: `${height}px`,
+          background: page.background || '#fffdf8',
+        }}
+        className={`relative overflow-hidden rounded-[2px] shadow-sm transition-all ${
+          active
+            ? 'ring-2 ring-[#d9a45b] ring-offset-2 ring-offset-white dark:ring-offset-[#12151d]'
+            : 'ring-1 ring-neutral-300 dark:ring-white/15 group-hover:ring-[#d9a45b]/60'
+        }`}
+      >
+        {page.layers.map((l) =>
+          l.visible === false ? null : (
+            <div
+              key={l.id}
+              style={{
+                left: `${l.x}%`,
+                top: `${l.y}%`,
+                width: `${l.w}%`,
+                height: `${l.h}%`,
+                ...buildLayerVisualStyle(l, scale),
+              }}
+              className="absolute overflow-hidden"
+            >
+              <LayerContent layer={l} scale={scale} />
+            </div>
+          ),
+        )}
+      </div>
+      <span
+        className={`max-w-[74px] truncate text-[10px] font-medium tabular-nums ${
+          active ? 'text-[#9a6b2b] dark:text-[#e5b874]' : 'text-neutral-500 dark:text-neutral-400'
+        }`}
+      >
+        {idx + 1} · {page.name}
+      </span>
+    </button>
+  );
+});
+
+export interface BrushSettings {
   color: string;
   width: number;
+  style: BrushStyle;
+  eraser: boolean;
 }
 
 interface CanvasStageProps {
@@ -73,6 +194,9 @@ interface CanvasStageProps {
   editingTextId: string | null;
   focusTextEditing?: boolean;
   uploadedFonts: UploadedFont[];
+  storyBible?: StoryBible;
+  pendingCaretPos?: number | null;
+  eyedropperTarget?: EyedropperTarget;
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
@@ -95,16 +219,33 @@ interface CanvasStageProps {
   onDuplicateLayer?: (id: string) => void;
   onDeleteLayer?: (id: string) => void;
   onInspectLayer?: (id: string) => void;
+  onReorderLayerOrder?: (id: string, mode: 'front' | 'back' | 'up' | 'down') => void;
+  onApproveOutOfBounds?: (id: string) => void;
+  onRestoreSafeBounds?: (id: string) => void;
+  onInsertTextAt?: (variant: 'heading' | 'body', xPct: number, yPct: number) => void;
+  onInsertStoryMention?: (
+    layerId: string,
+    match: StoryMentionMatch,
+    entry: StoryBibleEntry,
+  ) => void;
+  onPickEyedropperColor?: (hex: string) => void;
+  onCancelEyedropper?: () => void;
   onTextOverflow: (layerId: string, text: string, visibleFraction: number) => void;
   onBeginInteraction: () => void;
   onUpdateLayer: (id: string, patch: Partial<Layer>, recordUndo?: boolean) => void;
-  onCommitDrawing: (layerData: { x: number; y: number; w: number; h: number; path: string }) => void;
+  onCommitDrawing: (layerData: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    path: string;
+    nodes: DrawingNode[];
+  }) => void;
   onSnapSelectedToPage: () => void;
 }
 
 const HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
 
-// Outer hit-area positioning (28x28px touch target wrapping crisp 12x12px visual handle)
 const HANDLE_STYLES: Record<ResizeHandle, string> = {
   nw: '-left-3.5 -top-3.5 cursor-nwse-resize',
   n: 'left-1/2 -top-3.5 -translate-x-1/2 cursor-ns-resize',
@@ -150,11 +291,43 @@ type InteractionState =
       cy: number;
       startAngle: number;
       origRotate: number;
+    }
+  | {
+      kind: 'node';
+      id: string;
+      nodeIndex: number;
+      absNodes: DrawingNode[];
+      origCenterX: number;
+      origCenterY: number;
+      rotate: number;
+      flipX: boolean;
+      flipY: boolean;
+      rect: DOMRect;
     };
 
 function buildOverlayRotateTransform(layer: Layer, rotateOverride?: number): string {
   const rotate = rotateOverride !== undefined ? rotateOverride : layer.rotate ?? 0;
   return rotate ? `rotate(${rotate}deg)` : '';
+}
+
+function findDrawingHitAt(page: BookPage, xPct: number, yPct: number): Layer | null {
+  for (let i = page.layers.length - 1; i >= 0; i--) {
+    const l = page.layers[i];
+    if (l.visible === false || l.locked || l.type !== 'drawing') continue;
+    const nodes = getLayerAbsNodes(l);
+    if (nodes.some((n) => Math.hypot(n.x - xPct, n.y - yPct) <= 4.5)) {
+      return l;
+    }
+    if (
+      xPct >= l.x - 2.5 &&
+      xPct <= l.x + l.w + 2.5 &&
+      yPct >= l.y - 2.5 &&
+      yPct <= l.y + l.h + 2.5
+    ) {
+      return l;
+    }
+  }
+  return null;
 }
 
 export function CanvasStage({
@@ -172,6 +345,9 @@ export function CanvasStage({
   editingTextId,
   focusTextEditing = false,
   uploadedFonts,
+  storyBible,
+  pendingCaretPos = null,
+  eyedropperTarget = null,
   canUndo,
   canRedo,
   onUndo,
@@ -194,6 +370,13 @@ export function CanvasStage({
   onDuplicateLayer,
   onDeleteLayer,
   onInspectLayer,
+  onReorderLayerOrder,
+  onApproveOutOfBounds,
+  onRestoreSafeBounds,
+  onInsertTextAt,
+  onInsertStoryMention,
+  onPickEyedropperColor,
+  onCancelEyedropper,
   onTextOverflow,
   onBeginInteraction,
   onUpdateLayer,
@@ -206,6 +389,19 @@ export function CanvasStage({
   const pendingPatchRef = useRef<{ id: string; patch: Partial<Layer> } | null>(null);
   const rafRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const emptyLongPressRef = useRef<{
+    timer: number;
+    startX: number;
+    startY: number;
+    xPct: number;
+    yPct: number;
+  } | null>(null);
+  const nodeLongPressRef = useRef<{
+    timer: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+  } | null>(null);
   const guidesRef = useRef({ v: false, h: false });
   const zoomRef = useRef(zoom);
   const onZoomChangeRef = useRef(onZoomChange);
@@ -213,6 +409,7 @@ export function CanvasStage({
   const onUpdateLayerRef = useRef(onUpdateLayer);
   const drawModeRef = useRef(drawMode);
   const editingTextIdRef = useRef(editingTextId);
+  const eyedropperRef = useRef(eyedropperTarget);
   const canvasWidthRef = useRef(560);
   const activeSelectedLayerRef = useRef<Layer | null>(null);
   const pinchHudRef = useRef<HTMLDivElement | null>(null);
@@ -256,22 +453,33 @@ export function CanvasStage({
     scrollTop: number;
   } | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
+  const erasedInDragRef = useRef<Set<string>>(new Set());
 
   const [canvasWidth, setCanvasWidth] = useState(560);
   const [interaction, setInteraction] = useState<InteractionState | null>(null);
   const [pinchActiveLabel, setPinchActiveLabel] = useState<string | null>(null);
   const [zoomMode, setZoomMode] = useState(false);
   const [layerMenuId, setLayerMenuId] = useState<string | null>(null);
+  const [nodeMenu, setNodeMenu] = useState<{
+    layerId: string;
+    nodeIndex: number;
+    xPct: number;
+    yPct: number;
+  } | null>(null);
+  const [emptyCanvasMenu, setEmptyCanvasMenu] = useState<{ xPct: number; yPct: number } | null>(
+    null,
+  );
   const [guides, setGuides] = useState({ v: false, h: false });
   const [drawPoints, setDrawPoints] = useState<Array<[number, number]>>([]);
   const [textSelection, setTextSelection] = useState<TextSelectionRange>({ start: 0, end: 0 });
   const [thumbMenuIndex, setThumbMenuIndex] = useState<number | null>(null);
+  const [stripJumpDraft, setStripJumpDraft] = useState('');
   const lastThumbTapRef = useRef<{ idx: number; time: number } | null>(null);
   const overflowNotifiedLenRef = useRef<Record<string, number>>({});
   const lastRestingWidthRef = useRef<number>(340);
 
   const page: BookPage = book.pages[pageIndex] || book.pages[0];
-  const aspect = (book.pageSize.width || 8.5) / (book.pageSize.height || 11);
+  const aspect = (book.pageSize?.width || 8.5) / (book.pageSize?.height || 11);
   const editingLayer =
     editingTextId
       ? page.layers.find((l) => l.id === editingTextId && l.type === 'text') || null
@@ -293,12 +501,33 @@ export function CanvasStage({
   onUpdateLayerRef.current = onUpdateLayer;
   drawModeRef.current = drawMode;
   editingTextIdRef.current = editingTextId;
+  eyedropperRef.current = eyedropperTarget;
   canvasWidthRef.current = canvasWidth;
   activeSelectedLayerRef.current = activeSelectedLayer;
 
+  const cancelEmptyLongPress = () => {
+    if (emptyLongPressRef.current) {
+      window.clearTimeout(emptyLongPressRef.current.timer);
+      emptyLongPressRef.current = null;
+    }
+  };
+
+  const cancelNodeLongPress = () => {
+    if (nodeLongPressRef.current) {
+      window.clearTimeout(nodeLongPressRef.current.timer);
+      nodeLongPressRef.current = null;
+    }
+  };
+
   useEffect(() => {
     setLayerMenuId(null);
+    setNodeMenu(null);
+    setEmptyCanvasMenu(null);
   }, [pageIndex]);
+
+  useEffect(() => {
+    setNodeMenu(null);
+  }, [selectedId]);
 
   useEffect(() => {
     return () => {
@@ -310,6 +539,8 @@ export function CanvasStage({
         window.clearTimeout(pendingEditTapTimerRef.current);
         pendingEditTapTimerRef.current = null;
       }
+      cancelEmptyLongPress();
+      cancelNodeLongPress();
       if (pinchRafRef.current !== null) {
         window.cancelAnimationFrame(pinchRafRef.current);
         pinchRafRef.current = null;
@@ -317,10 +548,7 @@ export function CanvasStage({
     };
   }, []);
 
-  // Two-finger pinch gesture:
-  // - When an unlocked layer is selected → proportionally scale that layer from its center (text, image, SVG, shapes, 3D solids, panels, drawings).
-  // - When no layer is selected (or locked) → zoom the canvas view (35%-250%).
-  // - Ctrl/Meta + wheel always zooms the canvas on desktop trackpads.
+  // Two-finger pinch gesture
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
@@ -421,7 +649,6 @@ export function CanvasStage({
 
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length >= 2) {
-        // Block native browser/WebView pinch-zoom immediately before compositor commits
         if (e.cancelable) e.preventDefault();
         e.stopPropagation();
 
@@ -429,8 +656,9 @@ export function CanvasStage({
         pinchCooldownUntilRef.current = Date.now() + 500;
         tapTrackerRef.current = null;
         layerPointerDownRef.current = null;
+        cancelEmptyLongPress();
+        cancelNodeLongPress();
 
-        // Cancel any single-finger drag, resize, pending edit tap, or long-press trigger immediately
         if (longPressTimerRef.current !== null) {
           window.clearTimeout(longPressTimerRef.current);
           longPressTimerRef.current = null;
@@ -447,8 +675,6 @@ export function CanvasStage({
         const startDist = getTouchDist(e.touches);
         if (startDist <= 0) return;
 
-        // If finger 1 landed on a layer < 280ms before finger 2, treat the whole gesture
-        // as an intentional CANVAS ZOOM rather than grabbing that layer under finger 1.
         const wasJustSelectedByFinger1 = Date.now() - lastSelectionAtRef.current < 280;
         if (wasJustSelectedByFinger1 && preTouchSelectedIdRef.current === null) {
           activeSelectedLayerRef.current = null;
@@ -457,7 +683,7 @@ export function CanvasStage({
         }
 
         const targetLayer =
-          zoomModeRef.current || wasJustSelectedByFinger1
+          zoomModeRef.current || wasJustSelectedByFinger1 || eyedropperRef.current
             ? null
             : activeSelectedLayerRef.current;
 
@@ -568,8 +794,6 @@ export function CanvasStage({
   }, []);
 
   // Measure available stage area and compute crisp fit width.
-  // While editing text or when the soft keyboard is open, lock page scale to a generous
-  // width-based reading size so the page NEVER shrinks microscopic in portrait or landscape.
   useEffect(() => {
     const updateSize = () => {
       if (!wrapRef.current) return;
@@ -611,7 +835,7 @@ export function CanvasStage({
     }
   }, [selectedId, editingTextId, pageIndex, onEditingTextIdChange]);
 
-  // Scroll the active text layer cleanly inside the drafting desk without yanking window/chrome
+  // Scroll active text layer cleanly into view inside drafting desk
   useEffect(() => {
     if (!editingTextId) return;
     const scrollToActive = () => {
@@ -620,7 +844,10 @@ export function CanvasStage({
       if (!wrap || !(el instanceof HTMLElement)) return;
       const wr = wrap.getBoundingClientRect();
       const er = el.getBoundingClientRect();
-      const targetTop = wrap.scrollTop + (er.top - wr.top) - Math.max(8, (wr.height - Math.min(er.height, wr.height)) * 0.25);
+      const targetTop =
+        wrap.scrollTop +
+        (er.top - wr.top) -
+        Math.max(8, (wr.height - Math.min(er.height, wr.height)) * 0.25);
       wrap.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
     };
     const raf = window.requestAnimationFrame(scrollToActive);
@@ -631,10 +858,9 @@ export function CanvasStage({
     };
   }, [editingTextId, layoutProfile.isKeyboardOpen, layoutProfile.isCompactLandscape, canvasWidth]);
 
-  // Track active pointer drag / resize / rotate with direct rAF DOM writes (zero lag even with large uploaded images)
+  // Track active pointer drag / resize / rotate / drawing-node drag
   useEffect(() => {
     if (!interaction) return;
-    // Fast-tap guard: if pointerup already fired before React mounted this effect, abort immediately!
     if (activePointerIdRef.current === null || zoomModeRef.current) {
       pendingPatchRef.current = null;
       setInteraction(null);
@@ -776,6 +1002,72 @@ export function CanvasStage({
           pendingPatchRef.current = { id: interaction.id, patch: { rotate: deg } };
         }
         setHudText(`${deg}°`);
+      } else if (interaction.kind === 'node') {
+        let absX = ((e.clientX - interaction.rect.left) / interaction.rect.width) * 100;
+        let absY = ((e.clientY - interaction.rect.top) / interaction.rect.height) * 100;
+        if (interaction.rotate || interaction.flipX || interaction.flipY) {
+          const pageAspect = interaction.rect.width / Math.max(1, interaction.rect.height);
+          const dx = (absX - interaction.origCenterX) * pageAspect;
+          const dy = absY - interaction.origCenterY;
+          const rad = (-interaction.rotate * Math.PI) / 180;
+          const rx = dx * Math.cos(rad) - dy * Math.sin(rad);
+          const ry = dx * Math.sin(rad) + dy * Math.cos(rad);
+          const fx = interaction.flipX ? -rx : rx;
+          const fy = interaction.flipY ? -ry : ry;
+          absX = interaction.origCenterX + fx / pageAspect;
+          absY = interaction.origCenterY + fy;
+        }
+        absX = Math.max(-20, Math.min(120, absX));
+        absY = Math.max(-20, Math.min(120, absY));
+
+        const updatedNodes = interaction.absNodes.map((n, idx) =>
+          idx === interaction.nodeIndex ? { ...n, x: absX, y: absY } : n,
+        );
+        const repacked = repackDrawingNodes(updatedNodes);
+
+        if (el) {
+          el.style.left = `${repacked.x}%`;
+          el.style.top = `${repacked.y}%`;
+          el.style.width = `${repacked.w}%`;
+          el.style.height = `${repacked.h}%`;
+          el.querySelectorAll('svg path').forEach((p) => p.setAttribute('d', repacked.path));
+        }
+        const drawOverlay = canvasRef.current?.querySelector('[data-drawing-overlay]') as HTMLElement | null;
+        if (drawOverlay) {
+          drawOverlay.style.left = `${repacked.x}%`;
+          drawOverlay.style.top = `${repacked.y}%`;
+          drawOverlay.style.width = `${repacked.w}%`;
+          drawOverlay.style.height = `${repacked.h}%`;
+          const skelPath = drawOverlay.querySelector('[data-drawing-skeleton] path');
+          if (skelPath) skelPath.setAttribute('d', repacked.path);
+          drawOverlay.querySelectorAll('[data-drawing-node-idx]').forEach((btn) => {
+            const idxAttr = Number((btn as HTMLElement).dataset.drawingNodeIdx);
+            const pt = repacked.nodes[idxAttr];
+            if (pt) {
+              (btn as HTMLElement).style.left = `${pt.x}%`;
+              (btn as HTMLElement).style.top = `${pt.y}%`;
+            }
+          });
+        }
+        const moveBtn = canvasRef.current?.querySelector('[data-drawing-move]') as HTMLElement | null;
+        if (moveBtn) {
+          moveBtn.style.left = `${repacked.x + repacked.w / 2}%`;
+          moveBtn.style.top = `${Math.max(1, repacked.y - 4)}%`;
+        }
+
+        ensureHistoryRecorded();
+        pendingPatchRef.current = {
+          id: interaction.id,
+          patch: {
+            x: repacked.x,
+            y: repacked.y,
+            w: repacked.w,
+            h: repacked.h,
+            nodes: repacked.nodes,
+            path: repacked.path,
+          },
+        };
+        setHudText(`Dot ${interaction.nodeIndex + 1} · ${Math.round(absX)}%, ${Math.round(absY)}%`);
       }
     };
 
@@ -788,6 +1080,17 @@ export function CanvasStage({
         window.clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
       }
+      if (nodeLongPressRef.current) {
+        if (
+          Math.hypot(
+            e.clientX - nodeLongPressRef.current.startX,
+            e.clientY - nodeLongPressRef.current.startY,
+          ) > 6
+        ) {
+          nodeLongPressRef.current.moved = true;
+          cancelNodeLongPress();
+        }
+      }
       latestEvent = e;
       if (rafRef.current === null) {
         rafRef.current = window.requestAnimationFrame(applyFrame);
@@ -796,6 +1099,7 @@ export function CanvasStage({
 
     const handleUp = () => {
       activePointerIdRef.current = null;
+      cancelNodeLongPress();
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = null;
@@ -838,24 +1142,103 @@ export function CanvasStage({
   };
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (drawMode) {
+    setEmptyCanvasMenu(null);
+    setNodeMenu(null);
+
+    if (eyedropperTarget) {
       e.preventDefault();
       e.stopPropagation();
       const pt = toCanvasPercent(e.clientX, e.clientY);
       if (pt) {
-        setDrawPoints([pt]);
-        e.currentTarget.setPointerCapture(e.pointerId);
+        void sampleRenderedPageColorAt(page, book, pt[0], pt[1]).then((hex) => {
+          if (hex) onPickEyedropperColor?.(hex);
+        });
       }
       return;
     }
+
+    if (drawMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      const pt = toCanvasPercent(e.clientX, e.clientY);
+      if (!pt) return;
+      if (brush.eraser) {
+        erasedInDragRef.current = new Set();
+        const hit = findDrawingHitAt(page, pt[0], pt[1]);
+        if (hit && onDeleteLayer) {
+          erasedInDragRef.current.add(hit.id);
+          onDeleteLayer(hit.id);
+        }
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      setDrawPoints([pt]);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
     if (e.target === e.currentTarget) {
       onSelectLayer(null);
       onEditingTextIdChange(null);
+      setLayerMenuId(null);
+
+      // Long-press empty canvas -> quick "Add heading / body text here" popup
+      const pt = toCanvasPercent(e.clientX, e.clientY);
+      if (pt && !zoomMode && onInsertTextAt && !multiTouchActiveRef.current) {
+        cancelEmptyLongPress();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const timer = window.setTimeout(() => {
+          emptyLongPressRef.current = null;
+          if (multiTouchActiveRef.current || pinchRef.current || zoomModeRef.current) return;
+          try {
+            navigator.vibrate?.(16);
+          } catch {
+            // ignore
+          }
+          setEmptyCanvasMenu({
+            xPct: Math.round(Math.max(4, Math.min(72, pt[0]))),
+            yPct: Math.round(Math.max(4, Math.min(84, pt[1]))),
+          });
+        }, 520);
+        emptyLongPressRef.current = { timer, startX, startY, xPct: pt[0], yPct: pt[1] };
+      }
     }
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!drawMode || drawPoints.length === 0) return;
+    if (emptyLongPressRef.current) {
+      if (
+        Math.hypot(
+          e.clientX - emptyLongPressRef.current.startX,
+          e.clientY - emptyLongPressRef.current.startY,
+        ) > 8
+      ) {
+        cancelEmptyLongPress();
+      }
+    }
+
+    if (!drawMode) return;
+    if (brush.eraser && e.buttons > 0) {
+      const pt = toCanvasPercent(e.clientX, e.clientY);
+      if (pt) {
+        const hit = findDrawingHitAt(page, pt[0], pt[1]);
+        if (hit && !erasedInDragRef.current.has(hit.id) && onDeleteLayer) {
+          erasedInDragRef.current.add(hit.id);
+          onDeleteLayer(hit.id);
+        }
+      }
+      return;
+    }
+    if (drawPoints.length === 0) return;
     const pt = toCanvasPercent(e.clientX, e.clientY);
     if (pt) {
       setDrawPoints((prev) => [...prev, pt]);
@@ -863,7 +1246,13 @@ export function CanvasStage({
   };
 
   const handleStagePointerUp = () => {
-    if (!drawMode || drawPoints.length === 0) return;
+    cancelEmptyLongPress();
+    if (!drawMode) return;
+    if (brush.eraser) {
+      erasedInDragRef.current = new Set();
+      return;
+    }
+    if (drawPoints.length === 0) return;
     if (drawPoints.length > 1) {
       onCommitDrawing(buildDrawingLayerBounds(drawPoints));
     }
@@ -882,18 +1271,22 @@ export function CanvasStage({
     tapTrackerRef.current = null;
     pendingPatchRef.current = null;
     setInteraction(null);
+    setNodeMenu(null);
+    setEmptyCanvasMenu(null);
     onEditingTextIdChange(null);
     onSelectLayer(id);
     setLayerMenuId(id);
     try {
       navigator.vibrate?.(16);
     } catch {
-      // ignore if unsupported
+      // ignore
     }
   };
 
   const handleLayerPointerDown = (e: React.PointerEvent<HTMLDivElement>, layer: Layer) => {
-    if (zoomMode || drawMode || editingTextId === layer.id || pinchRef.current) return;
+    if (eyedropperTarget || zoomMode || drawMode || editingTextId === layer.id || pinchRef.current) {
+      return;
+    }
     if (multiTouchActiveRef.current || Date.now() < pinchCooldownUntilRef.current) return;
 
     const panInstead = shouldPanInsteadOfDrag({
@@ -912,14 +1305,12 @@ export function CanvasStage({
       wasPanPassThrough: panInstead,
     };
 
-    // Smart gesture intent: while zoomed in on touch, touching an UNSELECTED layer lets
-    // native scrolling pan the canvas smoothly instead of accidentally dragging it off-page!
-    if (panInstead) {
-      return;
-    }
+    if (panInstead) return;
 
     e.stopPropagation();
     setLayerMenuId(null);
+    setNodeMenu(null);
+    setEmptyCanvasMenu(null);
 
     const wasAlreadySelected = selectedId === layer.id;
     preTouchSelectedIdRef.current = selectedId;
@@ -927,14 +1318,13 @@ export function CanvasStage({
       lastSelectionAtRef.current = Date.now();
     }
     onSelectLayer(layer.id);
-    // Keep ref synced only when not in Zoom/Pan mode
     activeSelectedLayerRef.current = layer.visible !== false && !layer.locked ? layer : null;
     if (layer.locked || !canvasRef.current) return;
     e.preventDefault();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // ignore on synthetic events
+      // ignore
     }
     pendingPatchRef.current = null;
 
@@ -942,7 +1332,6 @@ export function CanvasStage({
       window.clearTimeout(longPressTimerRef.current);
       longPressTimerRef.current = null;
     }
-    // Only allow long-press-to-edit on an ALREADY selected text layer (never during pinch/pan!)
     if (layer.type === 'text' && wasAlreadySelected && e.pointerType === 'touch') {
       longPressTimerRef.current = window.setTimeout(() => {
         if (multiTouchActiveRef.current || pinchRef.current || zoomModeRef.current) return;
@@ -952,7 +1341,7 @@ export function CanvasStage({
         try {
           navigator.vibrate?.(18);
         } catch {
-          // ignore if unsupported
+          // ignore
         }
         onEditingTextIdChange(layer.id);
       }, 520);
@@ -997,11 +1386,10 @@ export function CanvasStage({
       setInteraction(null);
     }
     if (!down || down.id !== layer.id) return;
-    if (zoomMode || drawMode || editingTextId === layer.id) return;
+    if (eyedropperTarget || zoomMode || drawMode || editingTextId === layer.id) return;
     if (multiTouchActiveRef.current || pinchRef.current || Date.now() < pinchCooldownUntilRef.current) {
       return;
     }
-    // If finger moved > 10px, it was a deliberate pan or drag — NEVER trigger select/edit/menu!
     if (down.moved || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 10) {
       return;
     }
@@ -1017,13 +1405,11 @@ export function CanvasStage({
       return;
     }
 
-    // Select cleanly on single tap
     if (selectedId !== layer.id) {
       onSelectLayer(layer.id);
       lastSelectionAtRef.current = now;
     }
 
-    // Double-tap text layer (wait 220ms briefly so a 3rd tap opens the Layer Actions popup instead)
     if (nextCount === 2 && layer.type === 'text' && !layer.locked) {
       if (pendingEditTapTimerRef.current !== null) {
         window.clearTimeout(pendingEditTapTimerRef.current);
@@ -1047,7 +1433,7 @@ export function CanvasStage({
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // ignore on synthetic events
+      // ignore
     }
     pendingPatchRef.current = null;
     activePointerIdRef.current = e.pointerId;
@@ -1074,7 +1460,7 @@ export function CanvasStage({
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // ignore on synthetic events
+      // ignore
     }
     const rect = canvasRef.current.getBoundingClientRect();
     const cx = rect.left + ((layer.x + layer.w / 2) / 100) * rect.width;
@@ -1092,15 +1478,130 @@ export function CanvasStage({
     });
   };
 
+  const startDrawingMove = (e: React.PointerEvent<HTMLButtonElement>, layer: Layer) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (layer.locked || !canvasRef.current) return;
+    setNodeMenu(null);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    pendingPatchRef.current = null;
+    activePointerIdRef.current = e.pointerId;
+    setInteraction({
+      kind: 'move',
+      id: layer.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: layer.x,
+      origY: layer.y,
+      w: layer.w,
+      h: layer.h,
+      rect: canvasRef.current.getBoundingClientRect(),
+    });
+  };
+
+  const startNodeDrag = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    layer: Layer,
+    nodeIndex: number,
+    absNodes: DrawingNode[],
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (layer.locked || !canvasRef.current) return;
+    setNodeMenu(null);
+    cancelNodeLongPress();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const dot = absNodes[nodeIndex];
+    const timer = window.setTimeout(() => {
+      nodeLongPressRef.current = null;
+      activePointerIdRef.current = null;
+      pendingPatchRef.current = null;
+      setInteraction(null);
+      try {
+        navigator.vibrate?.(16);
+      } catch {
+        // ignore
+      }
+      setNodeMenu({
+        layerId: layer.id,
+        nodeIndex,
+        xPct: dot?.x ?? 50,
+        yPct: dot?.y ?? 50,
+      });
+    }, 480);
+
+    nodeLongPressRef.current = { timer, startX, startY, moved: false };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    pendingPatchRef.current = null;
+    activePointerIdRef.current = e.pointerId;
+    setInteraction({
+      kind: 'node',
+      id: layer.id,
+      nodeIndex,
+      absNodes,
+      origCenterX: layer.x + layer.w / 2,
+      origCenterY: layer.y + layer.h / 2,
+      rotate: layer.rotate || 0,
+      flipX: Boolean(layer.flipX),
+      flipY: Boolean(layer.flipY),
+      rect: canvasRef.current.getBoundingClientRect(),
+    });
+  };
+
+  const applyDrawingNodesUpdate = (layer: Layer, absNodes: DrawingNode[], recordUndo = true) => {
+    const repacked = repackDrawingNodes(absNodes);
+    onUpdateLayer(
+      layer.id,
+      {
+        x: repacked.x,
+        y: repacked.y,
+        w: repacked.w,
+        h: repacked.h,
+        nodes: repacked.nodes,
+        path: repacked.path,
+      },
+      recordUndo,
+    );
+  };
+
   const renderedWidth = Math.round(canvasWidth * (zoom / 100));
   const textScale = renderedWidth / 620;
   const offPageCount = page.layers.filter(
-    (l) => l.visible !== false && !l.locked && isLayerOutOfView(l),
+    (l) => l.visible !== false && !l.locked && !l.allowOutOfBounds && isLayerOutOfView(l),
   ).length;
+  const showBleedPrompt =
+    !drawMode &&
+    !zoomMode &&
+    !eyedropperTarget &&
+    !editingLayer &&
+    Boolean(activeSelectedLayer) &&
+    !activeSelectedLayer?.allowOutOfBounds &&
+    Boolean(activeSelectedLayer && isLayerOutOfView(activeSelectedLayer));
+
+  const mentionMatch = editingLayer
+    ? detectStoryMentionQuery(editingLayer.text || '', textSelection.start)
+    : null;
+  const mentionEntries = mentionMatch
+    ? filterStoryBibleEntries(storyBible, mentionMatch.category, mentionMatch.query)
+    : [];
+  const mentionCatMeta = mentionMatch
+    ? STORY_BIBLE_CATEGORIES.find((c) => c.id === mentionMatch.category)
+    : null;
+
   const stageTouchAction =
     zoomMode
       ? 'pan-x pan-y'
-      : drawMode || (activeSelectedLayer && zoom <= 100)
+      : drawMode || eyedropperTarget || (activeSelectedLayer && zoom <= 100)
         ? 'none'
         : 'pan-x pan-y';
   const effectiveShowStrip = showStrip && !layoutProfile.isKeyboardOpen && !focusTextEditing;
@@ -1127,227 +1628,245 @@ export function CanvasStage({
         ? 'Layout: Portrait (tap to switch)'
         : 'Layout: Landscape (tap to switch)';
 
+  // Bottom strip windowing (safe for 13,000+ pages!)
+  const totalPages = book.pages.length;
+  const STRIP_RADIUS = 24;
+  const stripStart = totalPages > 50 ? Math.max(0, pageIndex - STRIP_RADIUS) : 0;
+  const stripEnd =
+    totalPages > 50 ? Math.min(totalPages, stripStart + STRIP_RADIUS * 2 + 1) : totalPages;
+  const visibleStripPages = book.pages.slice(stripStart, stripEnd);
+
+  const handleStripJump = () => {
+    const n = Number.parseInt(stripJumpDraft, 10);
+    if (!Number.isFinite(n)) return;
+    onSelectPage(Math.max(0, Math.min(totalPages - 1, n - 1)));
+    setStripJumpDraft('');
+  };
+
   return (
     <section className="relative flex min-w-0 flex-1 flex-col bg-[#eae7e1] dark:bg-[#0d0f14] overflow-hidden">
-      {/* Compact Canvas Toolbar (hidden during mobile/landscape keyboard text editing to maximize visible book page) */}
+      {/* Compact Canvas Toolbar */}
       {!hideCanvasToolbar && (
-      <div
-        className={`flex shrink-0 items-center justify-between gap-0.5 sm:gap-2 border-b border-neutral-200/80 dark:border-white/[0.06] bg-white/70 dark:bg-[#12151d]/80 px-1 sm:px-3 backdrop-blur-sm overflow-x-auto ${
-          layoutProfile.chromeCompact ? 'h-9' : 'h-10 sm:h-11'
-        }`}
-      >
-        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={!canUndo}
-            aria-label="Undo"
-            title="Undo (Ctrl+Z)"
-            className="flex h-7 w-6 sm:w-7 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
-          >
-            <Undo2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={onRedo}
-            disabled={!canRedo}
-            aria-label="Redo"
-            title="Redo (Ctrl+Shift+Z)"
-            className="flex h-7 w-6 sm:w-7 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
-          >
-            <Redo2 className="h-3.5 w-3.5" />
-          </button>
-          <span className="hidden sm:inline mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
-          <button
-            type="button"
-            onClick={() => onZoomChange(100)}
-            title="Fit page"
-            aria-label="Fit page"
-            className="inline-flex h-7 items-center gap-1 rounded px-1 sm:px-2 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">Fit</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => onZoomChange(Math.max(MIN_ZOOM, zoom - 15))}
-            aria-label="Zoom out"
-            className="flex h-7 w-5 sm:w-7 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
-          >
-            <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-          </button>
-          <span className="w-7.5 sm:w-11 text-center font-mono text-[9.5px] sm:text-[11px] tabular-nums text-neutral-600 dark:text-neutral-400">
-            {zoom}%
-          </span>
-          <button
-            type="button"
-            onClick={() => onZoomChange(Math.min(MAX_ZOOM, zoom + 15))}
-            aria-label="Zoom in"
-            className="flex h-7 w-5 sm:w-7 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
-          >
-            <Plus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const next = !zoomMode;
-              zoomModeRef.current = next;
-              activePointerIdRef.current = null;
-              pendingPatchRef.current = null;
-              if (next) {
-                onEditingTextIdChange(null);
-                setLayerMenuId(null);
-                setInteraction(null);
+        <div
+          className={`flex shrink-0 items-center justify-between gap-0.5 sm:gap-1 border-b border-neutral-200/80 dark:border-white/[0.06] bg-white/70 dark:bg-[#12151d]/80 px-1 sm:px-2 backdrop-blur-sm overflow-x-auto ${
+            layoutProfile.chromeCompact ? 'h-9' : 'h-10 sm:h-11'
+          }`}
+        >
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={onUndo}
+              disabled={!canUndo}
+              aria-label="Undo"
+              title="Undo (Ctrl+Z)"
+              className="flex h-7 w-6 sm:w-6.5 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onRedo}
+              disabled={!canRedo}
+              aria-label="Redo"
+              title="Redo (Ctrl+Shift+Z)"
+              className="flex h-7 w-6 sm:w-6.5 items-center justify-center rounded text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
+            >
+              <Redo2 className="h-3.5 w-3.5" />
+            </button>
+            <span className="hidden sm:inline mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
+            <button
+              type="button"
+              onClick={() => onZoomChange(100)}
+              title="Fit page"
+              aria-label="Fit page"
+              className="inline-flex h-7 items-center gap-1 rounded px-1 sm:px-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] transition-colors whitespace-nowrap"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Fit</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onZoomChange(Math.max(MIN_ZOOM, zoom - 15))}
+              aria-label="Zoom out"
+              className="flex h-7 w-5 sm:w-6 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
+            >
+              <Minus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+            </button>
+            <span className="w-7.5 sm:w-9.5 text-center font-mono text-[9.5px] sm:text-[10.5px] tabular-nums text-neutral-600 dark:text-neutral-400">
+              {zoom}%
+            </span>
+            <button
+              type="button"
+              onClick={() => onZoomChange(Math.min(MAX_ZOOM, zoom + 15))}
+              aria-label="Zoom in"
+              className="flex h-7 w-5 sm:w-6 items-center justify-center rounded text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]"
+            >
+              <Plus className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !zoomMode;
+                zoomModeRef.current = next;
+                activePointerIdRef.current = null;
+                pendingPatchRef.current = null;
+                if (next) {
+                  onEditingTextIdChange(null);
+                  setLayerMenuId(null);
+                  setNodeMenu(null);
+                  setInteraction(null);
+                }
+                setZoomMode(next);
+              }}
+              aria-label="Zoom and pan mode"
+              aria-pressed={zoomMode}
+              title={
+                zoomMode
+                  ? 'Exit Zoom & Pan mode'
+                  : 'Zoom & Pan mode — drag freely without moving or editing layers'
               }
-              setZoomMode(next);
-            }}
-            aria-label="Zoom and pan mode"
-            aria-pressed={zoomMode}
-            title={
-              zoomMode
-                ? 'Exit Zoom & Pan mode'
-                : 'Zoom & Pan mode — drag freely without moving or editing layers'
-            }
-            className={`flex h-7 w-6 sm:w-auto items-center justify-center gap-1 rounded sm:px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              zoomMode
-                ? 'bg-[#d9a45b] text-[#111318] shadow-sm'
-                : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
-            }`}
-          >
-            <Search className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Pan</span>
-          </button>
-          <span className="hidden sm:inline mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
-          <button
-            type="button"
-            onClick={onSnapSelectedToPage}
-            aria-label="Snap back to canvas"
-            title={
-              offPageCount > 0
-                ? `Pull ${offPageCount} off-canvas layer${offPageCount === 1 ? '' : 's'} back into view`
-                : 'Pull any out-of-view layer back inside the page'
-            }
-            className={`inline-flex h-7 items-center gap-0.5 sm:gap-1 rounded px-1 sm:px-2 text-xs font-medium transition-colors whitespace-nowrap ${
-              offPageCount > 0
-                ? 'bg-[#d9a45b] text-[#111318] shadow-sm hover:bg-[#e5b46e]'
-                : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
-            }`}
-          >
-            <LocateFixed className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden lg:inline">Snap back</span>
-            {offPageCount > 0 && (
-              <span className="rounded-full bg-[#111318]/20 px-1 font-mono text-[9px] sm:text-[10px] font-bold tabular-nums leading-4">
-                {offPageCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={onToggleGuides}
-            aria-label="Toggle margin safe guides"
-            title="Toggle margin safe guides"
-            className={`inline-flex h-7 w-6 sm:w-7 lg:w-auto items-center justify-center gap-1.5 rounded lg:px-2 text-xs font-medium transition-colors whitespace-nowrap ${
-              showGuides
-                ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
-                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
-            }`}
-          >
-            <Grid3X3 className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">Guides</span>
-          </button>
-          <button
-            type="button"
-            onClick={onToggleGridSnap}
-            aria-label="Snap layers to grid while dragging"
-            title="Snap layers to grid while dragging"
-            className={`inline-flex h-7 w-6 sm:w-7 lg:w-auto items-center justify-center gap-1.5 rounded lg:px-2 text-xs font-medium transition-colors whitespace-nowrap ${
-              gridSnap
-                ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
-                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
-            }`}
-          >
-            <Magnet className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">Snap</span>
-          </button>
-          <span className="hidden sm:inline mx-0.5 sm:mx-1 h-4 w-px bg-neutral-200 dark:bg-white/10" />
-          {/* Mobile compact layout cycle button (keeps all toolbar actions visible inside 360px!) */}
-          <button
-            type="button"
-            onClick={cycleLayoutMode}
-            title={layoutTitle}
-            aria-label={layoutTitle}
-            className="sm:hidden inline-flex h-7 w-6 items-center justify-center rounded border border-neutral-200/80 dark:border-white/10 bg-neutral-100/80 dark:bg-white/[0.04] text-[#9a6b2b] dark:text-[#e5b874]"
-          >
-            <LayoutIcon className={`h-3.5 w-3.5 ${layoutPreference === 'landscape' ? 'rotate-90' : ''}`} />
-          </button>
-          {/* Desktop/Tablet Layout Orientation Mode Switcher */}
-          <div
-            role="group"
-            aria-label="Layout orientation"
-            className="hidden sm:flex items-center rounded border border-neutral-200/90 dark:border-white/10 bg-neutral-100/80 dark:bg-white/[0.04] p-0.5"
-          >
-            {(
-              [
-                { id: 'auto', label: 'Auto', title: 'Automatic responsive layout', icon: Monitor },
-                { id: 'portrait', label: 'Port', title: 'Portrait layout', icon: Smartphone },
-                { id: 'landscape', label: 'Land', title: 'Landscape layout', icon: Smartphone },
-              ] as const
-            ).map(({ id, label, title, icon: Icon }) => {
-              const active = layoutPreference === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  title={title}
-                  aria-label={title}
-                  aria-pressed={active}
-                  onClick={() => onLayoutPreferenceChange(id)}
-                  className={`inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
-                    active
-                      ? 'bg-white dark:bg-[#232836] text-[#9a6b2b] dark:text-[#e5b874] shadow-sm'
-                      : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
-                  }`}
-                >
-                  <Icon
-                    className={`h-3 w-3 shrink-0 ${id === 'landscape' ? 'rotate-90' : ''}`}
-                  />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
+              className={`flex h-7 w-6 sm:w-auto items-center justify-center gap-1 rounded sm:px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                zoomMode
+                  ? 'bg-[#d9a45b] text-[#111318] shadow-sm'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Pan</span>
+            </button>
+            <span className="hidden sm:inline mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
+            <button
+              type="button"
+              onClick={onSnapSelectedToPage}
+              aria-label="Snap back to canvas"
+              title={
+                offPageCount > 0
+                  ? `Restore ${offPageCount} extended layer${offPageCount === 1 ? '' : 's'} back inside the page`
+                  : 'Restore selected or off-page layers back inside the page'
+              }
+              className={`inline-flex h-7 items-center gap-0.5 sm:gap-1 rounded px-1 sm:px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                offPageCount > 0
+                  ? 'bg-[#d9a45b] text-[#111318] shadow-sm hover:bg-[#e5b46e]'
+                  : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <LocateFixed className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden lg:inline">Snap back</span>
+              {offPageCount > 0 && (
+                <span className="rounded-full bg-[#111318]/20 px-1 font-mono text-[9px] sm:text-[10px] font-bold tabular-nums leading-4">
+                  {offPageCount}
+                </span>
+              )}
+            </button>
           </div>
-          <span className="hidden sm:inline mx-0.5 sm:mx-1 h-4 w-px bg-neutral-200 dark:bg-white/10" />
-          <button
-            type="button"
-            onClick={onAddPage}
-            aria-label="Add page"
-            className="inline-flex h-7 w-6 sm:w-7 lg:w-auto items-center justify-center gap-1 rounded lg:px-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] whitespace-nowrap"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">Page</span>
-          </button>
-          <button
-            type="button"
-            onClick={onToggleStrip}
-            title="Toggle page strip"
-            aria-label={`Toggle page strip (${book.pages.length} pages)`}
-            className={`inline-flex h-7 items-center gap-0.5 sm:gap-1 rounded px-1 sm:px-2 text-xs font-medium whitespace-nowrap ${
-              effectiveShowStrip
-                ? 'bg-neutral-200/80 dark:bg-white/[0.08] text-neutral-900 dark:text-white'
-                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
-            }`}
-          >
-            <LayoutGrid className="h-3.5 w-3.5" />
-            <span className="font-mono text-[10px] sm:text-[11px] tabular-nums">{book.pages.length}</span>
-          </button>
+
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleGuides}
+              aria-label="Toggle margin safe guides"
+              title="Toggle margin safe guides"
+              className={`inline-flex h-7 w-6 sm:w-7 lg:w-auto items-center justify-center gap-1 rounded lg:px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                showGuides
+                  ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                  : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <Grid3X3 className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Guides</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleGridSnap}
+              aria-label="Snap layers to grid while dragging"
+              title="Snap layers to grid while dragging"
+              className={`inline-flex h-7 w-6 sm:w-7 lg:w-auto items-center justify-center gap-1 rounded lg:px-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                gridSnap
+                  ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                  : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <Magnet className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Snap</span>
+            </button>
+            <span className="hidden sm:inline mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
+            <button
+              type="button"
+              onClick={cycleLayoutMode}
+              title={layoutTitle}
+              aria-label={layoutTitle}
+              className="sm:hidden inline-flex h-7 w-6 items-center justify-center rounded border border-neutral-200/80 dark:border-white/10 bg-neutral-100/80 dark:bg-white/[0.04] text-[#9a6b2b] dark:text-[#e5b874]"
+            >
+              <LayoutIcon
+                className={`h-3.5 w-3.5 ${layoutPreference === 'landscape' ? 'rotate-90' : ''}`}
+              />
+            </button>
+            <div
+              role="group"
+              aria-label="Layout orientation"
+              className="hidden sm:flex items-center rounded border border-neutral-200/90 dark:border-white/10 bg-neutral-100/80 dark:bg-white/[0.04] p-0.5"
+            >
+              {(
+                [
+                  { id: 'auto', label: 'Auto', title: 'Automatic responsive layout', icon: Monitor },
+                  { id: 'portrait', label: 'Port', title: 'Portrait layout', icon: Smartphone },
+                  { id: 'landscape', label: 'Land', title: 'Landscape layout', icon: Smartphone },
+                ] as const
+              ).map(({ id, label, title, icon: Icon }) => {
+                const active = layoutPreference === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    title={title}
+                    aria-label={title}
+                    aria-pressed={active}
+                    onClick={() => onLayoutPreferenceChange(id)}
+                    className={`inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-white dark:bg-[#232836] text-[#9a6b2b] dark:text-[#e5b874] shadow-sm'
+                        : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <Icon
+                      className={`h-3 w-3 shrink-0 ${id === 'landscape' ? 'rotate-90' : ''}`}
+                    />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <span className="hidden sm:inline mx-0.5 h-4 w-px bg-neutral-200 dark:bg-white/10" />
+            <button
+              type="button"
+              onClick={onAddPage}
+              aria-label="Add page"
+              className="inline-flex h-7 w-6 sm:w-7 lg:w-auto items-center justify-center gap-1 rounded lg:px-1.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08] whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Page</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleStrip}
+              title="Toggle page strip"
+              aria-label={`Toggle page strip (${book.pages.length} pages)`}
+              className={`inline-flex h-7 items-center gap-0.5 sm:gap-1 rounded px-1 sm:px-1.5 text-xs font-medium whitespace-nowrap ${
+                effectiveShowStrip
+                  ? 'bg-neutral-200/80 dark:bg-white/[0.08] text-neutral-900 dark:text-white'
+                  : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span className="font-mono text-[10px] sm:text-[11px] tabular-nums">
+                {book.pages.length}
+              </span>
+            </button>
+          </div>
         </div>
-      </div>
       )}
 
-      {/* Compact formatting-only toolbar while writing directly on the book canvas */}
+      {/* Formatting-only toolbar while editing canvas text */}
       {editingLayer && (
         <TextEditorBar
           layer={editingLayer}
@@ -1360,46 +1879,145 @@ export function CanvasStage({
         />
       )}
 
-      {/* Live Brush Floating Bar (only visible while drawing) */}
-      {drawMode && (
-        <div className="absolute left-1/2 top-14 z-20 flex -translate-x-1/2 items-center gap-3 rounded-lg border border-neutral-200 dark:border-white/12 bg-white dark:bg-[#1a1d27] px-3 py-2 shadow-lg">
-          <div className="flex items-center gap-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-100 whitespace-nowrap">
-            <PenTool className="h-3.5 w-3.5 text-[#d9a45b]" />
-            <span>Draw mode</span>
-          </div>
-          <input
-            type="color"
-            value={brush.color}
-            onChange={(e) => onBrushChange({ ...brush, color: e.target.value })}
-            aria-label="Brush color"
-            className="h-6 w-7 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
-          />
-          <label className="flex items-center gap-1.5 text-[11px] text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
-            <span>Size</span>
-            <input
-              type="range"
-              min={1}
-              max={18}
-              value={brush.width}
-              onChange={(e) => onBrushChange({ ...brush, width: Number(e.target.value) })}
-              className="studio-slider w-20"
-            />
-            <span className="w-5 font-mono tabular-nums text-neutral-800 dark:text-neutral-200">
-              {brush.width}
+      {/* Story Bible @/ch Mention Autocomplete Picker */}
+      {editingLayer && mentionMatch && (
+        <div
+          role="listbox"
+          aria-label={`Story Bible ${mentionCatMeta?.label || ''}`}
+          className="z-40 flex flex-col gap-1 border-b border-[#d9a45b]/50 bg-white dark:bg-[#171b25] px-3 py-2 shadow-lg"
+        >
+          <div className="flex items-center justify-between text-[10px] font-semibold text-[#9a6b2b] dark:text-[#e5b874]">
+            <span className="inline-flex items-center gap-1">
+              <BookMarked className="h-3 w-3" />
+              {mentionCatMeta?.label || 'Story Bible'} ({mentionMatch.shortcut})
             </span>
-          </label>
+            {mentionMatch.query && (
+              <span className="font-mono text-neutral-500">Filter: “{mentionMatch.query}”</span>
+            )}
+          </div>
+          {mentionEntries.length === 0 ? (
+            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+              No {mentionCatMeta?.label.toLowerCase()} match yet — add entries in the Bible tab.
+            </p>
+          ) : (
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {mentionEntries.slice(0, 8).map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  role="option"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => onInsertStoryMention?.(editingLayer.id, mentionMatch, entry)}
+                  className="flex max-w-[200px] shrink-0 flex-col items-start rounded-md border border-neutral-200 dark:border-white/12 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1 text-left hover:border-[#d9a45b] hover:bg-[#d9a45b]/10 transition-colors"
+                >
+                  <span className="truncate max-w-full text-xs font-bold text-neutral-900 dark:text-neutral-100">
+                    {entry.name}
+                  </span>
+                  {entry.synopsis && (
+                    <span className="truncate max-w-full text-[10px] text-neutral-500 dark:text-neutral-400">
+                      {entry.synopsis}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Canvas Eyedropper Sampling Banner */}
+      {eyedropperTarget && (
+        <div
+          role="region"
+          aria-label="Eyedropper active"
+          className="absolute left-1/2 top-12 z-40 flex -translate-x-1/2 items-center gap-2 rounded-lg border border-[#d9a45b] bg-[#14171f]/95 px-3 py-1.5 text-xs text-[#f2f0ec] shadow-xl whitespace-nowrap"
+        >
+          <Pipette className="h-3.5 w-3.5 text-[#d9a45b]" />
+          <span>Tap anywhere on page to sample color</span>
           <button
             type="button"
-            onClick={onExitDrawMode}
-            className="inline-flex h-6 items-center gap-1 rounded bg-neutral-100 dark:bg-white/10 px-2 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-white/20"
+            onClick={() => onCancelEyedropper?.()}
+            className="rounded bg-white/10 px-2 py-0.5 text-[11px] font-medium hover:bg-white/20"
           >
-            <X className="h-3 w-3" />
-            <span>Done</span>
+            Cancel
           </button>
         </div>
       )}
 
-      {/* Zoom & Pan Mode Floating Bar (free navigation — zero accidental drags or edits) */}
+      {/* Live Brush Floating Bar (7 Brush Styles + Eraser) */}
+      {drawMode && (
+        <div className="absolute left-1/2 top-12 z-30 flex w-max max-w-[95vw] -translate-x-1/2 flex-col gap-1.5 rounded-xl border border-neutral-200 dark:border-white/12 bg-white/95 dark:bg-[#1a1d27]/95 px-3 py-2 shadow-xl backdrop-blur-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-800 dark:text-neutral-100 whitespace-nowrap">
+              <PenTool className="h-3.5 w-3.5 text-[#d9a45b]" />
+              <span>{brush.eraser ? 'Eraser' : 'Draw'}</span>
+            </div>
+            <input
+              type="color"
+              value={brush.color}
+              disabled={brush.eraser}
+              onChange={(e) => onBrushChange({ ...brush, color: e.target.value, eraser: false })}
+              aria-label="Brush color"
+              className="h-6 w-7 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent disabled:opacity-40"
+            />
+            <PrecisionHoldSlider
+              compact
+              label="Size"
+              ariaLabel="Brush size"
+              min={1}
+              max={18}
+              unit="px"
+              value={brush.width}
+              onChange={(val) => onBrushChange({ ...brush, width: val })}
+            />
+            <button
+              type="button"
+              aria-pressed={brush.eraser}
+              onClick={() => onBrushChange({ ...brush, eraser: !brush.eraser })}
+              className={`inline-flex h-7 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors ${
+                brush.eraser
+                  ? 'border-[#d9a45b] bg-[#d9a45b] text-[#111318]'
+                  : 'border-neutral-200 dark:border-white/15 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]'
+              }`}
+            >
+              <Eraser className="h-3.5 w-3.5" />
+              <span>Eraser</span>
+            </button>
+            <button
+              type="button"
+              onClick={onExitDrawMode}
+              className="inline-flex h-7 items-center gap-1 rounded bg-neutral-100 dark:bg-white/10 px-2.5 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-white/20"
+            >
+              <X className="h-3 w-3" />
+              <span>Done</span>
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-1 border-t border-neutral-200/70 dark:border-white/[0.06] pt-1.5">
+            {BRUSH_STYLE_OPTIONS.map((opt) => {
+              const active = !brush.eraser && brush.style === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  title={opt.desc}
+                  onClick={() =>
+                    onBrushChange({ ...brush, style: opt.id, eraser: false })
+                  }
+                  className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                    active
+                      ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
+                      : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Zoom & Pan Mode Floating Bar */}
       {zoomMode && (
         <div
           role="region"
@@ -1445,7 +2063,7 @@ export function CanvasStage({
         </div>
       )}
 
-      {/* Triple-tap / Triple-click Layer Actions Popup */}
+      {/* Triple-tap / Triple-click Layer Actions Popup (including Z-order for ALL layers & drawings) */}
       {menuLayer && (
         <div
           role="menu"
@@ -1548,6 +2166,61 @@ export function CanvasStage({
               </button>
             )}
           </div>
+          {onReorderLayerOrder && page.layers.length > 1 && (
+            <div className="flex items-center justify-center gap-1 border-t border-neutral-200/70 dark:border-white/[0.08] bg-neutral-50/70 dark:bg-white/[0.03] px-2 py-1">
+              <span className="mr-1 text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
+                Order:
+              </span>
+              {(
+                [
+                  { mode: 'front', label: 'Front', icon: ArrowUpToLine },
+                  { mode: 'up', label: 'Up', icon: ArrowUp },
+                  { mode: 'down', label: 'Down', icon: ArrowDown },
+                  { mode: 'back', label: 'Back', icon: ArrowDownToLine },
+                ] as const
+              ).map(({ mode, label, icon: Icon }) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const targetId = menuLayer.id;
+                    setLayerMenuId(null);
+                    onReorderLayerOrder(targetId, mode);
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-neutral-700 dark:text-neutral-200 hover:bg-[#d9a45b]/20"
+                >
+                  <Icon className="h-3 w-3 text-[#9a6b2b] dark:text-[#e5b874]" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Smart Out-of-Bounds Bleed Prompt */}
+      {showBleedPrompt && activeSelectedLayer && (
+        <div
+          role="region"
+          aria-label="Out of bounds confirmation"
+          className="absolute bottom-3 left-1/2 z-40 flex w-max max-w-[94vw] -translate-x-1/2 items-center gap-2.5 rounded-lg border border-[#d9a45b]/70 bg-[#14171f]/95 px-3 py-2 text-xs text-[#f2f0ec] shadow-2xl"
+        >
+          <span className="font-medium">Extended past page — keep bleed?</span>
+          <button
+            type="button"
+            onClick={() => onApproveOutOfBounds?.(activeSelectedLayer.id)}
+            className="rounded bg-[#d9a45b] px-2.5 py-1 text-[11px] font-semibold text-[#111318] hover:bg-[#e5b46e]"
+          >
+            Yes, keep
+          </button>
+          <button
+            type="button"
+            onClick={() => onRestoreSafeBounds?.(activeSelectedLayer.id)}
+            className="rounded border border-white/20 px-2.5 py-1 text-[11px] font-medium text-neutral-200 hover:bg-white/10"
+          >
+            No, restore
+          </button>
         </div>
       )}
 
@@ -1557,7 +2230,11 @@ export function CanvasStage({
         data-testid="canvas-stage-wrapper"
         style={{ touchAction: stageTouchAction, overscrollBehavior: 'contain' }}
         className={`studio-dot-grid relative flex flex-1 overflow-auto ${deskPadClass} ${
-          zoomMode ? 'cursor-grab active:cursor-grabbing' : ''
+          eyedropperTarget
+            ? 'cursor-crosshair'
+            : zoomMode
+              ? 'cursor-grab active:cursor-grabbing'
+              : ''
         }`}
         onPointerDown={(e) => {
           if (zoomMode && e.pointerType === 'mouse' && wrapRef.current) {
@@ -1573,6 +2250,8 @@ export function CanvasStage({
             onSelectLayer(null);
             onEditingTextIdChange(null);
             setLayerMenuId(null);
+            setNodeMenu(null);
+            setEmptyCanvasMenu(null);
           }
         }}
         onPointerMove={(e) => {
@@ -1596,17 +2275,18 @@ export function CanvasStage({
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
+          onPointerCancel={handleStagePointerUp}
           style={{
             width: `${renderedWidth}px`,
-            aspectRatio: `${book.pageSize.width} / ${book.pageSize.height}`,
+            aspectRatio: `${book.pageSize?.width || 8.5} / ${book.pageSize?.height || 11}`,
             background: page.background || '#fffdf8',
             touchAction: stageTouchAction,
           }}
           className={`m-auto relative shrink-0 shadow-[0_24px_70px_rgba(0,0,0,0.28)] dark:shadow-[0_28px_80px_rgba(0,0,0,0.62)] transition-shadow ${
-            drawMode ? 'cursor-crosshair ring-2 ring-[#d9a45b]' : ''
+            drawMode || eyedropperTarget ? 'cursor-crosshair ring-2 ring-[#d9a45b]' : ''
           }`}
         >
-          {/* Safe-area margin & center guides */}
+          {/* Margin & center alignment guides */}
           {showGuides && (
             <div className="pointer-events-none absolute inset-[7%] z-10 border border-dashed border-[#8a704c]/40" />
           )}
@@ -1617,132 +2297,326 @@ export function CanvasStage({
             <div className="pointer-events-none absolute inset-x-0 top-1/2 z-30 h-px -translate-y-1/2 bg-[#d9a45b]" />
           )}
 
-          {/* Layer Stack (clipped at exact page border in true document z-order so canvas matches thumbnails, preview, PDF, and PNG) */}
+          {/* Layer Stack */}
           <div className="absolute inset-0 overflow-hidden pointer-events-none">
-          {page.layers.map((layer) => {
-            if (layer.visible === false) return null;
-            const isInteracting = interaction?.id === layer.id;
-            const isEditing = editingTextId === layer.id;
-            const isSelected = layer.id === selectedId;
-            const allowDirectTouchDrag = !layer.locked && !drawMode && !isEditing && !zoomMode && (zoom <= 100 || isSelected);
+            {page.layers.map((layer) => {
+              if (layer.visible === false) return null;
+              const isInteracting = interaction?.id === layer.id;
+              const isEditing = editingTextId === layer.id;
+              const isSelected = layer.id === selectedId;
+              const allowDirectTouchDrag =
+                !layer.locked &&
+                !drawMode &&
+                !eyedropperTarget &&
+                !isEditing &&
+                !zoomMode &&
+                (zoom <= 100 || isSelected);
 
-            return (
-              <div
-                key={layer.id}
-                role="group"
-                aria-label={layer.name}
-                data-layer-id={layer.id}
-                onPointerDown={(e) => handleLayerPointerDown(e, layer)}
-                onPointerMove={handleLayerPointerMove}
-                onPointerUp={(e) => handleLayerPointerUp(e, layer)}
-                onPointerCancel={() => {
-                  activePointerIdRef.current = null;
-                  layerPointerDownRef.current = null;
-                  pendingPatchRef.current = null;
-                  setInteraction(null);
-                }}
-                onClick={(e) => {
-                  if (zoomMode || drawMode || editingTextId === layer.id) return;
-                  if (e.detail === 3) {
-                    e.stopPropagation();
-                    openLayerMenu(layer.id);
-                  }
-                }}
-                onDoubleClick={(e) => {
-                  if (
-                    zoomMode ||
-                    multiTouchActiveRef.current ||
-                    Date.now() < pinchCooldownUntilRef.current
-                  ) {
-                    return;
-                  }
-                  if (layer.type === 'text' && !layer.locked) {
-                    e.stopPropagation();
-                    // Defer briefly so a 3rd click/tap opens the Layer Actions popup without shifting the page first
-                    if (pendingEditTapTimerRef.current === null) {
-                      onSelectLayer(layer.id);
-                      pendingEditTapTimerRef.current = window.setTimeout(() => {
-                        pendingEditTapTimerRef.current = null;
-                        if (multiTouchActiveRef.current || pinchRef.current || zoomModeRef.current) {
-                          return;
-                        }
-                        onBeginInteraction();
-                        onEditingTextIdChangeRef.current(layer.id);
-                      }, 220);
+              return (
+                <div
+                  key={layer.id}
+                  role="group"
+                  aria-label={layer.name}
+                  data-layer-id={layer.id}
+                  onPointerDown={(e) => handleLayerPointerDown(e, layer)}
+                  onPointerMove={handleLayerPointerMove}
+                  onPointerUp={(e) => handleLayerPointerUp(e, layer)}
+                  onPointerCancel={() => {
+                    activePointerIdRef.current = null;
+                    layerPointerDownRef.current = null;
+                    pendingPatchRef.current = null;
+                    setInteraction(null);
+                  }}
+                  onClick={(e) => {
+                    if (eyedropperTarget || zoomMode || drawMode || editingTextId === layer.id) return;
+                    if (e.detail === 3) {
+                      e.stopPropagation();
+                      openLayerMenu(layer.id);
                     }
-                  }
-                }}
-                style={{
-                  left: `${layer.x}%`,
-                  top: `${layer.y}%`,
-                  width: `${layer.w}%`,
-                  height: `${layer.h}%`,
-                  ...buildLayerVisualStyle(layer, textScale),
-                  touchAction: allowDirectTouchDrag ? 'none' : 'pan-x pan-y',
-                  pointerEvents: zoomMode ? 'none' : 'auto',
-                  willChange: isInteracting ? 'left, top, width, height, transform' : undefined,
-                  zIndex: isEditing ? 35 : undefined,
-                }}
-                className={`absolute ${
-                  zoomMode
-                    ? 'cursor-grab'
-                    : layer.locked
-                      ? 'cursor-default'
-                      : isEditing
-                        ? 'cursor-text'
-                        : isInteracting
-                          ? 'cursor-grabbing'
-                          : 'cursor-grab'
-                } ${
-                  zoomMode || isSelected || isEditing
-                    ? ''
-                    : 'hover:outline hover:outline-1 hover:outline-[#d9a45b]/60'
-                }`}
-              >
-                <LayerContent
-                  layer={layer}
-                  scale={textScale}
-                  interactive={isEditing}
-                  isEditingText={isEditing}
-                  selectionRange={isEditing ? textSelection : null}
-                  onTextChange={(nextText, nextSpans) => {
-                    onUpdateLayer(layer.id, { text: nextText, textSpans: nextSpans }, true);
                   }}
-                  onSelectionChange={(range) => {
-                    setTextSelection((prev) =>
-                      prev.start === range.start && prev.end === range.end ? prev : range,
-                    );
-                  }}
-                  onOverflowCheck={({ scrollHeight, clientHeight, text }) => {
-                    if (scrollHeight > clientHeight + 10 && text.trim().length > 20) {
-                      const prevLen = overflowNotifiedLenRef.current[layer.id] ?? 0;
-                      // Trigger prompt on meaningful overflow growth (paste or continued typing)
-                      if (text.length - prevLen >= 12 || prevLen === 0) {
-                        overflowNotifiedLenRef.current[layer.id] = text.length;
-                        const visibleFraction = Math.max(
-                          0.2,
-                          Math.min(0.92, clientHeight / Math.max(1, scrollHeight)),
-                        );
-                        onTextOverflow(layer.id, text, visibleFraction);
+                  onDoubleClick={(e) => {
+                    if (
+                      eyedropperTarget ||
+                      zoomMode ||
+                      multiTouchActiveRef.current ||
+                      Date.now() < pinchCooldownUntilRef.current
+                    ) {
+                      return;
+                    }
+                    if (layer.type === 'text' && !layer.locked) {
+                      e.stopPropagation();
+                      if (pendingEditTapTimerRef.current === null) {
+                        onSelectLayer(layer.id);
+                        pendingEditTapTimerRef.current = window.setTimeout(() => {
+                          pendingEditTapTimerRef.current = null;
+                          if (multiTouchActiveRef.current || pinchRef.current || zoomModeRef.current) {
+                            return;
+                          }
+                          onBeginInteraction();
+                          onEditingTextIdChangeRef.current(layer.id);
+                        }, 220);
                       }
-                    } else if (scrollHeight <= clientHeight + 4) {
-                      overflowNotifiedLenRef.current[layer.id] = 0;
                     }
                   }}
-                  onFinishEdit={() => onEditingTextIdChange(null)}
-                />
-              </div>
-            );
-          })}
+                  style={{
+                    left: `${layer.x}%`,
+                    top: `${layer.y}%`,
+                    width: `${layer.w}%`,
+                    height: `${layer.h}%`,
+                    ...buildLayerVisualStyle(layer, textScale),
+                    touchAction: allowDirectTouchDrag ? 'none' : 'pan-x pan-y',
+                    pointerEvents: zoomMode || eyedropperTarget || drawMode ? 'none' : 'auto',
+                    willChange: isInteracting ? 'left, top, width, height, transform' : undefined,
+                    zIndex: isEditing ? 35 : undefined,
+                  }}
+                  className={`absolute ${
+                    eyedropperTarget
+                      ? 'cursor-crosshair'
+                      : zoomMode
+                        ? 'cursor-grab'
+                        : layer.locked
+                          ? 'cursor-default'
+                          : isEditing
+                            ? 'cursor-text'
+                            : isInteracting
+                              ? 'cursor-grabbing'
+                              : 'cursor-grab'
+                  } ${
+                    zoomMode || eyedropperTarget || isSelected || isEditing || layer.type === 'drawing'
+                      ? ''
+                      : 'hover:outline hover:outline-1 hover:outline-[#d9a45b]/60'
+                  }`}
+                >
+                  <LayerContent
+                    layer={layer}
+                    scale={textScale}
+                    interactive={isEditing}
+                    isEditingText={isEditing}
+                    selectionRange={isEditing ? textSelection : null}
+                    pendingCaretPos={isEditing ? pendingCaretPos : null}
+                    onTextChange={(nextText, nextSpans) => {
+                      onUpdateLayer(layer.id, { text: nextText, textSpans: nextSpans }, true);
+                    }}
+                    onSelectionChange={(range) => {
+                      setTextSelection((prev) =>
+                        prev.start === range.start && prev.end === range.end ? prev : range,
+                      );
+                    }}
+                    onOverflowCheck={({ scrollHeight, clientHeight, text }) => {
+                      if (scrollHeight > clientHeight + 10 && text.trim().length > 20) {
+                        const prevLen = overflowNotifiedLenRef.current[layer.id] ?? 0;
+                        if (text.length - prevLen >= 12 || prevLen === 0) {
+                          overflowNotifiedLenRef.current[layer.id] = text.length;
+                          const visibleFraction = Math.max(
+                            0.2,
+                            Math.min(0.92, clientHeight / Math.max(1, scrollHeight)),
+                          );
+                          onTextOverflow(layer.id, text, visibleFraction);
+                        }
+                      } else if (scrollHeight <= clientHeight + 4) {
+                        overflowNotifiedLenRef.current[layer.id] = 0;
+                      }
+                    }}
+                    onFinishEdit={() => onEditingTextIdChange(null)}
+                  />
+                </div>
+              );
+            })}
           </div>
 
-          {/* Separate sharp z-30 selection outline & handles overlay (never alters layer z-order or inherits blur/opacity) */}
+          {/* Interactive Vector Node Dots for Selected Drawing Layer (NO rectangular bounding box!) */}
           {(() => {
             const sel =
-              !drawMode && selectedId
+              !drawMode && !eyedropperTarget && selectedId
                 ? page.layers.find((l) => l.id === selectedId && l.visible !== false)
                 : null;
-            if (!sel || editingTextId === sel.id || zoomMode) return null;
+            if (!sel || sel.type !== 'drawing' || zoomMode) return null;
+
+            const absNodes = getLayerAbsNodes(sel);
+            const normNodes =
+              Array.isArray(sel.nodes) && sel.nodes.length >= 2
+                ? sel.nodes
+                : absNodes.map((n) => ({
+                    x: ((n.x - sel.x) / Math.max(0.1, sel.w)) * 100,
+                    y: ((n.y - sel.y) / Math.max(0.1, sel.h)) * 100,
+                    mode: n.mode || 'smooth',
+                  }));
+            return (
+              <div className="pointer-events-none absolute inset-0 z-30">
+                {/* Subtle Move / Actions grip above stroke without drawing any rectangular outline */}
+                {!sel.locked && (
+                  <button
+                    type="button"
+                    data-drawing-move=""
+                    aria-label={`Move ${sel.name}`}
+                    style={{
+                      left: `${sel.x + sel.w / 2}%`,
+                      top: `${Math.max(1, sel.y - 4)}%`,
+                      touchAction: 'none',
+                    }}
+                    onPointerDown={(e) => startDrawingMove(e, sel)}
+                    className="pointer-events-auto absolute -translate-x-1/2 -translate-y-full inline-flex items-center gap-1 rounded bg-[#14171f]/90 px-2 py-0.5 text-[10px] font-semibold text-[#f2d09a] ring-1 ring-[#d9a45b]/70 shadow-md hover:bg-[#1f2432] whitespace-nowrap cursor-grab active:cursor-grabbing"
+                  >
+                    <Move className="h-2.5 w-2.5 text-[#d9a45b]" />
+                    <span>{sel.name}</span>
+                  </button>
+                )}
+
+                {/* Skeleton Spine + On-Curve Draggable Dots in exact layer box + transform */}
+                <div
+                  data-drawing-overlay=""
+                  style={{
+                    left: `${sel.x}%`,
+                    top: `${sel.y}%`,
+                    width: `${sel.w}%`,
+                    height: `${sel.h}%`,
+                    transform: buildLayerTransform(sel) || undefined,
+                  }}
+                  className="pointer-events-none absolute"
+                >
+                  <svg
+                    data-drawing-skeleton=""
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                    className="pointer-events-none block h-full w-full overflow-visible"
+                  >
+                    <path
+                      d={sel.path || ''}
+                      fill="none"
+                      stroke="rgba(217, 164, 91, 0.92)"
+                      strokeWidth="1.6"
+                      strokeDasharray="3.5 2.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </svg>
+
+                  {!sel.locked &&
+                    normNodes.map((node, nodeIdx) => (
+                      <button
+                        key={`${sel.id}-node-${nodeIdx}`}
+                        type="button"
+                        data-drawing-node-idx={nodeIdx}
+                        aria-label={`Path dot ${nodeIdx + 1}`}
+                        title="Drag to reshape · Hold or right-click for node options"
+                        style={{
+                          left: `${node.x}%`,
+                          top: `${node.y}%`,
+                          touchAction: 'none',
+                        }}
+                        onPointerDown={(e) => startNodeDrag(e, sel, nodeIdx, absNodes)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const abs = absNodes[nodeIdx];
+                          setNodeMenu({
+                            layerId: sel.id,
+                            nodeIndex: nodeIdx,
+                            xPct: abs?.x ?? sel.x + (node.x / 100) * sel.w,
+                            yPct: abs?.y ?? sel.y + (node.y / 100) * sel.h,
+                          });
+                        }}
+                        className="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center focus-visible:outline-none"
+                      >
+                        <span
+                          className={`h-3 w-3 border-2 shadow-sm transition-transform hover:scale-125 ${
+                            node.mode === 'spike'
+                              ? 'rotate-45 border-white bg-[#d9a45b]'
+                              : 'rounded-full border-[#d9a45b] bg-white'
+                          }`}
+                        />
+                      </button>
+                    ))}
+                </div>
+
+                {/* Node Context Popup (Add dot here / Smooth / Spike corner / Delete dot) */}
+                {nodeMenu && nodeMenu.layerId === sel.id && (
+                  <div
+                    role="menu"
+                    aria-label="Drawing node options"
+                    style={{
+                      left: `${Math.max(10, Math.min(72, nodeMenu.xPct))}%`,
+                      top: `${Math.max(6, Math.min(82, nodeMenu.yPct + 4))}%`,
+                    }}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="pointer-events-auto absolute z-50 flex flex-col gap-0.5 rounded-lg border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1 text-xs shadow-2xl min-w-[140px]"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onBeginInteraction();
+                        const nextNodes = insertNodeNearestSegment(
+                          absNodes,
+                          nodeMenu.xPct + 3,
+                          nodeMenu.yPct + 3,
+                        );
+                        applyDrawingNodesUpdate(sel, nextNodes, false);
+                        setNodeMenu(null);
+                      }}
+                      className="rounded px-2.5 py-1.5 text-left font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/20"
+                    >
+                      + Add dot here
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onBeginInteraction();
+                        const nextNodes = absNodes.map((n, idx) =>
+                          idx === nodeMenu.nodeIndex ? { ...n, mode: 'smooth' as const } : n,
+                        );
+                        applyDrawingNodesUpdate(sel, nextNodes, false);
+                        setNodeMenu(null);
+                      }}
+                      className="rounded px-2.5 py-1.5 text-left font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/20"
+                    >
+                      Smooth curve
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onBeginInteraction();
+                        const nextNodes = absNodes.map((n, idx) =>
+                          idx === nodeMenu.nodeIndex ? { ...n, mode: 'spike' as const } : n,
+                        );
+                        applyDrawingNodesUpdate(sel, nextNodes, false);
+                        setNodeMenu(null);
+                      }}
+                      className="rounded px-2.5 py-1.5 text-left font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/20"
+                    >
+                      Spike corner
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={absNodes.length <= 2}
+                      onClick={() => {
+                        if (absNodes.length <= 2) return;
+                        onBeginInteraction();
+                        const nextNodes = absNodes.filter((_, idx) => idx !== nodeMenu.nodeIndex);
+                        applyDrawingNodesUpdate(sel, nextNodes, false);
+                        setNodeMenu(null);
+                      }}
+                      className="rounded px-2.5 py-1.5 text-left font-medium text-red-600 dark:text-red-400 hover:bg-red-500/15 disabled:opacity-35"
+                    >
+                      Delete dot
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Selection outline & 8 box handles for NON-drawing layers */}
+          {(() => {
+            const sel =
+              !drawMode && !eyedropperTarget && selectedId
+                ? page.layers.find((l) => l.id === selectedId && l.visible !== false)
+                : null;
+            if (!sel || sel.type === 'drawing' || editingTextId === sel.id || zoomMode) return null;
             const isInteracting = interaction?.id === sel.id;
             return (
               <div
@@ -1756,7 +2630,6 @@ export function CanvasStage({
                 }}
                 className="pointer-events-none absolute z-30 outline outline-2 outline-[#d9a45b]"
               >
-                {/* Top bar: layer label tag (left) + Edit text pill (right, completely clear of bottom resize handle!) */}
                 <span className="pointer-events-none absolute -top-6 left-0 max-w-[120px] truncate rounded bg-[#d9a45b] px-1.5 py-0.5 text-[10px] font-semibold text-[#111318] shadow-sm">
                   {sel.name}
                 </span>
@@ -1780,7 +2653,6 @@ export function CanvasStage({
                       </button>
                     )}
 
-                    {/* Rotation handle with generous touch hit area */}
                     <button
                       type="button"
                       aria-label={`Rotate ${sel.name}`}
@@ -1793,7 +2665,6 @@ export function CanvasStage({
                       </span>
                     </button>
 
-                    {/* 8 resize handles with generous unobstructed touch hit targets and refined visual dots */}
                     {HANDLES.map((handle) => (
                       <div
                         key={handle}
@@ -1815,7 +2686,48 @@ export function CanvasStage({
             );
           })()}
 
-          {/* Live drag / resize / rotate / pinch HUD readout */}
+          {/* Long-press empty canvas popup ("Add Heading / Body Text Here") */}
+          {emptyCanvasMenu && onInsertTextAt && (
+            <div
+              role="menu"
+              aria-label="Insert text at point"
+              style={{
+                left: `${emptyCanvasMenu.xPct}%`,
+                top: `${emptyCanvasMenu.yPct}%`,
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="absolute z-50 flex flex-col gap-1 rounded-xl border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1.5 shadow-2xl min-w-[164px]"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const { xPct, yPct } = emptyCanvasMenu;
+                  setEmptyCanvasMenu(null);
+                  onInsertTextAt('heading', xPct, yPct);
+                }}
+                className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/20"
+              >
+                <Heading1 className="h-3.5 w-3.5 text-[#d9a45b]" />
+                <span>Add heading here</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const { xPct, yPct } = emptyCanvasMenu;
+                  setEmptyCanvasMenu(null);
+                  onInsertTextAt('body', xPct, yPct);
+                }}
+                className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/20"
+              >
+                <Type className="h-3.5 w-3.5 text-[#d9a45b]" />
+                <span>Add body text here</span>
+              </button>
+            </div>
+          )}
+
+          {/* Live HUD readout */}
           {(interaction || pinchActiveLabel) && (
             <div
               ref={pinchActiveLabel ? pinchHudRef : hudRef}
@@ -1826,14 +2738,16 @@ export function CanvasStage({
                 ? pinchActiveLabel
                 : interaction?.kind === 'rotate'
                   ? `${interaction.origRotate}°`
-                  : interaction?.kind === 'resize'
-                    ? `${Math.round(interaction.origW)}% × ${Math.round(interaction.origH)}%`
-                    : `X ${Math.round(interaction?.origX ?? 0)}% · Y ${Math.round(interaction?.origY ?? 0)}%`}
+                  : interaction?.kind === 'node'
+                    ? `Dot ${interaction.nodeIndex + 1}`
+                    : interaction?.kind === 'resize'
+                      ? `${Math.round(interaction.origW)}% × ${Math.round(interaction.origH)}%`
+                      : `X ${Math.round(interaction?.origX ?? 0)}% · Y ${Math.round(interaction?.origY ?? 0)}%`}
             </div>
           )}
 
           {/* Live Freehand Drawing Preview */}
-          {drawPoints.length > 1 && (
+          {drawPoints.length > 1 && !brush.eraser && (
             <svg
               viewBox="0 0 100 100"
               preserveAspectRatio="none"
@@ -1842,8 +2756,26 @@ export function CanvasStage({
               <polyline
                 fill="none"
                 stroke={brush.color}
-                strokeWidth={brush.width}
-                strokeLinecap="round"
+                strokeWidth={
+                  brush.style === 'bold'
+                    ? brush.width * 1.85
+                    : brush.style === 'marker'
+                      ? brush.width * 1.6
+                      : brush.style === 'airbrush'
+                        ? brush.width * 1.7
+                        : brush.style === 'paint'
+                          ? brush.width * 1.3
+                          : brush.width
+                }
+                opacity={brush.style === 'marker' ? 0.55 : brush.style === 'airbrush' ? 0.72 : 1}
+                strokeDasharray={
+                  brush.style === 'dust'
+                    ? `1.2 ${(brush.width * 1.15).toFixed(1)}`
+                    : brush.style === 'dashed'
+                      ? `${(brush.width * 2.2).toFixed(1)} ${(brush.width * 1.6).toFixed(1)}`
+                      : undefined
+                }
+                strokeLinecap={brush.style === 'marker' ? 'square' : 'round'}
                 strokeLinejoin="round"
                 vectorEffect="non-scaling-stroke"
                 points={drawPoints.map(([x, y]) => `${x},${y}`).join(' ')}
@@ -1853,7 +2785,7 @@ export function CanvasStage({
         </div>
       </div>
 
-      {/* Collapsible Page Thumbnail Strip (double-tap / double-click opens quick actions popup) */}
+      {/* Collapsible Windowed Page Thumbnail Strip (instant even for 13,000+ pages!) */}
       {effectiveShowStrip && (
         <div className="relative shrink-0">
           {thumbMenuIndex !== null && book.pages[thumbMenuIndex] && (
@@ -1925,76 +2857,62 @@ export function CanvasStage({
                   : 'h-[104px] py-2'
             }`}
           >
-            {book.pages.map((p, idx) => {
-              const active = idx === pageIndex;
-              const thumbDims = layoutProfile.isCompactPortrait || layoutProfile.isCompactLandscape
-                ? computeThumbnailDimensions(aspect, 44, 52)
-                : computeThumbnailDimensions(aspect, 54, 68);
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  title="Double-tap for page actions (Inspect / Save / Delete)"
-                  onClick={() => {
-                    const now = Date.now();
-                    const prev = lastThumbTapRef.current;
-                    if (prev && prev.idx === idx && now - prev.time < 360) {
-                      lastThumbTapRef.current = null;
-                      onSelectPage(idx);
-                      setThumbMenuIndex(idx);
-                      return;
-                    }
-                    lastThumbTapRef.current = { idx, time: now };
-                    setThumbMenuIndex(null);
-                    onSelectPage(idx);
-                  }}
-                  onDoubleClick={(e) => {
-                    e.preventDefault();
-                    onSelectPage(idx);
-                    setThumbMenuIndex(idx);
-                  }}
-                  className="group flex shrink-0 flex-col items-center gap-1 focus-visible:outline-none"
-                >
-                  <div
-                    style={{
-                      width: `${thumbDims.width}px`,
-                      height: `${thumbDims.height}px`,
-                      background: p.background || '#fffdf8',
+            {totalPages > 50 && (
+              <div className="flex shrink-0 flex-col gap-1 pr-2 border-r border-neutral-200 dark:border-white/10">
+                <span className="font-mono text-[10px] font-semibold tabular-nums text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
+                  {pageIndex + 1} / {totalPages.toLocaleString()}
+                </span>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={totalPages}
+                    placeholder="Go #"
+                    value={stripJumpDraft}
+                    onChange={(e) => setStripJumpDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleStripJump();
                     }}
-                    className={`relative overflow-hidden rounded-[2px] shadow-sm transition-all ${
-                      active
-                        ? 'ring-2 ring-[#d9a45b] ring-offset-2 ring-offset-white dark:ring-offset-[#12151d]'
-                        : 'ring-1 ring-neutral-300 dark:ring-white/15 group-hover:ring-[#d9a45b]/60'
-                    }`}
+                    aria-label="Quick jump page"
+                    className="w-12 rounded border border-neutral-200 dark:border-white/15 bg-white dark:bg-[#171b25] px-1.5 py-0.5 font-mono text-[10px] tabular-nums focus:border-[#d9a45b] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleStripJump}
+                    className="rounded bg-[#d9a45b] px-1.5 py-0.5 text-[10px] font-semibold text-[#111318]"
                   >
-                    {p.layers.map((l) =>
-                      l.visible === false ? null : (
-                        <div
-                          key={l.id}
-                          style={{
-                            left: `${l.x}%`,
-                            top: `${l.y}%`,
-                            width: `${l.w}%`,
-                            height: `${l.h}%`,
-                            ...buildLayerVisualStyle(l, thumbDims.scale),
-                          }}
-                          className="absolute overflow-hidden"
-                        >
-                          <LayerContent layer={l} scale={thumbDims.scale} />
-                        </div>
-                      ),
-                    )}
-                  </div>
-                  <span
-                    className={`max-w-[74px] truncate text-[10px] font-medium tabular-nums ${
-                      active ? 'text-[#9a6b2b] dark:text-[#e5b874]' : 'text-neutral-500 dark:text-neutral-400'
-                    }`}
-                  >
-                    {idx + 1} · {p.name}
-                  </span>
-                </button>
+                    Go
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {visibleStripPages.map((p, offset) => {
+              const idx = stripStart + offset;
+              const active = idx === pageIndex;
+              const thumbDims =
+                layoutProfile.isCompactPortrait || layoutProfile.isCompactLandscape
+                  ? computeThumbnailDimensions(aspect, 44, 52)
+                  : computeThumbnailDimensions(aspect, 54, 68);
+              return (
+                <StripPageThumbnail
+                  key={p.id}
+                  page={p}
+                  idx={idx}
+                  active={active}
+                  width={thumbDims.width}
+                  height={thumbDims.height}
+                  scale={thumbDims.scale}
+                  lastTapRef={lastThumbTapRef}
+                  onSelect={(i) => {
+                    setThumbMenuIndex(null);
+                    onSelectPage(i);
+                  }}
+                  onOpenMenu={(i) => setThumbMenuIndex(i)}
+                />
               );
             })}
+
             <button
               type="button"
               onClick={onAddPage}
