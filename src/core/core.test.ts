@@ -21,6 +21,13 @@ import {
   snapToPage,
 } from './geometry';
 import {
+  formatDeviceLocationLabel,
+  normalizeFolderPath,
+  resolveDefaultNativeFolder,
+  resolveProjectFileName,
+  selectNewestBookRecovery,
+} from './projectFolder';
+import {
   checkAccessibility,
   contrastRatio,
   isValidBook,
@@ -101,6 +108,17 @@ import {
   splitTextAtBoundary,
   stripSpanProp,
 } from './richText';
+import {
+  APP_ICON_PRESETS,
+  buildAppIconSvgDataUrl,
+  DEFAULT_TOOL_TAB_ORDER,
+  getStartupModalMode,
+  hexToRgba,
+  normalizeToolTabOrder,
+} from './branding';
+import { build3DScene, get3DFaceIds } from './shapes3d';
+import { eraseLayerAtCircle, isPointNearDrawingStroke } from './eraser';
+import { buildShapeInnerSvg } from './shapes';
 
 test('moveLayer translates and clamps within bounds', () => {
   const moved = moveLayer({ x: 10, y: 20, w: 30, h: 40 }, { dx: 15, dy: -80 });
@@ -184,8 +202,9 @@ test('validateBook and accessibility checker catch missing alt text and contrast
   assert.ok(issues.some((i) => i.id === 'text-contrast-t1'));
 });
 
-test('all 22 template specs produce valid multi-page books', () => {
-  assert.equal(TEMPLATE_SPECS.length, 22);
+test('all 23 template specs produce valid multi-page books including Ember Cat 2.5D', () => {
+  assert.equal(TEMPLATE_SPECS.length, 23);
+  assert.equal(TEMPLATE_SPECS[0].id, 'ember-cat-25d');
   for (const spec of TEMPLATE_SPECS) {
     const doc = buildBookFromTemplate(spec);
     assert.equal(isValidBook(doc), true, `Template ${spec.name} produced invalid book`);
@@ -1109,9 +1128,134 @@ test('normalizeBookDocument repairs partial legacy v1.0.2 saves without crashing
   assert.equal(normalizeUploadedFonts([null, { name: 'F', family: 'FF', dataUrl: '' }, { name: 'F2', family: 'FF2', dataUrl: 'data:font/ttf;base64,AA==' }]).length, 1);
 });
 
+test('projectFolder syncs filenames to edited studio titles, normalizes folders, and recovers newest saved project', () => {
+  assert.equal(resolveProjectFileName('The Lantern Fox!'), 'The_Lantern_Fox.storyforge.sfz');
+  assert.equal(resolveProjectFileName('   '), 'Untitled_Storybook.storyforge.sfz');
 
+  assert.equal(normalizeFolderPath('\\\\Swindle\\My Novels//Vol 1/'), 'Swindle/My Novels/Vol 1');
+  assert.equal(normalizeFolderPath('../..//bad<name>'), 'bad_name_');
+  assert.equal(normalizeFolderPath('   '), 'Swindle');
 
+  assert.equal(resolveDefaultNativeFolder('Moonlit Castle'), 'Swindle/Moonlit_Castle');
+  assert.equal(resolveDefaultNativeFolder('Moonlit Castle', 'Swindle/Moonlit_Castle'), 'Swindle/Moonlit_Castle');
 
+  assert.equal(
+    formatDeviceLocationLabel('documents', 'Swindle/Moonlit_Castle', 'Moonlit_Castle.storyforge.sfz'),
+    'Documents/Swindle/Moonlit_Castle/Moonlit_Castle.storyforge.sfz',
+  );
+  assert.equal(
+    formatDeviceLocationLabel('external', 'Books/Vol1'),
+    'Storage/Books/Vol1',
+  );
 
+  const starter = createStarterBook();
+  const idbOld = { ...starter, title: 'Draft 1', updatedAt: 1000 };
+  const diskNew = { ...starter, title: 'Draft 2', updatedAt: 2500 };
 
+  // Prefer newer disk project file saved to device folder (e.g. after shutdown / IndexedDB lag)
+  const fromDisk = selectNewestBookRecovery(idbOld, diskNew);
+  assert.equal(fromDisk.source, 'disk');
+  assert.equal(fromDisk.book?.title, 'Draft 2');
 
+  // Recover from disk automatically when IndexedDB is wiped/empty
+  const wipedIdb = selectNewestBookRecovery(null, diskNew);
+  assert.equal(wipedIdb.source, 'disk');
+  assert.equal(wipedIdb.book?.title, 'Draft 2');
+
+  // Keep newer IndexedDB edits when IndexedDB is fresher than disk
+  const idbFresher = { ...starter, title: 'Draft 3', updatedAt: 5000 };
+  const keepIdb = selectNewestBookRecovery(idbFresher, diskNew);
+  assert.equal(keepIdb.source, 'idb');
+  assert.equal(keepIdb.book?.title, 'Draft 3');
+});
+
+test('SwindleForge branding helpers validate 7 app icons, tab order normalization, and startup modal mode', () => {
+  assert.equal(APP_ICON_PRESETS.length, 7);
+  for (const preset of APP_ICON_PRESETS) {
+    const dataUrl = buildAppIconSvgDataUrl(preset);
+    assert.ok(dataUrl.startsWith('data:image/svg+xml;charset=utf-8,'));
+    assert.ok(decodeURIComponent(dataUrl).includes(preset.glowLeft));
+    assert.ok(decodeURIComponent(dataUrl).includes(preset.glowRight));
+  }
+  assert.equal(hexToRgba('#FFFC00', 0.5), 'rgba(255, 252, 0, 0.5)');
+  const normalized = normalizeToolTabOrder(['pages', 'invalid' as 'create', 'pages', 'bible']);
+  assert.equal(normalized.length, DEFAULT_TOOL_TAB_ORDER.length);
+  assert.equal(normalized[0], 'pages');
+  assert.equal(normalized[1], 'bible');
+  assert.ok(normalized.includes('create'));
+  // Node environment has no localStorage -> safely skips modal with 'none'
+  assert.equal(getStartupModalMode(), 'none');
+});
+
+test('shapes3d projects real cube/sphere/cylinder meshes with hidden faces, colors, vertices, and semicircle works', () => {
+  assert.equal(get3DFaceIds('cube').length, 6);
+  assert.equal(get3DFaceIds('cylinder').length, 10);
+  assert.equal(get3DFaceIds('sphere').length, 30);
+
+  const cubeScene = build3DScene({
+    id: 'c1',
+    type: '3d',
+    name: 'Cube',
+    shape: 'cube',
+    x: 20,
+    y: 20,
+    w: 30,
+    h: 30,
+    fill: '#d9a45b',
+    rotX: 25,
+    rotY: -35,
+    rotZ: 10,
+    faceColors: { front: '#FE2C55' },
+    hiddenFaces: ['bottom'],
+    selectedFaces: ['front'],
+    showVertices: true,
+  });
+  assert.equal(cubeScene.faces.length, 5);
+  assert.equal(cubeScene.faces.find((f) => f.id === 'front')?.selected, true);
+  assert.equal(cubeScene.vertices.length, 8);
+  assert.ok(cubeScene.edges.length >= 12);
+
+  const semiSvg = buildShapeInnerSvg({
+    id: 's1',
+    type: 'shape',
+    name: 'Semicircle',
+    shape: 'semicircle',
+    x: 10,
+    y: 10,
+    w: 30,
+    h: 20,
+    fill: '#00E676',
+  });
+  assert.ok(semiSvg.includes('A 46 46'));
+});
+
+test('eraser splits freehand strokes edge-by-edge and direct-stroke hit-test ignores empty interior', () => {
+  const lineLayer = {
+    id: 'd1',
+    type: 'drawing' as const,
+    name: 'Stroke',
+    x: 10,
+    y: 20,
+    w: 80,
+    h: 20,
+    path: 'M 0 50 L 100 50',
+    nodes: [
+      { x: 0, y: 50, mode: 'spike' as const },
+      { x: 100, y: 50, mode: 'spike' as const },
+    ],
+    fill: '#d9a45b',
+    strokeWidth: 4,
+  };
+
+  assert.equal(isPointNearDrawingStroke(lineLayer, 50, 30, 3), true);
+  assert.equal(isPointNearDrawingStroke(lineLayer, 50, 20, 3), false);
+
+  const split = eraseLayerAtCircle(lineLayer, 50, 30, 6);
+  assert.equal(split.changed, true);
+  assert.equal(split.fragments.length, 2);
+  assert.ok(split.fragments[0].x + split.fragments[0].w < 46);
+  assert.ok(split.fragments[1].x > 54);
+
+  const miss = eraseLayerAtCircle(lineLayer, 50, 80, 4);
+  assert.equal(miss.changed, false);
+});

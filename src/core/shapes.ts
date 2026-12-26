@@ -1,8 +1,10 @@
 import type { BrushStyle, Layer, ShapeKind } from './model';
+import { build3DShapeInnerSvg } from './shapes3d';
 
 export const SHAPE_OPTIONS: Array<{ kind: ShapeKind; label: string; is3D?: boolean }> = [
   { kind: 'rect', label: 'Rectangle' },
   { kind: 'ellipse', label: 'Circle / Oval' },
+  { kind: 'semicircle', label: 'Semicircle' },
   { kind: 'triangle', label: 'Triangle' },
   { kind: 'star', label: 'Star' },
   { kind: 'diamond', label: 'Diamond' },
@@ -27,7 +29,7 @@ export const BRUSH_STYLE_OPTIONS: Array<{
   { id: 'dashed', label: 'Dashed', desc: 'Crisp stitched comic trail' },
 ];
 
-/** Return inner SVG markup string for shape and 2.5D primitive layers (also usable in EPUB/print/SVG export). */
+/** Return inner SVG markup string for shape and 3D primitive layers (also usable in EPUB/print/SVG export). */
 export function buildShapeInnerSvg(layer: Layer): string {
   const fill = layer.fill && layer.fill !== 'none' ? layer.fill : layer.fill === 'none' ? 'none' : '#d9a45b';
   const hasStroke = Boolean(layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0);
@@ -39,6 +41,8 @@ export function buildShapeInnerSvg(layer: Layer): string {
   switch (shape) {
     case 'ellipse':
       return `<ellipse cx="50" cy="50" rx="46" ry="46" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />`;
+    case 'semicircle':
+      return `<path d="M 4 74 A 46 46 0 0 1 96 74 Z" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round" />`;
     case 'triangle':
       return `<polygon points="50,6 94,92 6,92" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round" />`;
     case 'star':
@@ -49,49 +53,29 @@ export function buildShapeInnerSvg(layer: Layer): string {
       return `<path d="M50 88 C20 66 6 48 6 30 C6 15 18 6 31 6 C40 6 46 11 50 18 C54 11 60 6 69 6 C82 6 94 15 94 30 C94 48 80 66 50 88 Z" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />`;
     case 'bubble':
       return `<path d="M12 10 H88 A8 8 0 0 1 96 18 V62 A8 8 0 0 1 88 70 H42 L22 92 L26 70 H12 A8 8 0 0 1 4 62 V18 A8 8 0 0 1 12 10 Z" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" stroke-linejoin="round" />`;
-    case 'cube': {
-      const cubeStroke = hasStroke ? stroke : 'rgba(0,0,0,0.22)';
-      const cubeSw = hasStroke ? sw : 1.2;
-      return `<g stroke="${cubeStroke}" stroke-width="${cubeSw}" stroke-linejoin="round">
-        <polygon points="50,8 90,28 50,48 10,28" fill="${fill}" />
-        <polygon points="10,28 50,48 50,92 10,72" fill="${fill}" opacity="0.78" />
-        <polygon points="90,28 50,48 50,92 90,72" fill="${fill}" opacity="0.54" />
-      </g>`;
-    }
-    case 'sphere': {
-      const gradId = `sph_${layer.id}`;
-      const baseColor = fill === 'none' ? '#d9a45b' : fill;
-      return `<defs><radialGradient id="${gradId}" cx="32%" cy="28%" r="72%">
-        <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72" />
-        <stop offset="35%" stop-color="${baseColor}" />
-        <stop offset="100%" stop-color="#111318" stop-opacity="0.62" />
-      </radialGradient></defs>
-      <circle cx="50" cy="50" r="46" fill="${fill === 'none' ? 'none' : `url(#${gradId})`}" stroke="${stroke}" stroke-width="${sw}" />`;
-    }
-    case 'cylinder': {
-      const cylStroke = hasStroke ? stroke : 'rgba(0,0,0,0.22)';
-      const cylSw = hasStroke ? sw : 1.2;
-      return `<g>
-        <path d="M14 22 V78 A36 14 0 0 0 86 78 V22 Z" fill="${fill}" opacity="0.82" stroke="${stroke}" stroke-width="${sw}" />
-        <ellipse cx="50" cy="22" rx="36" ry="14" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />
-        <ellipse cx="50" cy="22" rx="36" ry="14" fill="rgba(255,255,255,0.22)" />
-        <path d="M14 22 V78 A36 14 0 0 0 86 78 V22" fill="none" stroke="${cylStroke}" stroke-width="${cylSw}" />
-      </g>`;
-    }
+    case 'cube':
+    case 'sphere':
+    case 'cylinder':
+      return build3DShapeInnerSvg(layer);
     case 'rect':
     default:
       return `<rect x="2" y="2" width="96" height="96" rx="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${sw}" />`;
   }
 }
 
-/** Build shared inner SVG markup for a freehand drawing layer supporting brush styles + optional fill/stroke. */
-export function buildDrawingInnerSvg(layer: Layer): string {
+/**
+ * Build shared inner SVG markup for a freehand drawing layer supporting brush styles + optional fill/stroke.
+ * Passing `scale` (e.g. thumbnailWidth / pageWidth) keeps strokes proportional in small previews while
+ * `vector-effect="non-scaling-stroke"` prevents aspect-ratio distortion.
+ */
+export function buildDrawingInnerSvg(layer: Layer, scale = 1): string {
   const path = layer.path || '';
   if (!path) return '';
+  const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
   const style: BrushStyle = layer.brushStyle || 'ink';
   const color = layer.fill && layer.fill !== 'none' ? layer.fill : '#20232a';
-  const baseWidth = Math.max(1, layer.strokeWidth ?? 3);
-  const filterId = `br_${layer.id}`;
+  const baseWidth = Math.max(0.4, (layer.strokeWidth ?? 3) * safeScale);
+  const filterId = `br_${layer.id}_${safeScale < 0.5 ? 'sm' : 'lg'}`;
   const hasOutline = Boolean(layer.stroke && layer.stroke !== 'none' && (layer.strokeWidth ?? 0) > 0);
   const outlineStroke = layer.stroke && layer.stroke !== 'none' ? layer.stroke : '';
 
@@ -102,28 +86,28 @@ export function buildDrawingInnerSvg(layer: Layer): string {
   const lineCap = style === 'marker' ? 'square' : 'round';
   const dashAttr =
     style === 'dust'
-      ? ` stroke-dasharray="1.2 ${(baseWidth * 1.15).toFixed(1)}"`
+      ? ` stroke-dasharray="${Math.max(0.4, 1.2 * safeScale).toFixed(2)} ${(baseWidth * 1.15).toFixed(2)}"`
       : style === 'dashed'
-        ? ` stroke-dasharray="${(baseWidth * 2.2).toFixed(1)} ${(baseWidth * 1.6).toFixed(1)}"`
+        ? ` stroke-dasharray="${(baseWidth * 2.2).toFixed(2)} ${(baseWidth * 1.6).toFixed(2)}"`
         : '';
 
   let defs = '';
   let filterAttr = '';
-  if (style === 'paint') {
-    defs = `<defs><filter id="${filterId}" x="-15%" y="-15%" width="130%" height="130%"><feGaussianBlur stdDeviation="0.85"/></filter></defs>`;
+  if (style === 'paint' && safeScale >= 0.3) {
+    defs = `<defs><filter id="${filterId}" x="-15%" y="-15%" width="130%" height="130%"><feGaussianBlur stdDeviation="${(0.85 * safeScale).toFixed(2)}"/></filter></defs>`;
     filterAttr = ` filter="url(#${filterId})"`;
-  } else if (style === 'airbrush') {
-    defs = `<defs><filter id="${filterId}" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="2.1"/></filter></defs>`;
+  } else if (style === 'airbrush' && safeScale >= 0.3) {
+    defs = `<defs><filter id="${filterId}" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="${(2.1 * safeScale).toFixed(2)}"/></filter></defs>`;
     filterAttr = ` filter="url(#${filterId})"`;
   }
 
   const parts: string[] = [];
   if (defs) parts.push(defs);
 
-  // Optional closed/backing fill if user assigned stroke vs fill separately
+  // Optional backing outline if user assigned stroke vs fill separately
   if (hasOutline && outlineStroke && outlineStroke !== color) {
     parts.push(
-      `<path d="${path}" fill="none" stroke="${outlineStroke}" stroke-width="${(baseWidth * widthMult + 2.5).toFixed(2)}" stroke-linecap="${lineCap}" stroke-linejoin="round" vector-effect="non-scaling-stroke" opacity="${strokeOpacity}"/>`,
+      `<path d="${path}" fill="none" stroke="${outlineStroke}" stroke-width="${(baseWidth * widthMult + 2.5 * safeScale).toFixed(2)}" stroke-linecap="${lineCap}" stroke-linejoin="round" vector-effect="non-scaling-stroke" opacity="${strokeOpacity}"/>`,
     );
   }
 

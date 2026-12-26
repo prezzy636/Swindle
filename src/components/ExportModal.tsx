@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BookOpen,
   FileArchive,
@@ -6,6 +6,7 @@ import {
   FileJson,
   FileSpreadsheet,
   FileText,
+  FolderOpen,
   Globe,
   ImageDown,
   Printer,
@@ -34,6 +35,9 @@ interface ExportModalProps {
   book: BookDocument;
   pageIndex: number;
   uploadedFonts?: UploadedFont[];
+  activeFolderLabel?: string | null;
+  onOpenDeviceFolder?: () => void;
+  onBusyChange?: (isBusy: boolean) => void;
   onPrint: () => void;
   onTriggerImport: () => void;
   onNotify: (msg: string) => void;
@@ -47,13 +51,16 @@ const IMAGE_FORMAT_OPTIONS: Array<{ id: ImageExportFormat; label: string; hint: 
 ];
 
 function describeSave(filename: string, save: NativeSaveResult): string {
+  if (save.mode === 'directory' && save.location) {
+    return `Saved ${filename} into folder (${save.location}).`;
+  }
+  if (save.mode === 'documents' && save.location) {
+    return `Saved ${filename} to ${save.location}.`;
+  }
   if (save.mode === 'share') {
     return save.location
       ? `Saved ${filename} (${save.location}) and opened Save / Share.`
       : `Choose where to save ${filename} in the Save / Share menu.`;
-  }
-  if (save.mode === 'documents' && save.location) {
-    return `Saved ${filename} to ${save.location}.`;
   }
   return `Downloaded ${filename}.`;
 }
@@ -64,6 +71,9 @@ export function ExportModal({
   book,
   pageIndex,
   uploadedFonts,
+  activeFolderLabel,
+  onOpenDeviceFolder,
+  onBusyChange,
   onPrint,
   onTriggerImport,
   onNotify,
@@ -74,6 +84,13 @@ export function ExportModal({
   const [imageFormat, setImageFormat] = useState<ImageExportFormat>('png');
   const [pdfProgress, setPdfProgress] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onBusyChange?.(busy !== null);
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [busy, onBusyChange]);
 
   if (!open) return null;
 
@@ -148,6 +165,31 @@ export function ExportModal({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.03] px-3 py-2 text-[11px]">
+            <div className="flex min-w-0 items-center gap-2">
+              <FolderOpen className="h-4 w-4 shrink-0 text-[#d9a45b]" />
+              <div className="min-w-0">
+                <span className="text-neutral-500 dark:text-neutral-400">Export folder: </span>
+                <span className="font-mono font-medium text-neutral-800 dark:text-neutral-100 truncate">
+                  {activeFolderLabel || (native ? 'Documents/Swindle' : 'Browser Downloads')}
+                </span>
+              </div>
+            </div>
+            {onOpenDeviceFolder && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => {
+                  onClose();
+                  onOpenDeviceFolder();
+                }}
+                className="shrink-0 rounded border border-[#d9a45b]/50 px-2 py-0.5 text-[10px] font-semibold text-[#9a6b2b] dark:text-[#e5b874] hover:bg-[#d9a45b]/15"
+              >
+                {activeFolderLabel ? 'Change' : 'Set folder'}
+              </button>
+            )}
+          </div>
+
           {error && (
             <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-300">
               {error}
@@ -186,7 +228,7 @@ export function ExportModal({
               </div>
               <div className="text-xs text-neutral-500 dark:text-neutral-400">
                 {native
-                  ? 'Live positioned HTML text, images & vector artwork. Saves to Documents/Swindle.'
+                  ? 'Live positioned HTML text, images & vector artwork. Saves directly to your project folder.'
                   : 'Keeps real live text placed exactly where it sits on each page.'}
               </div>
             </div>

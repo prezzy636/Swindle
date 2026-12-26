@@ -38,6 +38,7 @@ import {
   type StoryBibleEntry,
   type UploadedFont,
 } from '../core/model';
+import { resolveProjectFileName } from '../core/projectFolder';
 import { SHAPE_OPTIONS } from '../core/shapes';
 import {
   normalizeStoryBible,
@@ -53,6 +54,8 @@ interface LeftSidebarProps {
   activeTab: LeftTab;
   mobileOpen: boolean;
   compactLandscape?: boolean;
+  toolTabOrder?: LeftTab[];
+  onReorderToolTabs?: (nextOrder: LeftTab[]) => void;
   onTabChange: (tab: LeftTab) => void;
   onCloseMobile: () => void;
   book: BookDocument;
@@ -87,6 +90,9 @@ interface LeftSidebarProps {
   onUpdatePageSize: (width: number, height: number) => void;
   onUpdateStoryBible?: (bible: StoryBible) => void;
   onOpenDeviceFileDialog?: () => void;
+  activeFolderLabel?: string | null;
+  webFolderNeedsReconnect?: boolean;
+  onReconnectWebFolder?: () => void;
   onJumpToIssue: (pageIndex: number, layerId?: string) => void;
   onSaveAsTemplate: () => void;
   onOpenProjectImport: () => void;
@@ -120,7 +126,7 @@ const SidebarPagePreview = memo(function SidebarPagePreview({
             }}
             className="absolute overflow-hidden"
           >
-            <LayerContent layer={l} scale={0.08} />
+            <LayerContent layer={l} scale={38 / 620} />
           </div>
         ),
       )}
@@ -141,6 +147,8 @@ export const LeftSidebar = memo(function LeftSidebar({
   activeTab,
   mobileOpen,
   compactLandscape = false,
+  toolTabOrder,
+  onReorderToolTabs,
   onTabChange,
   onCloseMobile,
   book,
@@ -175,6 +183,9 @@ export const LeftSidebar = memo(function LeftSidebar({
   onUpdatePageSize,
   onUpdateStoryBible,
   onOpenDeviceFileDialog,
+  activeFolderLabel,
+  webFolderNeedsReconnect,
+  onReconnectWebFolder,
   onJumpToIssue,
   onSaveAsTemplate,
   onOpenProjectImport,
@@ -196,7 +207,22 @@ export const LeftSidebar = memo(function LeftSidebar({
   // Hold-and-drag state for Page reordering
   const [dragPageIdx, setDragPageIdx] = useState<number | null>(null);
   const [dragOverPageIdx, setDragOverPageIdx] = useState<number | null>(null);
+  const [dragRailTabIdx, setDragRailTabIdx] = useState<number | null>(null);
   const pageListRef = useRef<HTMLDivElement | null>(null);
+
+  const orderedRailItems = useMemo(() => {
+    if (!toolTabOrder || toolTabOrder.length === 0) return RAIL_ITEMS;
+    const byId = new Map(RAIL_ITEMS.map((item) => [item.id, item]));
+    const out: typeof RAIL_ITEMS = [];
+    for (const id of toolTabOrder) {
+      const found = byId.get(id);
+      if (found && !out.includes(found)) out.push(found);
+    }
+    for (const item of RAIL_ITEMS) {
+      if (!out.includes(item)) out.push(item);
+    }
+    return out;
+  }, [toolTabOrder]);
 
   // Hold-tap delete state for Your uploads (Assets tab)
   const [armedDeleteAssetId, setArmedDeleteAssetId] = useState<string | null>(null);
@@ -304,22 +330,42 @@ export const LeftSidebar = memo(function LeftSidebar({
         />
       )}
 
-      {/* Desktop Icon Rail */}
+      {/* Desktop Icon Rail (drag to reorder tool tabs directly) */}
       <nav
         aria-label="Studio tools"
-        className="hidden lg:flex w-[64px] shrink-0 flex-col items-center gap-1 border-r border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] py-3"
+        className="sf-panel hidden lg:flex w-[64px] shrink-0 flex-col items-center gap-1 border-r border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] py-3"
       >
-        {RAIL_ITEMS.map(({ id, label, icon: Icon }) => {
+        {orderedRailItems.map(({ id, label, icon: Icon }, idx) => {
           const active = activeTab === id;
           return (
             <button
               key={id}
               type="button"
+              draggable={Boolean(onReorderToolTabs)}
+              onDragStart={() => setDragRailTabIdx(idx)}
+              onDragOver={(e) => {
+                if (onReorderToolTabs) e.preventDefault();
+              }}
+              onDrop={() => {
+                if (!onReorderToolTabs || dragRailTabIdx === null || dragRailTabIdx === idx) {
+                  setDragRailTabIdx(null);
+                  return;
+                }
+                const next = orderedRailItems.map((it) => it.id);
+                const [moved] = next.splice(dragRailTabIdx, 1);
+                next.splice(idx, 0, moved);
+                onReorderToolTabs(next);
+                setDragRailTabIdx(null);
+              }}
+              onDragEnd={() => setDragRailTabIdx(null)}
               onClick={() => onTabChange(id)}
-              className={`flex w-12 flex-col items-center justify-center gap-1 rounded-lg py-2 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b] ${
-                active
-                  ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
-                  : 'text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-white/[0.05] hover:text-neutral-900 dark:hover:text-white'
+              title={`${label}${onReorderToolTabs ? ' (drag to reorder)' : ''}`}
+              className={`flex w-12 flex-col items-center justify-center gap-1 rounded-lg py-2 text-[10px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sf-accent)] ${
+                dragRailTabIdx === idx
+                  ? 'opacity-50'
+                  : active
+                    ? 'bg-[#d9a45b]/15 text-[#9a6b2b] dark:text-[#e5b874]'
+                    : 'text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-white/[0.05] hover:text-neutral-900 dark:hover:text-white'
               }`}
             >
               <Icon className="h-4 w-4" />
@@ -332,7 +378,7 @@ export const LeftSidebar = memo(function LeftSidebar({
       {/* Main Left Panel */}
       <aside
         aria-label="Tool drawer"
-        className={`fixed z-50 flex shrink-0 flex-col border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:h-auto lg:max-h-none lg:w-[272px] lg:translate-x-0 lg:translate-y-0 lg:rounded-none lg:border-r lg:border-t-0 lg:shadow-none ${
+        className={`sf-panel fixed z-50 flex shrink-0 flex-col border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:h-auto lg:max-h-none lg:w-[272px] lg:translate-x-0 lg:translate-y-0 lg:rounded-none lg:border-r lg:border-t-0 lg:shadow-none ${
           compactLandscape
             ? `inset-y-0 bottom-12 left-0 w-[300px] max-w-[76vw] border-r ${
                 mobileOpen
@@ -1154,15 +1200,14 @@ export const LeftSidebar = memo(function LeftSidebar({
                 </button>
               </div>
 
-              {(storyBible[bibleCat] || []).length > 3 && (
-                <input
-                  type="search"
-                  value={bibleSearch}
-                  onChange={(e) => setBibleSearch(e.target.value)}
-                  placeholder={`Filter ${activeBibleMeta.label.toLowerCase()}…`}
-                  className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[#d9a45b] focus:outline-none"
-                />
-              )}
+              <input
+                type="search"
+                value={bibleSearch}
+                onChange={(e) => setBibleSearch(e.target.value)}
+                aria-label={`Search ${activeBibleMeta.label}`}
+                placeholder={`Search ${activeBibleMeta.label.toLowerCase()}…`}
+                className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1.5 text-xs focus:border-[var(--sf-accent)] focus:outline-none"
+              />
 
               {bibleEntries.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-neutral-300 dark:border-white/15 p-4 text-center text-xs text-neutral-500 dark:text-neutral-400">
@@ -1215,25 +1260,37 @@ export const LeftSidebar = memo(function LeftSidebar({
             <div className="space-y-4">
               {onOpenDeviceFileDialog && (
                 <div className="rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-neutral-50/70 dark:bg-white/[0.03] p-2.5 space-y-2">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-neutral-700 dark:text-neutral-200">
-                      Device file link
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="shrink-0 font-semibold text-neutral-700 dark:text-neutral-200">
+                      Project folder
                     </span>
-                    {book.linkedFileName && (
-                      <span className="truncate max-w-[140px] font-mono text-[10px] text-[#9a6b2b] dark:text-[#e5b874]">
-                        {book.linkedFolderLabel
-                          ? `${book.linkedFolderLabel}/${book.linkedFileName}`
-                          : book.linkedFileName}
-                      </span>
-                    )}
+                    <span className="truncate font-mono text-[10px] text-[#9a6b2b] dark:text-[#e5b874]">
+                      {activeFolderLabel || book.linkedFolderLabel || 'App storage'}
+                    </span>
                   </div>
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-500 dark:text-neutral-400">
+                    <span className="shrink-0">Backup file</span>
+                    <span className="truncate font-mono text-neutral-700 dark:text-neutral-300">
+                      {book.linkedFileName || resolveProjectFileName(book.title)}
+                    </span>
+                  </div>
+                  {webFolderNeedsReconnect && onReconnectWebFolder && (
+                    <button
+                      type="button"
+                      onClick={onReconnectWebFolder}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-md border border-amber-500/50 bg-amber-500/10 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Reconnect folder access</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onOpenDeviceFileDialog}
                     className="flex w-full items-center justify-center gap-1.5 rounded-md border border-[#d9a45b]/60 bg-[#d9a45b]/12 py-1.5 text-xs font-medium text-[#9a6b2b] dark:text-[#e5b874] hover:bg-[#d9a45b]/20 transition-colors"
                   >
                     <HardDrive className="h-3.5 w-3.5" />
-                    <span>Save to device folder / file…</span>
+                    <span>{activeFolderLabel || book.linkedFolderLabel ? 'Change / open project folder…' : 'Set project folder & file…'}</span>
                   </button>
                 </div>
               )}

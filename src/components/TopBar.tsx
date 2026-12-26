@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { Check, Download, Moon, Pencil, Save, Sun, X } from 'lucide-react';
+import type { AppIconPreset } from '../core/branding';
+import { SwindleForgeLogo } from './SwindleForgeLogo';
 
-export type WorkspaceMode = 'studio' | 'templates' | 'preview';
+export type WorkspaceMode = 'studio' | 'templates' | 'preview' | 'settings';
 
 interface TopBarProps {
   title: string;
@@ -12,6 +14,8 @@ interface TopBarProps {
   onToggleTheme: () => void;
   onOpenExport: () => void;
   onSaveNow: () => void;
+  onOpenProjectsDrawer?: () => void;
+  iconPresetId?: AppIconPreset['id'];
   saveState: 'idle' | 'saving' | 'saved' | 'error';
   savedLabel: string;
   compact?: boolean;
@@ -26,6 +30,8 @@ export function TopBar({
   onToggleTheme,
   onOpenExport,
   onSaveNow,
+  onOpenProjectsDrawer,
+  iconPresetId = 'spark-yellow',
   saveState,
   savedLabel,
   compact = false,
@@ -35,19 +41,23 @@ export function TopBar({
   return (
     <div className="relative z-30 shrink-0">
       <header
-        className={`flex items-center justify-between gap-1 sm:gap-2 lg:gap-4 overflow-hidden border-b border-neutral-200/90 dark:border-white/[0.08] bg-white/95 dark:bg-[#14171f]/95 px-1.5 sm:px-3 lg:px-5 backdrop-blur-sm transition-[height] ${
+        className={`sf-panel flex items-center justify-between gap-1 sm:gap-2 lg:gap-4 overflow-hidden border-b border-neutral-200/90 dark:border-white/[0.08] bg-white/95 dark:bg-[#14171f]/95 px-1.5 sm:px-3 lg:px-5 backdrop-blur-sm transition-[height] ${
           compact ? 'h-10' : 'h-12 sm:h-14'
         }`}
       >
-        {/* Zone 1: Wordmark + Book title (desktop inline input + mobile rename trigger) */}
-        <div className="flex min-w-0 items-center gap-0.5 sm:gap-2 lg:gap-3 shrink">
+        {/* Zone 1: SwindleForge logo + wordmark (opens Projects & Folders Drawer) + Book title */}
+        <div className="flex min-w-0 items-center gap-1 sm:gap-2 lg:gap-2.5 shrink">
           <button
             type="button"
-            onClick={() => onModeChange('studio')}
-            className="text-[12px] sm:text-base lg:text-lg font-semibold tracking-tight text-neutral-900 dark:text-[#f2f0ec] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b] rounded"
+            data-brand-drawer-btn=""
+            aria-label="Open SwindleForge Projects & Folders"
+            onClick={() => (onOpenProjectsDrawer ? onOpenProjectsDrawer() : onModeChange('studio'))}
+            title="Open Projects & Folders"
+            className="inline-flex items-center gap-1.5 text-[12px] sm:text-base lg:text-[17px] font-bold tracking-tight text-neutral-900 dark:text-[#f2f0ec] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sf-accent)] rounded-md py-0.5 pr-1 hover:opacity-90"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            StoryForge
+            <SwindleForgeLogo presetId={iconPresetId} size={compact ? 22 : 26} />
+            <span className="hidden xs:inline sm:inline">SwindleForge</span>
           </button>
           <span className="hidden lg:inline text-neutral-300 dark:text-white/15 select-none">/</span>
           <input
@@ -56,7 +66,7 @@ export function TopBar({
             onChange={(e) => onTitleChange(e.target.value)}
             aria-label="Book title"
             title={savedLabel}
-            className="hidden md:block min-w-0 max-w-[120px] lg:max-w-[240px] truncate rounded-md border border-transparent bg-transparent px-1.5 lg:px-2 py-1 text-xs lg:text-sm font-medium text-neutral-800 dark:text-neutral-100 hover:border-neutral-200 dark:hover:border-white/10 focus:border-[#d9a45b] focus:bg-neutral-50 dark:focus:bg-white/[0.04] focus:outline-none transition-colors"
+            className="hidden md:block min-w-0 max-w-[120px] lg:max-w-[220px] truncate rounded-md border border-transparent bg-transparent px-1.5 lg:px-2 py-1 text-xs lg:text-sm font-medium text-neutral-800 dark:text-neutral-100 hover:border-neutral-200 dark:hover:border-white/10 focus:border-[var(--sf-accent)] focus:bg-neutral-50 dark:focus:bg-white/[0.04] focus:outline-none transition-colors"
           />
           <button
             type="button"
@@ -83,6 +93,7 @@ export function TopBar({
               { id: 'studio', label: 'Studio' },
               { id: 'templates', label: 'Templates' },
               { id: 'preview', label: 'Preview' },
+              { id: 'settings', label: 'Settings' },
             ] as const
           ).map((item) => {
             const active = mode === item.id;
@@ -90,9 +101,10 @@ export function TopBar({
               <button
                 key={item.id}
                 type="button"
+                data-workspace-tab={item.id}
                 onClick={() => onModeChange(item.id)}
                 aria-current={active ? 'page' : undefined}
-                className={`rounded-md px-1.5 sm:px-2.5 lg:px-3 py-1 sm:py-1.5 text-[10px] sm:text-xs font-medium tracking-tight sm:tracking-normal whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b] ${
+                className={`rounded-md px-1.5 sm:px-2.5 lg:px-3 py-1 sm:py-1.5 text-[10px] sm:text-xs font-medium tracking-tight sm:tracking-normal whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sf-accent)] ${
                   active
                     ? 'bg-white dark:bg-[#232734] text-neutral-900 dark:text-[#f2f0ec] shadow-xs'
                     : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white'
@@ -111,12 +123,12 @@ export function TopBar({
             onClick={onSaveNow}
             aria-label="Save book"
             title={savedLabel}
-            className={`inline-flex h-7 w-7 sm:h-8 sm:w-auto items-center justify-center sm:gap-1 rounded-md border sm:px-2 lg:px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b] ${
+            className={`inline-flex h-7 w-7 sm:h-8 sm:w-auto items-center justify-center sm:gap-1 rounded-md border sm:px-2 lg:px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sf-accent)] ${
               saveState === 'error'
                 ? 'border-red-500/60 bg-red-500/10 text-red-600 dark:text-red-300'
                 : saveState === 'saved'
                   ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                  : 'border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]'
+                  : 'border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-[var(--sf-accent)]'
             }`}
           >
             {saveState === 'saved' ? (
@@ -140,7 +152,7 @@ export function TopBar({
             onClick={onToggleTheme}
             aria-label={dark ? 'Switch to light studio theme' : 'Switch to dark studio theme'}
             title={dark ? 'Light theme' : 'Dark theme'}
-            className="flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.07] shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b]"
+            className="flex h-7 w-7 sm:h-8 sm:w-8 items-center justify-center rounded-md text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/[0.07] shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sf-accent)]"
           >
             {dark ? <Sun className="h-3.5 w-3.5 sm:h-4 sm:w-4" /> : <Moon className="h-3.5 w-3.5 sm:h-4 sm:w-4" />}
           </button>
@@ -149,7 +161,7 @@ export function TopBar({
             type="button"
             onClick={onOpenExport}
             aria-label="Export book"
-            className="inline-flex h-7 w-7 sm:h-8 sm:w-auto items-center justify-center sm:gap-1.5 rounded-md bg-[#d9a45b] sm:px-2.5 lg:px-3.5 text-xs font-semibold text-[#111318] hover:bg-[#e5b46e] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d9a45b] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#14171f]"
+            className="sf-accent-bg inline-flex h-7 w-7 sm:h-8 sm:w-auto items-center justify-center sm:gap-1.5 rounded-md bg-[#d9a45b] sm:px-2.5 lg:px-3.5 text-xs font-semibold text-[#111318] hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--sf-accent)] focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#14171f]"
           >
             <Download className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Export</span>

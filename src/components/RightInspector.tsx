@@ -150,7 +150,7 @@ export const RightInspector = memo(function RightInspector({
 
       <aside
         aria-label="Inspector"
-        className={`fixed z-50 flex shrink-0 flex-col border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:h-auto lg:max-h-none lg:w-[272px] lg:translate-x-0 lg:translate-y-0 lg:rounded-none lg:border-l lg:border-t-0 lg:shadow-none ${
+        className={`sf-panel fixed z-50 flex shrink-0 flex-col border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] transition-transform duration-200 lg:static lg:inset-auto lg:z-auto lg:h-auto lg:max-h-none lg:w-[272px] lg:translate-x-0 lg:translate-y-0 lg:rounded-none lg:border-l lg:border-t-0 lg:shadow-none ${
           compactLandscape
             ? `inset-y-0 bottom-11 right-0 w-[240px] max-w-[44vw] border-l ${
                 mobileOpen ? 'translate-x-0 shadow-2xl' : 'translate-x-full pointer-events-none lg:pointer-events-auto'
@@ -798,6 +798,134 @@ export const RightInspector = memo(function RightInspector({
                         </button>
                       ))}
                     </div>
+
+                    {/* Advanced Text Effects: Label/Badge, Spacing, Outline Stroke, Border & Shadow */}
+                    <div className="border-t border-neutral-200/70 dark:border-white/[0.06] pt-2.5 space-y-2.5">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+                        Spacing, Badge &amp; Outline
+                      </span>
+
+                      <PrecisionHoldSlider
+                        label="Word spacing"
+                        ariaLabel="Word spacing"
+                        min={-4}
+                        max={28}
+                        unit="px"
+                        value={selectedLayer.wordSpacing ?? 0}
+                        onChange={(val) => onUpdateLayer(selectedLayer.id, { wordSpacing: val })}
+                      />
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="block space-y-1">
+                          <span className="text-[10px] text-neutral-500 dark:text-neutral-400">Label design</span>
+                          <select
+                            value={selectedLayer.textBadgeStyle || 'none'}
+                            onChange={(e) =>
+                              onUpdateLayer(selectedLayer.id, {
+                                textBadgeStyle: e.target.value as Layer['textBadgeStyle'],
+                              }, true)
+                            }
+                            className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 text-[11px]"
+                          >
+                            <option value="none">None</option>
+                            <option value="pill">Pill</option>
+                            <option value="ribbon">Ribbon</option>
+                            <option value="callout">Callout</option>
+                            <option value="banner">Banner</option>
+                          </select>
+                        </label>
+                        <label className="block space-y-1">
+                          <span className="text-[10px] text-neutral-500 dark:text-neutral-400">Shadow mode</span>
+                          <select
+                            value={selectedLayer.textShadowMode || (selectedLayer.shadow ? 'soft' : 'none')}
+                            onChange={(e) => {
+                              const mode = e.target.value as Layer['textShadowMode'];
+                              onUpdateLayer(selectedLayer.id, {
+                                textShadowMode: mode,
+                                shadow: mode !== 'none',
+                              }, true);
+                            }}
+                            className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 text-[11px]"
+                          >
+                            <option value="none">None</option>
+                            <option value="soft">Soft</option>
+                            <option value="hard">Hard</option>
+                            <option value="glow">Neon Glow</option>
+                          </select>
+                        </label>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
+                          <span>Badge bg</span>
+                          <input
+                            type="color"
+                            value={(selectedLayer.textBg || '#FFFC00').startsWith('#') ? selectedLayer.textBg || '#FFFC00' : '#FFFC00'}
+                            onChange={(e) => onUpdateLayer(selectedLayer.id, { textBg: e.target.value }, true)}
+                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
+                          <span>Shadow hue</span>
+                          <input
+                            type="color"
+                            value={(selectedLayer.textShadowColor || '#000000').startsWith('#') ? selectedLayer.textShadowColor || '#000000' : '#000000'}
+                            onChange={(e) => onUpdateLayer(selectedLayer.id, { textShadowColor: e.target.value }, true)}
+                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
+                          <span>Text stroke</span>
+                          <input
+                            type="color"
+                            value={(selectedLayer.textStroke || '#111318').startsWith('#') ? selectedLayer.textStroke || '#111318' : '#111318'}
+                            onChange={(e) =>
+                              onUpdateLayer(selectedLayer.id, {
+                                textStroke: e.target.value,
+                                textStrokeWidth: Math.max(0.8, selectedLayer.textStrokeWidth ?? 1.2),
+                              }, true)
+                            }
+                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
+                          <span>Border</span>
+                          <input
+                            type="color"
+                            value={(selectedLayer.textBorder || '#111318').startsWith('#') ? selectedLayer.textBorder || '#111318' : '#111318'}
+                            onChange={(e) =>
+                              onUpdateLayer(selectedLayer.id, {
+                                textBorder: e.target.value,
+                                textBorderWidth: Math.max(1, selectedLayer.textBorderWidth ?? 2),
+                              }, true)
+                            }
+                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
+                          />
+                        </label>
+                      </div>
+
+                      <PrecisionHoldSlider
+                        label="Outline size"
+                        ariaLabel="Text outline size"
+                        min={0}
+                        max={8}
+                        unit="px"
+                        value={selectedLayer.textStrokeWidth ?? 0}
+                        onChange={(val) => onUpdateLayer(selectedLayer.id, { textStrokeWidth: val })}
+                      />
+                      <PrecisionHoldSlider
+                        label="Border width"
+                        ariaLabel="Text border width"
+                        min={0}
+                        max={10}
+                        unit="px"
+                        value={selectedLayer.textBorderWidth ?? 0}
+                        onChange={(val) => onUpdateLayer(selectedLayer.id, { textBorderWidth: val })}
+                      />
+                    </div>
                   </div>
                 );
               })()}
@@ -955,6 +1083,69 @@ export const RightInspector = memo(function RightInspector({
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {(selectedLayer.shape === 'cube' ||
+                  selectedLayer.shape === 'sphere' ||
+                  selectedLayer.shape === 'cylinder') && (
+                  <div className="border-t border-neutral-200/70 dark:border-white/[0.06] pt-3 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
+                        3D Mesh Orbit
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateLayer(
+                            selectedLayer.id,
+                            { rotX: 26, rotY: -34, rotZ: 0, faceColors: {}, hiddenFaces: [], selectedFaces: [] },
+                            true,
+                          )
+                        }
+                        className="text-[10px] font-medium text-[#b58134] dark:text-[#FFFC00] hover:underline"
+                      >
+                        Reset mesh
+                      </button>
+                    </div>
+                    <PrecisionHoldSlider
+                      label="Rotate X"
+                      ariaLabel="3D Rotate X"
+                      min={-89}
+                      max={89}
+                      unit="°"
+                      value={Math.round(selectedLayer.rotX ?? 26)}
+                      onChange={(val) => onUpdateLayer(selectedLayer.id, { rotX: val })}
+                    />
+                    <PrecisionHoldSlider
+                      label="Rotate Y"
+                      ariaLabel="3D Rotate Y"
+                      min={-180}
+                      max={180}
+                      unit="°"
+                      value={Math.round(selectedLayer.rotY ?? -34)}
+                      onChange={(val) => onUpdateLayer(selectedLayer.id, { rotY: val })}
+                    />
+                    <PrecisionHoldSlider
+                      label="Rotate Z"
+                      ariaLabel="3D Rotate Z"
+                      min={-180}
+                      max={180}
+                      unit="°"
+                      value={Math.round(selectedLayer.rotZ ?? 0)}
+                      onChange={(val) => onUpdateLayer(selectedLayer.id, { rotZ: val })}
+                    />
+                    <label className="flex items-center gap-2 text-xs text-neutral-600 dark:text-neutral-300">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(selectedLayer.showVertices)}
+                        onChange={(e) =>
+                          onUpdateLayer(selectedLayer.id, { showVertices: e.target.checked }, true)
+                        }
+                        className="rounded border-neutral-300 accent-[#d9a45b]"
+                      />
+                      <span>Show edge vertices &amp; wireframe</span>
+                    </label>
                   </div>
                 )}
 

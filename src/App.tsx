@@ -14,10 +14,36 @@ import { ExportModal } from './components/ExportModal';
 import { LayerContent } from './components/LayerContent';
 import { LeftSidebar, type LeftTab } from './components/LeftSidebar';
 import { PreviewView } from './components/PreviewView';
+import { ProjectsDrawer } from './components/ProjectsDrawer';
 import { RightInspector, type EyedropperTarget } from './components/RightInspector';
+import { SettingsView } from './components/SettingsView';
+import { StartupModals } from './components/StartupModals';
 import { TemplatesView } from './components/TemplatesView';
 import { TopBar, type WorkspaceMode } from './components/TopBar';
-import { parseImportedBookFile, syncToBoundDeviceFile } from './core/deviceFiles';
+import {
+  APP_ICON_PRESETS,
+  buildAppIconSvgDataUrl,
+  getStartupModalMode,
+  hexToRgba,
+  loadAppPreferences,
+  markOnboardingCompleted,
+  markWhatsNewSeen,
+  saveAppPreferences,
+  type AppPreferences,
+  type StudioToolTabId,
+} from './core/branding';
+import {
+  getActiveDeviceTarget,
+  getActiveFolderDisplayLabel,
+  loadLatestBookFromActiveFolder,
+  needsWebDirectoryReconnect,
+  parseImportedBookFile,
+  reconnectWebDirectoryPermission,
+  resolveProjectFileName,
+  restorePersistedDeviceTarget,
+  syncToBoundDeviceFile,
+} from './core/deviceFiles';
+import { selectNewestBookRecovery } from './core/projectFolder';
 import { exportPageAsImage } from './core/export';
 import {
   alignLayer,
@@ -345,6 +371,11 @@ export default function App() {
   } | null>(null);
   const [pendingCaretPos, setPendingCaretPos] = useState<number | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
+  const [isRenderingExport, setIsRenderingExport] = useState(false);
+  const [activeFolderLabel, setActiveFolderLabel] = useState<string | null>(() =>
+    getActiveFolderDisplayLabel(),
+  );
+  const [webFolderNeedsReconnect, setWebFolderNeedsReconnect] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [savedLabel, setSavedLabel] = useState('Saved on this device');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
@@ -359,6 +390,12 @@ export default function App() {
   const [uploadedFonts, setUploadedFonts] = useState<UploadedFont[]>(loadUploadedFonts);
   const [layoutPreference, setLayoutPreference] = useState<LayoutPreference>(loadLayoutPreference);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<AppPreferences>(loadAppPreferences);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [startupModalMode, setStartupModalMode] = useState<'onboarding' | 'whats-new' | 'none'>(() =>
+    getStartupModalMode(),
+  );
+  const [blankGuardOpen, setBlankGuardOpen] = useState(false);
   const [dark, setDark] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(THEME_STORAGE_KEY);
@@ -410,6 +447,68 @@ export default function App() {
     }
   }, [dark]);
 
+  // Apply accent color, glass style, and dynamic favicon from AppPreferences
+  useEffect(() => {
+    saveAppPreferences(prefs);
+    const root = document.documentElement;
+    root.style.setProperty('--sf-accent', prefs.accentColor);
+    root.style.setProperty('--sf-accent-soft', hexToRgba(prefs.accentColor, 0.16));
+    root.style.setProperty('--sf-accent-border', hexToRgba(prefs.accentColor, 0.55));
+    root.dataset.sfGlass = prefs.glassStyle;
+
+    const preset = APP_ICON_PRESETS.find((p) => p.id === prefs.iconPresetId) || APP_ICON_PRESETS[0];
+    const favicon = document.getElementById('sf-favicon') as HTMLLinkElement | null;
+    if (favicon) {
+      favicon.href = buildAppIconSvgDataUrl(preset);
+    }
+  }, [prefs]);
+
+  // Keep Screen Awake (Wake Lock API) when enabled in Settings
+  useEffect(() => {
+    if (!prefs.keepScreenAwake) return;
+    let wakeLock: { release: () => Promise<void> } | null = null;
+    let active = true;
+    const requestLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && document.visibilityState === 'visible') {
+          const lock = await nav.wakeLock.request('screen');
+          if (!active) {
+            void lock.release();
+          } else {
+            wakeLock = lock;
+          }
+        }
+      } catch {
+        // unsupported or denied in restricted WebView
+      }
+    };
+    void requestLock();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void requestLock();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', onVis);
+      void wakeLock?.release();
+    };
+  }, [prefs.keepScreenAwake]);
+
+  const handleUpdatePrefs = useCallback((patch: Partial<AppPreferences>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleClearCache = useCallback(async () => {
+    if ('caches' in window) {
+      const keys = await window.caches.keys();
+      await Promise.all(keys.map((k) => window.caches.delete(k)));
+    }
+    notify('Temporary cache cleared. Your saved books are untouched.');
+  }, [notify]);
+
   // Re-register saved custom fonts
   useEffect(() => {
     let active = true;
@@ -448,7 +547,7 @@ export default function App() {
     }
   }, [layoutProfile.isCompactLandscape]);
 
-  // Hydrate heavy state from IndexedDB
+  // Hydrate heavy state from IndexedDB + restore & recover from device project folder
   useEffect(() => {
     let cancelled = false;
     const hydrate = async () => {
@@ -458,12 +557,31 @@ export default function App() {
         >(BOOK_STORAGE_KEY, (val): val is { version?: number; book?: BookDocument } | BookDocument => {
           return normalizeBookDocument(val) !== null;
         });
-        if (!cancelled && storedBook) {
-          const normalized = normalizeBookDocument(storedBook);
-          if (normalized) {
-            setBook(normalized);
-            setPageIndex((cur) => Math.min(cur, Math.max(0, normalized.pages.length - 1)));
+        const normalizedIdb = storedBook ? normalizeBookDocument(storedBook) : null;
+
+        await restorePersistedDeviceTarget(normalizedIdb || undefined);
+        const diskRecovery = await loadLatestBookFromActiveFolder();
+        const recovery = selectNewestBookRecovery(normalizedIdb, diskRecovery?.book);
+
+        if (!cancelled && recovery.book) {
+          setBook(recovery.book);
+          setPageIndex((cur) => Math.min(cur, Math.max(0, recovery.book!.pages.length - 1)));
+          if (recovery.source === 'disk' && diskRecovery) {
+            void idbSet(BOOK_STORAGE_KEY, { version: 3, book: recovery.book });
+            setSavedLabel(`Resumed from ${diskRecovery.locationLabel}`);
+            setToast(`Resumed "${recovery.book.title || 'Project'}" from saved folder.`);
+          } else {
+            const folderLabel = getActiveFolderDisplayLabel(recovery.book);
+            if (folderLabel) setSavedLabel(`Linked to ${folderLabel}`);
           }
+          setActiveFolderLabel(getActiveFolderDisplayLabel(recovery.book));
+        } else if (!cancelled) {
+          setActiveFolderLabel(getActiveFolderDisplayLabel());
+        }
+
+        const reconnectNeeded = await needsWebDirectoryReconnect();
+        if (!cancelled) {
+          setWebFolderNeedsReconnect(reconnectNeeded);
         }
 
         const storedTemplates = await loadWithMigration<CustomTemplate[]>(
@@ -506,6 +624,7 @@ export default function App() {
         // Snapshot in-bounds safe coordinates across active page on manual save
         setBook((prev) => ({
           ...prev,
+          updatedAt: Date.now(),
           pages: prev.pages.map((p, idx) =>
             idx === pageIndex
               ? { ...p, layers: p.layers.map((l) => withSafeBoundsSnapshot(l)) }
@@ -515,9 +634,27 @@ export default function App() {
       }
 
       const currentBook = latestBookRef.current;
-      const res = await idbSet(BOOK_STORAGE_KEY, { version: 3, book: currentBook });
+      const target = getActiveDeviceTarget();
+      const stampedBook: BookDocument = {
+        ...currentBook,
+        updatedAt: Date.now(),
+        ...(target
+          ? {
+              linkedFileName: resolveProjectFileName(currentBook.title),
+              linkedFolderLabel: target.folderPath,
+              linkedDirectory: target.directory,
+            }
+          : {}),
+      };
+
+      const res = await idbSet(BOOK_STORAGE_KEY, { version: 3, book: stampedBook });
       if (res.ok) {
-        const syncedFile = await syncToBoundDeviceFile(currentBook);
+        const syncedFile = await syncToBoundDeviceFile(stampedBook, {
+          isManualSave: showFeedback,
+        });
+        const folderDisplay = getActiveFolderDisplayLabel(stampedBook);
+        setActiveFolderLabel(folderDisplay);
+        if (syncedFile) setWebFolderNeedsReconnect(false);
         const timeLabel = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
         setSavedLabel(
           syncedFile ? `Saved to ${syncedFile} (${timeLabel})` : `Saved at ${timeLabel}`,
@@ -531,8 +668,8 @@ export default function App() {
         if (showFeedback) {
           notify(
             syncedFile
-              ? `Saved "${currentBook.title || 'Book'}" & synced ${syncedFile}.`
-              : `Saved "${currentBook.title || 'Book'}" on this device.`,
+              ? `Saved "${stampedBook.title || 'Book'}" backup to ${syncedFile}.`
+              : `Saved "${stampedBook.title || 'Book'}" on this device.`,
           );
         }
       } else {
@@ -653,6 +790,67 @@ export default function App() {
         'fontSize' in patch ||
         'nodes' in patch;
 
+      const LINKABLE_STYLE_KEYS = [
+        'fill',
+        'fontFamily',
+        'fontSize',
+        'bold',
+        'italic',
+        'lineHeight',
+        'letterSpacing',
+        'wordSpacing',
+        'textBadgeStyle',
+        'textBg',
+        'textBorder',
+        'textBorderWidth',
+        'textStroke',
+        'textStrokeWidth',
+        'textShadowMode',
+        'textShadowColor',
+      ] as const;
+
+      const sharedPatch: Partial<Layer> = {};
+      for (const k of LINKABLE_STYLE_KEYS) {
+        if (k in patch) {
+          (sharedPatch as Record<string, unknown>)[k] = (patch as Record<string, unknown>)[k];
+        }
+      }
+      const hasSharedStylePatch = Object.keys(sharedPatch).length > 0;
+
+      if (hasSharedStylePatch) {
+        if (recordUndo) pushHistory(coalesceKey);
+        setBook((prev) => {
+          const activePage = prev.pages[pageIndex];
+          const sourceLayer = activePage?.layers.find((l) => l.id === id);
+          const chainId = sourceLayer?.linkedChainId;
+          return {
+            ...prev,
+            pages: prev.pages.map((p, i) => {
+              const isActive = i === pageIndex;
+              const hasChainMember = chainId ? p.layers.some((l) => l.linkedChainId === chainId) : false;
+              if (!isActive && !hasChainMember) return p;
+              return {
+                ...p,
+                layers: p.layers.map((l) => {
+                  if (isActive && l.id === id) {
+                    const merged = { ...l, ...patch };
+                    if (geoTouched && patch.allowOutOfBounds === undefined) {
+                      return withSafeBoundsSnapshot(merged);
+                    }
+                    return merged;
+                  }
+                  if (chainId && l.linkedChainId === chainId && l.type === 'text') {
+                    return { ...l, ...sharedPatch };
+                  }
+                  return l;
+                }),
+              };
+            }),
+          };
+        });
+        return;
+      }
+
       mutatePage(
         (p) => ({
           ...p,
@@ -669,7 +867,7 @@ export default function App() {
         coalesceKey,
       );
     },
-    [mutatePage],
+    [mutatePage, pageIndex, pushHistory],
   );
 
   const handleAddLayer = useCallback(
@@ -924,6 +1122,76 @@ export default function App() {
     window.setTimeout(() => setPendingCaretPos(null), 120);
   };
 
+  const handleQuickAddBibleEntry = (
+    layerId: string,
+    match: StoryMentionMatch,
+    rawName: string,
+  ) => {
+    const name = rawName.trim();
+    if (!name) return;
+    const entry: StoryBibleEntry = {
+      id: createId(),
+      category: match.category,
+      name,
+      synopsis: '',
+    };
+    setBook((prev) => {
+      const current = normalizeStoryBible(prev.storyBible);
+      const list = current[match.category] || [];
+      return {
+        ...prev,
+        storyBible: {
+          ...current,
+          [match.category]: [entry, ...list],
+        },
+      };
+    });
+    handleInsertStoryMention(layerId, match, entry);
+    notify(`Added "${name}" to Story Bible.`);
+  };
+
+  const handleReplaceDrawingFragments = useCallback(
+    (
+      layerId: string,
+      fragments: Array<{
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        path: string;
+        nodes: DrawingNode[];
+      }>,
+    ) => {
+      mutatePage((p) => {
+        const idx = p.layers.findIndex((l) => l.id === layerId);
+        if (idx === -1) return p;
+        const original = p.layers[idx];
+        const nextLayers = [...p.layers];
+        if (fragments.length === 0) {
+          nextLayers.splice(idx, 1);
+        } else {
+          const replacements: Layer[] = fragments.map((frag, fragIdx) => ({
+            ...cloneValue(original),
+            id: fragIdx === 0 ? original.id : createId(),
+            name: fragIdx === 0 ? original.name : `${original.name} part`,
+            x: frag.x,
+            y: frag.y,
+            w: frag.w,
+            h: frag.h,
+            path: frag.path,
+            nodes: frag.nodes,
+          }));
+          nextLayers.splice(idx, 1, ...replacements);
+        }
+        return { ...p, layers: nextLayers };
+      }, true);
+      if (fragments.length === 0) {
+        setSelectedId((cur) => (cur === layerId ? null : cur));
+      }
+    },
+    [mutatePage],
+  );
+
   const handleAddPage = () => {
     pushHistory();
     const newPage: BookPage = {
@@ -1162,7 +1430,7 @@ export default function App() {
       setMode('studio');
       notify(`Opened "${candidate.title || 'Project'}".`);
     } catch {
-      notify('Could not read this file. Please choose a valid StoryForge .sfz or .json backup.');
+      notify('Could not read this file. Please choose a valid SwindleForge .sfz or .json backup.');
     } finally {
       input.value = '';
     }
@@ -1301,6 +1569,37 @@ export default function App() {
         : undefined,
   };
 
+  const handleBookTitleChange = useCallback((nextTitle: string) => {
+    const activeTarget = getActiveDeviceTarget();
+    setBook((prev) => ({
+      ...prev,
+      title: nextTitle,
+      updatedAt: Date.now(),
+      ...(activeTarget || prev.linkedFolderLabel
+        ? { linkedFileName: resolveProjectFileName(nextTitle) }
+        : {}),
+    }));
+  }, []);
+
+  const handleSaveButtonClick = useCallback(() => {
+    if (isRenderingExport) {
+      notify('Export is currently rendering — Save will run right after it finishes.');
+      return;
+    }
+    void flushBookSave(true);
+  }, [flushBookSave, isRenderingExport, notify]);
+
+  const handleReconnectFolder = useCallback(() => {
+    void reconnectWebDirectoryPermission().then((granted) => {
+      if (granted) {
+        setWebFolderNeedsReconnect(false);
+        void flushBookSave(true);
+      } else {
+        notify('Folder permission was not granted.');
+      }
+    });
+  }, [flushBookSave, notify]);
+
   return (
     <div
       style={rootStyle}
@@ -1309,7 +1608,7 @@ export default function App() {
       {!isFocusTextEditing && (
         <TopBar
           title={book.title}
-          onTitleChange={(nextTitle) => setBook((prev) => ({ ...prev, title: nextTitle }))}
+          onTitleChange={handleBookTitleChange}
           mode={mode}
           onModeChange={(nextMode) => {
             setMode(nextMode);
@@ -1320,7 +1619,9 @@ export default function App() {
           dark={dark}
           onToggleTheme={() => setDark((d) => !d)}
           onOpenExport={() => setExportOpen(true)}
-          onSaveNow={() => void flushBookSave(true)}
+          onSaveNow={handleSaveButtonClick}
+          onOpenProjectsDrawer={() => setDrawerOpen(true)}
+          iconPresetId={prefs.iconPresetId}
           saveState={saveState}
           savedLabel={savedLabel}
           compact={layoutProfile.chromeCompact}
@@ -1333,6 +1634,8 @@ export default function App() {
             activeTab={leftTab}
             mobileOpen={mobileLeftOpen}
             compactLandscape={layoutProfile.isCompactLandscape}
+            toolTabOrder={prefs.toolTabOrder}
+            onReorderToolTabs={(nextOrder) => handleUpdatePrefs({ toolTabOrder: nextOrder })}
             onTabChange={setLeftTab}
             onCloseMobile={() => setMobileLeftOpen(false)}
             book={book}
@@ -1388,7 +1691,7 @@ export default function App() {
             onUpdateBookMeta={(patch) =>
               setBook((prev) => ({ ...prev, meta: { ...prev.meta, ...patch } }))
             }
-            onUpdateBookTitle={(title) => setBook((prev) => ({ ...prev, title }))}
+            onUpdateBookTitle={handleBookTitleChange}
             onUpdatePageSize={(width, height) => {
               pushHistory();
               setBook((prev) => ({ ...prev, pageSize: { width, height, unit: 'in' } }));
@@ -1400,6 +1703,9 @@ export default function App() {
               setMobileLeftOpen(false);
               setDeviceFileDialog({ mode: 'link-existing' });
             }}
+            activeFolderLabel={activeFolderLabel}
+            webFolderNeedsReconnect={webFolderNeedsReconnect}
+            onReconnectWebFolder={handleReconnectFolder}
             onJumpToIssue={(idx, lId) => {
               setPageIndex(idx);
               if (lId) {
@@ -1517,6 +1823,7 @@ export default function App() {
             }}
             onInsertTextAt={handleInsertTextAt}
             onInsertStoryMention={handleInsertStoryMention}
+            onQuickAddBibleEntry={handleQuickAddBibleEntry}
             onPickEyedropperColor={handlePickEyedropperColor}
             onCancelEyedropper={() => setEyedropperTarget(null)}
             onTextOverflow={(layerId, text, visibleFraction) => {
@@ -1526,6 +1833,9 @@ export default function App() {
             }}
             onBeginInteraction={pushHistory}
             onUpdateLayer={handleUpdateLayer}
+            onReplaceDrawingFragments={handleReplaceDrawingFragments}
+            showGizmo={prefs.showGizmo}
+            onToggleGizmo={() => handleUpdatePrefs({ showGizmo: !prefs.showGizmo })}
             onCommitDrawing={({ x, y, w, h, path, nodes }: {
               x: number;
               y: number;
@@ -1656,10 +1966,7 @@ export default function App() {
             notify(`Opened "${nextBook.title}".`);
           }}
           onRequestBlankBook={() => {
-            setDeviceFileDialog({
-              mode: 'create-blank',
-              blankSeed: createBlankBook('Untitled Storybook', 'portrait'),
-            });
+            setBlankGuardOpen(true);
           }}
           onDeleteCustomTemplate={handleDeleteCustomTemplate}
           onSaveCurrentAsTemplate={handleSaveAsTemplate}
@@ -1675,42 +1982,56 @@ export default function App() {
         />
       )}
 
-      {/* Mobile Bottom Navigation Bar (ALL 7 Desktop Studio Tools Reachable in Mobile) */}
+      {mode === 'settings' && (
+        <SettingsView
+          prefs={prefs}
+          onUpdatePrefs={handleUpdatePrefs}
+          onOpenGuide={() => setStartupModalMode('onboarding')}
+          onOpenWhatsNew={() => setStartupModalMode('whats-new')}
+          onClearCache={handleClearCache}
+        />
+      )}
+
+      {/* Mobile Bottom Navigation Bar (ALL Studio Tools + Customizable Order) */}
       {mode === 'studio' && !hideMobileNav && (
         <nav
           aria-label="Mobile studio controls"
-          className={`relative z-[60] flex shrink-0 items-center justify-between gap-0.5 overflow-x-auto border-t border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] px-1 lg:hidden ${
+          className={`sf-bottom-bar sf-panel relative z-[60] flex shrink-0 items-center justify-between gap-0.5 overflow-x-auto border-t border-neutral-200/90 dark:border-white/[0.08] bg-white dark:bg-[#14171f] px-1 lg:hidden ${
             layoutProfile.isCompactLandscape ? 'h-12' : 'h-14'
           }`}
         >
-          {(
-            [
-              { id: 'create', label: 'Create', icon: Plus },
-              { id: 'layers', label: 'Layers', icon: Layers },
-              { id: 'pages', label: 'Pages', icon: FilePlus2 },
-              { id: 'assets', label: 'Assets', icon: ImagePlus },
-              { id: 'bible', label: 'Bible', icon: BookMarked },
-              { id: 'book', label: 'Book', icon: BookOpen },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => {
-                setLeftTab(id);
-                setMobileRightOpen(false);
-                setMobileLeftOpen(true);
-              }}
-              className={`flex min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium whitespace-nowrap ${
-                mobileLeftOpen && leftTab === id
-                  ? 'text-[#d9a45b]'
-                  : 'text-neutral-600 dark:text-neutral-400'
-              }`}
-            >
-              <Icon className="h-4 w-4" />
-              <span>{label}</span>
-            </button>
-          ))}
+          {(() => {
+            const tabMeta: Record<StudioToolTabId, { label: string; icon: typeof Plus }> = {
+              create: { label: 'Create', icon: Plus },
+              layers: { label: 'Layers', icon: Layers },
+              pages: { label: 'Pages', icon: FilePlus2 },
+              assets: { label: 'Assets', icon: ImagePlus },
+              bible: { label: 'Bible', icon: BookMarked },
+              book: { label: 'Book', icon: BookOpen },
+            };
+            return prefs.toolTabOrder.map((id) => {
+              const { label, icon: Icon } = tabMeta[id];
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setLeftTab(id);
+                    setMobileRightOpen(false);
+                    setMobileLeftOpen(true);
+                  }}
+                  className={`flex min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium whitespace-nowrap ${
+                    mobileLeftOpen && leftTab === id
+                      ? 'sf-accent-text text-[#d9a45b]'
+                      : 'text-neutral-600 dark:text-neutral-400'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  <span>{label}</span>
+                </button>
+              );
+            });
+          })()}
           <button
             type="button"
             onClick={() => {
@@ -1718,7 +2039,7 @@ export default function App() {
               setMobileRightOpen(true);
             }}
             className={`flex min-w-[46px] flex-1 flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium whitespace-nowrap ${
-              mobileRightOpen ? 'text-[#d9a45b]' : 'text-neutral-600 dark:text-neutral-400'
+              mobileRightOpen ? 'sf-accent-text text-[#d9a45b]' : 'text-neutral-600 dark:text-neutral-400'
             }`}
           >
             <SlidersHorizontal className="h-4 w-4" />
@@ -1735,13 +2056,26 @@ export default function App() {
         onCreatedOrLinked={(nextBook, locationLabel) => {
           pushHistory();
           setBook(nextBook);
+          setActiveFolderLabel(getActiveFolderDisplayLabel(nextBook));
+          setWebFolderNeedsReconnect(false);
           if (deviceFileDialog?.mode === 'create-blank') {
             setPageIndex(0);
             setSelectedId(null);
             setMode('studio');
           }
           setDeviceFileDialog(null);
-          notify(`Created & linked ${locationLabel}.`);
+          notify(`Project folder set: ${locationLabel}.`);
+        }}
+        onOpenedSavedProject={(openedBook, locationLabel) => {
+          pushHistory();
+          setBook(openedBook);
+          setActiveFolderLabel(getActiveFolderDisplayLabel(openedBook));
+          setWebFolderNeedsReconnect(false);
+          setPageIndex(0);
+          setSelectedId(null);
+          setMode('studio');
+          setDeviceFileDialog(null);
+          notify(`Resumed "${openedBook.title || 'Project'}" from ${locationLabel}.`);
         }}
         onSkipCreateBlank={(title) => {
           pushHistory();
@@ -1761,6 +2095,9 @@ export default function App() {
         book={book}
         pageIndex={pageIndex}
         uploadedFonts={uploadedFonts}
+        activeFolderLabel={activeFolderLabel}
+        onOpenDeviceFolder={() => setDeviceFileDialog({ mode: 'link-existing' })}
+        onBusyChange={setIsRenderingExport}
         onPrint={() => window.print()}
         onTriggerImport={() => projectInputRef.current?.click()}
         onNotify={notify}
@@ -1780,10 +2117,12 @@ export default function App() {
             return;
           }
           pushHistory();
+          const chainId = targetLayer.linkedChainId || createId();
           const newPageId = createId();
           const contLayer: Layer = {
             ...cloneValue(targetLayer),
             id: createId(),
+            linkedChainId: chainId,
             name: `${targetLayer.name} (cont.)`,
             x: 10,
             y: 10,
@@ -1804,7 +2143,7 @@ export default function App() {
               ...nextPages[pageIndex],
               layers: nextPages[pageIndex].layers.map((l) =>
                 l.id === targetLayer.id
-                  ? { ...l, text: split.firstText, textSpans: split.firstSpans }
+                  ? { ...l, linkedChainId: chainId, text: split.firstText, textSpans: split.firstSpans }
                   : l,
               ),
             };
@@ -1815,7 +2154,7 @@ export default function App() {
           setSelectedId(contLayer.id);
           setEditingTextId(contLayer.id);
           setOverflowPrompt(null);
-          notify('Moved overflowing text onto a new page.');
+          notify('Moved overflowing text onto a linked new page.');
         };
 
         const handleSplitSamePage = () => {
@@ -1829,11 +2168,13 @@ export default function App() {
             return;
           }
           pushHistory();
+          const chainId = targetLayer.linkedChainId || createId();
           const halfH = Math.max(20, Math.min(44, Math.round(targetLayer.h * 0.48)));
           const secondY = Math.min(96 - halfH, targetLayer.y + halfH + 3);
           const secondLayer: Layer = {
             ...cloneValue(targetLayer),
             id: createId(),
+            linkedChainId: chainId,
             name: `${targetLayer.name} (part 2)`,
             x: targetLayer.x,
             y: secondY,
@@ -1848,7 +2189,7 @@ export default function App() {
               layers: [
                 ...p.layers.map((l) =>
                   l.id === targetLayer.id
-                    ? { ...l, h: halfH, text: split.firstText, textSpans: split.firstSpans }
+                    ? { ...l, linkedChainId: chainId, h: halfH, text: split.firstText, textSpans: split.firstSpans }
                     : l,
                 ),
                 secondLayer,
@@ -1859,7 +2200,7 @@ export default function App() {
           setSelectedId(secondLayer.id);
           setEditingTextId(null);
           setOverflowPrompt(null);
-          notify('Split text into two parts on this page.');
+          notify('Split text into two linked boxes on this page.');
         };
 
         return (
@@ -1963,6 +2304,114 @@ export default function App() {
         accept=".ttf,.otf,.woff,.woff2"
         onChange={handleFontUpload}
         className="hidden"
+      />
+
+      {/* Projects & Folders Side Drawer (opened by tapping SwindleForge logo) */}
+      <ProjectsDrawer
+        open={drawerOpen}
+        iconPresetId={prefs.iconPresetId}
+        bookTitle={book.title}
+        pageCount={book.pages.length}
+        binding={
+          activeFolderLabel
+            ? {
+                folderLabel: activeFolderLabel,
+                activeFileName: resolveProjectFileName(book.title),
+              }
+            : null
+        }
+        customTemplates={customTemplates}
+        onClose={() => setDrawerOpen(false)}
+        onNewBlank={() => setBlankGuardOpen(true)}
+        onOpenProjectFile={() => projectInputRef.current?.click()}
+        onOpenFolderBrowser={() => setDeviceFileDialog({ mode: 'link-existing' })}
+        onLoadTemplate={(tpl) => {
+          pushHistory();
+          const loaded = normalizeBookDocument(cloneValue(tpl.book));
+          if (loaded) {
+            setBook(loaded);
+            setPageIndex(0);
+            setSelectedId(null);
+            setMode('studio');
+            notify(`Opened "${loaded.title}".`);
+          }
+        }}
+        onDeleteTemplate={(id) => {
+          void handleDeleteCustomTemplate(id);
+        }}
+        onClearCache={() => {
+          void handleClearCache();
+        }}
+      />
+
+      {/* Blank Project Unsaved-Work Guard Modal */}
+      {blankGuardOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Save before starting a new blank project"
+          className="fixed inset-0 z-[90] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+        >
+          <div className="sf-panel w-full max-w-sm rounded-2xl border border-neutral-200 dark:border-white/15 bg-white dark:bg-[#171b25] p-5 shadow-2xl space-y-3 text-neutral-900 dark:text-[#f2f0ec]">
+            <h3 className="text-base font-bold" style={{ fontFamily: 'var(--font-display)' }}>
+              Save current project first?
+            </h3>
+            <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
+              Before starting a new blank book file, save &ldquo;{book.title || 'Untitled Storybook'}&rdquo; to your device folder or discard it.
+            </p>
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setBlankGuardOpen(false);
+                  void flushBookSave(true).then(() => {
+                    setDeviceFileDialog({
+                      mode: 'create-blank',
+                      blankSeed: createBlankBook('Untitled Storybook', 'portrait'),
+                    });
+                  });
+                }}
+                className="w-full rounded-lg bg-[#d9a45b] sf-accent-bg px-3.5 py-2.5 text-left text-xs font-semibold text-[#111318] hover:opacity-90"
+              >
+                Save to device folder &amp; create new
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBlankGuardOpen(false);
+                  setDeviceFileDialog({
+                    mode: 'create-blank',
+                    blankSeed: createBlankBook('Untitled Storybook', 'portrait'),
+                  });
+                }}
+                className="w-full rounded-lg border border-red-300 dark:border-red-500/40 px-3.5 py-2.5 text-left text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10"
+              >
+                Discard current work &amp; create new
+              </button>
+              <button
+                type="button"
+                onClick={() => setBlankGuardOpen(false)}
+                className="w-full rounded-lg px-3.5 py-2 text-center text-xs text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* First-install App Guide vs Update What's New Carousel */}
+      <StartupModals
+        mode={startupModalMode}
+        iconPresetId={prefs.iconPresetId}
+        onDone={() => {
+          if (startupModalMode === 'onboarding') {
+            markOnboardingCompleted();
+          } else if (startupModalMode === 'whats-new') {
+            markWhatsNewSeen();
+          }
+          setStartupModalMode('none');
+        }}
       />
 
       {/* Native Print / Save as PDF Container (deferred & per-page memoized) */}

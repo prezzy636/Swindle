@@ -5,9 +5,11 @@ import {
   ArrowUp,
   ArrowUpToLine,
   BookMarked,
+  Box,
   Copy,
   Download,
   Eraser,
+  EyeOff,
   Grid3X3,
   Heading1,
   LayoutGrid,
@@ -23,6 +25,7 @@ import {
   Pipette,
   Plus,
   Redo2,
+  RotateCcw,
   RotateCw,
   Search,
   SlidersHorizontal,
@@ -33,6 +36,9 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
+import { eraseLayerAtCircle, isPointNearDrawingStroke } from '../core/eraser';
+import { get3DFaceIds, type MeshEditMode } from '../core/shapes3d';
+import { Gizmo3D } from './Gizmo3D';
 import { sampleRenderedPageColorAt } from '../core/export';
 import {
   buildDrawingLayerBounds,
@@ -228,6 +234,11 @@ interface CanvasStageProps {
     match: StoryMentionMatch,
     entry: StoryBibleEntry,
   ) => void;
+  onQuickAddBibleEntry?: (
+    layerId: string,
+    match: StoryMentionMatch,
+    name: string,
+  ) => void;
   onPickEyedropperColor?: (hex: string) => void;
   onCancelEyedropper?: () => void;
   onTextOverflow: (layerId: string, text: string, visibleFraction: number) => void;
@@ -241,6 +252,19 @@ interface CanvasStageProps {
     path: string;
     nodes: DrawingNode[];
   }) => void;
+  onReplaceDrawingFragments?: (
+    layerId: string,
+    fragments: Array<{
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      path: string;
+      nodes: DrawingNode[];
+    }>,
+  ) => void;
+  showGizmo?: boolean;
+  onToggleGizmo?: () => void;
   onSnapSelectedToPage: () => void;
 }
 
@@ -310,24 +334,25 @@ function buildOverlayRotateTransform(layer: Layer, rotateOverride?: number): str
   return rotate ? `rotate(${rotate}deg)` : '';
 }
 
-function findDrawingHitAt(page: BookPage, xPct: number, yPct: number): Layer | null {
+function findDrawingHitAt(page: BookPage, xPct: number, yPct: number, tolerancePct = 3.2): Layer | null {
   for (let i = page.layers.length - 1; i >= 0; i--) {
     const l = page.layers[i];
     if (l.visible === false || l.locked || l.type !== 'drawing') continue;
-    const nodes = getLayerAbsNodes(l);
-    if (nodes.some((n) => Math.hypot(n.x - xPct, n.y - yPct) <= 4.5)) {
-      return l;
-    }
-    if (
-      xPct >= l.x - 2.5 &&
-      xPct <= l.x + l.w + 2.5 &&
-      yPct >= l.y - 2.5 &&
-      yPct <= l.y + l.h + 2.5
-    ) {
+    if (isPointNearDrawingStroke(l, xPct, yPct, tolerancePct)) {
       return l;
     }
   }
   return null;
+}
+
+function is3DLayer(layer: Layer | null | undefined): boolean {
+  if (!layer) return false;
+  return (
+    layer.type === '3d' ||
+    layer.shape === 'cube' ||
+    layer.shape === 'sphere' ||
+    layer.shape === 'cylinder'
+  );
 }
 
 export function CanvasStage({
@@ -375,12 +400,16 @@ export function CanvasStage({
   onRestoreSafeBounds,
   onInsertTextAt,
   onInsertStoryMention,
+  onQuickAddBibleEntry,
   onPickEyedropperColor,
   onCancelEyedropper,
   onTextOverflow,
   onBeginInteraction,
   onUpdateLayer,
   onCommitDrawing,
+  onReplaceDrawingFragments,
+  showGizmo = true,
+  onToggleGizmo,
   onSnapSelectedToPage,
 }: CanvasStageProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -437,6 +466,9 @@ export function CanvasStage({
   const onSelectLayerRef = useRef(onSelectLayer);
   const onEditingTextIdChangeRef = useRef(onEditingTextIdChange);
   const pendingEditTapTimerRef = useRef<number | null>(null);
+  const pendingDeselectTimerRef = useRef<number | null>(null);
+  const lastErasePtRef = useRef<[number, number] | null>(null);
+  const facePressTimerRef = useRef<number | null>(null);
   const tapTrackerRef = useRef<{ id: string; count: number; lastTime: number } | null>(null);
   const layerPointerDownRef = useRef<{
     id: string;
@@ -445,6 +477,7 @@ export function CanvasStage({
     pointerType: string;
     moved: boolean;
     wasPanPassThrough: boolean;
+    wasAlreadySelected: boolean;
   } | null>(null);
   const panDragRef = useRef<{
     startX: number;
@@ -460,6 +493,9 @@ export function CanvasStage({
   const [pinchActiveLabel, setPinchActiveLabel] = useState<string | null>(null);
   const [zoomMode, setZoomMode] = useState(false);
   const [layerMenuId, setLayerMenuId] = useState<string | null>(null);
+  const [meshEditLayerId, setMeshEditLayerId] = useState<string | null>(null);
+  const [meshEditMode, setMeshEditMode] = useState<MeshEditMode>('face');
+  const [meshFaceColor, setMeshFaceColor] = useState('#FFFC00');
   const [nodeMenu, setNodeMenu] = useState<{
     layerId: string;
     nodeIndex: number;
@@ -523,11 +559,15 @@ export function CanvasStage({
     setLayerMenuId(null);
     setNodeMenu(null);
     setEmptyCanvasMenu(null);
+    setMeshEditLayerId(null);
   }, [pageIndex]);
 
   useEffect(() => {
     setNodeMenu(null);
-  }, [selectedId]);
+    if (meshEditLayerId && selectedId !== meshEditLayerId) {
+      setMeshEditLayerId(null);
+    }
+  }, [selectedId, meshEditLayerId]);
 
   useEffect(() => {
     return () => {
@@ -538,6 +578,14 @@ export function CanvasStage({
       if (pendingEditTapTimerRef.current !== null) {
         window.clearTimeout(pendingEditTapTimerRef.current);
         pendingEditTapTimerRef.current = null;
+      }
+      if (pendingDeselectTimerRef.current !== null) {
+        window.clearTimeout(pendingDeselectTimerRef.current);
+        pendingDeselectTimerRef.current = null;
+      }
+      if (facePressTimerRef.current !== null) {
+        window.clearTimeout(facePressTimerRef.current);
+        facePressTimerRef.current = null;
       }
       cancelEmptyLongPress();
       cancelNodeLongPress();
@@ -666,6 +714,10 @@ export function CanvasStage({
         if (pendingEditTapTimerRef.current !== null) {
           window.clearTimeout(pendingEditTapTimerRef.current);
           pendingEditTapTimerRef.current = null;
+        }
+        if (pendingDeselectTimerRef.current !== null) {
+          window.clearTimeout(pendingDeselectTimerRef.current);
+          pendingDeselectTimerRef.current = null;
         }
         pendingPatchRef.current = null;
         setInteraction(null);
@@ -947,9 +999,9 @@ export function CanvasStage({
           origFontSize: interaction.origFontSize,
           lockAspect:
             isCornerHandle(interaction.handle) && !e.shiftKey
-              ? interaction.layerType === 'image' || interaction.layerType === 'text'
+              ? interaction.layerType === 'image'
               : false,
-          minSize: 3,
+          minSize: interaction.layerType === 'text' && (interaction.handle === 'n' || interaction.handle === 's') ? 2 : 3,
         });
         if (el) {
           el.style.left = `${next.x}%`;
@@ -1164,10 +1216,19 @@ export function CanvasStage({
       if (!pt) return;
       if (brush.eraser) {
         erasedInDragRef.current = new Set();
-        const hit = findDrawingHitAt(page, pt[0], pt[1]);
-        if (hit && onDeleteLayer) {
-          erasedInDragRef.current.add(hit.id);
-          onDeleteLayer(hit.id);
+        lastErasePtRef.current = pt;
+        const radiusPct = Math.max(2.6, brush.width * 0.52);
+        const hit = findDrawingHitAt(page, pt[0], pt[1], radiusPct + 1.2);
+        if (hit) {
+          if (onReplaceDrawingFragments) {
+            const res = eraseLayerAtCircle(hit, pt[0], pt[1], radiusPct);
+            if (res.changed) {
+              onReplaceDrawingFragments(hit.id, res.fragments);
+            }
+          } else if (onDeleteLayer) {
+            erasedInDragRef.current.add(hit.id);
+            onDeleteLayer(hit.id);
+          }
         }
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -1230,10 +1291,23 @@ export function CanvasStage({
     if (brush.eraser && e.buttons > 0) {
       const pt = toCanvasPercent(e.clientX, e.clientY);
       if (pt) {
-        const hit = findDrawingHitAt(page, pt[0], pt[1]);
-        if (hit && !erasedInDragRef.current.has(hit.id) && onDeleteLayer) {
-          erasedInDragRef.current.add(hit.id);
-          onDeleteLayer(hit.id);
+        const last = lastErasePtRef.current;
+        if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 1.1) {
+          return;
+        }
+        lastErasePtRef.current = pt;
+        const radiusPct = Math.max(2.6, brush.width * 0.52);
+        const hit = findDrawingHitAt(page, pt[0], pt[1], radiusPct + 1.2);
+        if (hit) {
+          if (onReplaceDrawingFragments) {
+            const res = eraseLayerAtCircle(hit, pt[0], pt[1], radiusPct);
+            if (res.changed) {
+              onReplaceDrawingFragments(hit.id, res.fragments);
+            }
+          } else if (!erasedInDragRef.current.has(hit.id) && onDeleteLayer) {
+            erasedInDragRef.current.add(hit.id);
+            onDeleteLayer(hit.id);
+          }
         }
       }
       return;
@@ -1250,6 +1324,7 @@ export function CanvasStage({
     if (!drawMode) return;
     if (brush.eraser) {
       erasedInDragRef.current = new Set();
+      lastErasePtRef.current = null;
       return;
     }
     if (drawPoints.length === 0) return;
@@ -1296,6 +1371,7 @@ export function CanvasStage({
       pointerType: e.pointerType,
     });
 
+    const wasAlreadySelected = selectedId === layer.id;
     layerPointerDownRef.current = {
       id: layer.id,
       x: e.clientX,
@@ -1303,6 +1379,7 @@ export function CanvasStage({
       pointerType: e.pointerType,
       moved: false,
       wasPanPassThrough: panInstead,
+      wasAlreadySelected,
     };
 
     if (panInstead) return;
@@ -1312,7 +1389,10 @@ export function CanvasStage({
     setNodeMenu(null);
     setEmptyCanvasMenu(null);
 
-    const wasAlreadySelected = selectedId === layer.id;
+    if (pendingDeselectTimerRef.current !== null) {
+      window.clearTimeout(pendingDeselectTimerRef.current);
+      pendingDeselectTimerRef.current = null;
+    }
     preTouchSelectedIdRef.current = selectedId;
     if (!wasAlreadySelected) {
       lastSelectionAtRef.current = Date.now();
@@ -1345,6 +1425,19 @@ export function CanvasStage({
         }
         onEditingTextIdChange(layer.id);
       }, 520);
+    } else if (is3DLayer(layer)) {
+      longPressTimerRef.current = window.setTimeout(() => {
+        if (multiTouchActiveRef.current || pinchRef.current || zoomModeRef.current) return;
+        longPressTimerRef.current = null;
+        pendingPatchRef.current = null;
+        setInteraction(null);
+        try {
+          navigator.vibrate?.(18);
+        } catch {
+          // ignore
+        }
+        setMeshEditLayerId(layer.id);
+      }, 480);
     }
 
     activePointerIdRef.current = e.pointerId;
@@ -1401,24 +1494,45 @@ export function CanvasStage({
     tapTrackerRef.current = { id: layer.id, count: nextCount, lastTime: now };
 
     if (nextCount >= 3) {
+      if (pendingDeselectTimerRef.current !== null) {
+        window.clearTimeout(pendingDeselectTimerRef.current);
+        pendingDeselectTimerRef.current = null;
+      }
       openLayerMenu(layer.id);
       return;
     }
 
-    if (selectedId !== layer.id) {
-      onSelectLayer(layer.id);
-      lastSelectionAtRef.current = now;
+    if (nextCount === 2) {
+      if (pendingDeselectTimerRef.current !== null) {
+        window.clearTimeout(pendingDeselectTimerRef.current);
+        pendingDeselectTimerRef.current = null;
+      }
+      if (layer.type === 'text' && !layer.locked) {
+        if (pendingEditTapTimerRef.current !== null) {
+          window.clearTimeout(pendingEditTapTimerRef.current);
+        }
+        pendingEditTapTimerRef.current = window.setTimeout(() => {
+          pendingEditTapTimerRef.current = null;
+          if (multiTouchActiveRef.current || pinchRef.current || zoomModeRef.current) return;
+          onEditingTextIdChangeRef.current(layer.id);
+        }, 220);
+      }
+      return;
     }
 
-    if (nextCount === 2 && layer.type === 'text' && !layer.locked) {
-      if (pendingEditTapTimerRef.current !== null) {
-        window.clearTimeout(pendingEditTapTimerRef.current);
+    if (!down.wasAlreadySelected) {
+      onSelectLayer(layer.id);
+      lastSelectionAtRef.current = now;
+    } else if (!down.moved) {
+      // Single tap on an already-selected item deselects it (cancelled if user double/triple taps)
+      if (pendingDeselectTimerRef.current !== null) {
+        window.clearTimeout(pendingDeselectTimerRef.current);
       }
-      pendingEditTapTimerRef.current = window.setTimeout(() => {
-        pendingEditTapTimerRef.current = null;
+      pendingDeselectTimerRef.current = window.setTimeout(() => {
+        pendingDeselectTimerRef.current = null;
         if (multiTouchActiveRef.current || pinchRef.current || zoomModeRef.current) return;
-        onEditingTextIdChangeRef.current(layer.id);
-      }, 220);
+        onSelectLayerRef.current(null);
+      }, 240);
     }
   };
 
@@ -1897,7 +2011,7 @@ export function CanvasStage({
           </div>
           {mentionEntries.length === 0 ? (
             <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-              No {mentionCatMeta?.label.toLowerCase()} match yet — add entries in the Bible tab.
+              No {mentionCatMeta?.label.toLowerCase()} match yet.
             </p>
           ) : (
             <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
@@ -1920,6 +2034,22 @@ export function CanvasStage({
                   )}
                 </button>
               ))}
+            </div>
+          )}
+          {onQuickAddBibleEntry && (
+            <div className="flex items-center pt-0.5">
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  const candidateName = (mentionMatch.query || '').trim() || `New ${mentionCatMeta?.singular || 'entry'}`;
+                  onQuickAddBibleEntry(editingLayer.id, mentionMatch, candidateName);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-[#d9a45b]/70 bg-[#d9a45b]/15 px-2.5 py-1 text-[11px] font-semibold text-[#8c5d1c] dark:text-[#FFFC00] hover:bg-[#d9a45b]/25 transition-colors"
+              >
+                <Plus className="h-3 w-3" />
+                Add &ldquo;{mentionMatch.query.trim() || `New ${mentionCatMeta?.singular || 'entry'}`}&rdquo; to {mentionCatMeta?.singular || 'Bible'}
+              </button>
             </div>
           )}
         </div>
@@ -2365,7 +2495,12 @@ export function CanvasStage({
                     height: `${layer.h}%`,
                     ...buildLayerVisualStyle(layer, textScale),
                     touchAction: allowDirectTouchDrag ? 'none' : 'pan-x pan-y',
-                    pointerEvents: zoomMode || eyedropperTarget || drawMode ? 'none' : 'auto',
+                    pointerEvents:
+                      zoomMode || eyedropperTarget || drawMode
+                        ? 'none'
+                        : layer.type === 'drawing' && !isSelected
+                          ? 'none'
+                          : 'auto',
                     willChange: isInteracting ? 'left, top, width, height, transform' : undefined,
                     zIndex: isEditing ? 35 : undefined,
                   }}
@@ -2929,6 +3064,232 @@ export function CanvasStage({
           </div>
         </div>
       )}
+      {/* Fixed-size top-right Blender-style XYZ Gizmo (never zooms with canvas) */}
+      {(() => {
+        const active3D = is3DLayer(activeSelectedLayer)
+          ? activeSelectedLayer
+          : page.layers.find((l) => l.visible !== false && is3DLayer(l)) || null;
+        if (!active3D || !onToggleGizmo || editingLayer) return null;
+        return (
+          <div className="pointer-events-auto absolute right-2 top-11 z-30">
+            <Gizmo3D
+              rotX={active3D.rotX ?? 20}
+              rotY={active3D.rotY ?? -30}
+              rotZ={active3D.rotZ ?? 0}
+              enabled={showGizmo}
+              onRotate={(next) => {
+                onUpdateLayer(active3D.id, next, false);
+              }}
+              onToggleEnabled={onToggleGizmo}
+            />
+          </div>
+        );
+      })()}
+
+      {/* Compact Floating 3D Edit Panel (opened by long-pressing any 3D shape) */}
+      {(() => {
+        const edit3D = meshEditLayerId
+          ? page.layers.find((l) => l.id === meshEditLayerId && is3DLayer(l)) || null
+          : null;
+        if (!edit3D) return null;
+        const faces = get3DFaceIds(edit3D.shape);
+        const selectedFaces = edit3D.selectedFaces || [];
+        const hiddenFaces = edit3D.hiddenFaces || [];
+        const toggleFaceSelect = (faceId: string, multi: boolean) => {
+          const next = multi
+            ? selectedFaces.includes(faceId)
+              ? selectedFaces.filter((f) => f !== faceId)
+              : [...selectedFaces, faceId]
+            : selectedFaces.includes(faceId) && selectedFaces.length === 1
+              ? []
+              : [faceId];
+          onUpdateLayer(edit3D.id, { selectedFaces: next }, false);
+        };
+        const recolorSelected = (color: string) => {
+          setMeshFaceColor(color);
+          const targets = selectedFaces.length > 0 ? selectedFaces : faces.map((f) => f.id);
+          const nextColors = { ...(edit3D.faceColors || {}) };
+          for (const fid of targets) nextColors[fid] = color;
+          onUpdateLayer(edit3D.id, { faceColors: nextColors }, true);
+        };
+        const hideSelected = () => {
+          if (selectedFaces.length === 0) return;
+          const nextHidden = Array.from(new Set([...hiddenFaces, ...selectedFaces]));
+          onUpdateLayer(edit3D.id, { hiddenFaces: nextHidden, selectedFaces: [] }, true);
+        };
+        return (
+          <div
+            data-mesh-edit-panel=""
+            onPointerDown={(e) => e.stopPropagation()}
+            className="sf-panel absolute right-3 bottom-28 z-50 w-[240px] max-w-[90vw] rounded-2xl border border-neutral-200 dark:border-white/15 bg-white/95 dark:bg-[#151822]/95 p-3 shadow-2xl backdrop-blur-md space-y-2.5 text-xs"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-neutral-900 dark:text-neutral-100">
+                <Box className="h-3.5 w-3.5 text-[#d9a45b]" />
+                <span>3D Edit · {edit3D.name}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close 3D edit panel"
+                onClick={() => setMeshEditLayerId(null)}
+                className="flex h-6 w-6 items-center justify-center rounded hover:bg-neutral-200/70 dark:hover:bg-white/10"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-neutral-100 dark:bg-white/[0.06] p-0.5">
+              {(['face', 'edge', 'vertex'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => {
+                    setMeshEditMode(m);
+                    if (m === 'vertex' && !edit3D.showVertices) {
+                      onUpdateLayer(edit3D.id, { showVertices: true }, true);
+                    }
+                  }}
+                  className={`rounded-md py-1 text-[10px] font-semibold capitalize transition-colors ${
+                    meshEditMode === m
+                      ? 'bg-white dark:bg-[#232836] text-[#9a6b2b] dark:text-[#FFFC00] shadow-sm'
+                      : 'text-neutral-600 dark:text-neutral-400'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+
+            <div className="max-h-[108px] overflow-y-auto grid grid-cols-3 gap-1">
+              {faces.map((f) => {
+                const isSel = selectedFaces.includes(f.id);
+                const isHid = hiddenFaces.includes(f.id);
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={(ev) => toggleFaceSelect(f.id, ev.shiftKey)}
+                    onPointerDown={() => {
+                      if (facePressTimerRef.current !== null) {
+                        window.clearTimeout(facePressTimerRef.current);
+                      }
+                      facePressTimerRef.current = window.setTimeout(() => {
+                        facePressTimerRef.current = null;
+                        toggleFaceSelect(f.id, true);
+                      }, 400);
+                    }}
+                    onPointerUp={() => {
+                      if (facePressTimerRef.current !== null) {
+                        window.clearTimeout(facePressTimerRef.current);
+                        facePressTimerRef.current = null;
+                      }
+                    }}
+                    className={`truncate rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                      isSel
+                        ? 'border-[#d9a45b] bg-[#d9a45b]/25 text-[#9a6b2b] dark:text-[#FFFC00]'
+                        : isHid
+                          ? 'border-dashed border-neutral-300 dark:border-white/15 opacity-45 line-through'
+                          : 'border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-300'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-neutral-200/80 dark:border-white/10">
+              <label className="flex items-center gap-1.5 text-[10px] font-medium text-neutral-600 dark:text-neutral-300">
+                <input
+                  type="color"
+                  value={meshFaceColor}
+                  onChange={(e) => recolorSelected(e.target.value)}
+                  className="h-6 w-7 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
+                />
+                <span>Color face</span>
+              </label>
+              <button
+                type="button"
+                onClick={hideSelected}
+                disabled={selectedFaces.length === 0}
+                className="inline-flex items-center gap-1 rounded border border-neutral-200 dark:border-white/15 px-2 py-1 text-[10px] font-medium disabled:opacity-40 hover:border-red-400 hover:text-red-500"
+              >
+                <EyeOff className="h-3 w-3" />
+                Hide
+              </button>
+            </div>
+
+            <div className="space-y-1.5 pt-1 border-t border-neutral-200/80 dark:border-white/10">
+              <PrecisionHoldSlider
+                compact
+                label="Rot X"
+                ariaLabel="3D rotation X"
+                min={-89}
+                max={89}
+                unit="°"
+                value={edit3D.rotX ?? 20}
+                onChange={(val) => onUpdateLayer(edit3D.id, { rotX: val }, false)}
+              />
+              <PrecisionHoldSlider
+                compact
+                label="Rot Y"
+                ariaLabel="3D rotation Y"
+                min={-180}
+                max={180}
+                unit="°"
+                value={edit3D.rotY ?? -30}
+                onChange={(val) => onUpdateLayer(edit3D.id, { rotY: val }, false)}
+              />
+              <PrecisionHoldSlider
+                compact
+                label="Rot Z"
+                ariaLabel="3D rotation Z"
+                min={-180}
+                max={180}
+                unit="°"
+                value={edit3D.rotZ ?? 0}
+                onChange={(val) => onUpdateLayer(edit3D.id, { rotZ: val }, false)}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => onUpdateLayer(edit3D.id, { showVertices: !edit3D.showVertices }, true)}
+                className={`rounded border px-2 py-1 text-[10px] font-medium ${
+                  edit3D.showVertices
+                    ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#FFFC00]'
+                    : 'border-neutral-200 dark:border-white/15 text-neutral-600 dark:text-neutral-300'
+                }`}
+              >
+                Vertices {edit3D.showVertices ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateLayer(
+                    edit3D.id,
+                    {
+                      rotX: 20,
+                      rotY: -30,
+                      rotZ: 0,
+                      faceColors: {},
+                      hiddenFaces: [],
+                      selectedFaces: [],
+                      showVertices: false,
+                    },
+                    true,
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded border border-neutral-200 dark:border-white/15 px-2 py-1 text-[10px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Reset
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </section>
   );
 }

@@ -72,7 +72,7 @@ export function TemplatesView({
         <div className="flex flex-col gap-6 md:flex-row md:items-end md:justify-between">
           <div className="space-y-2 max-w-2xl">
             <p className="text-xs font-medium text-[#9a6b2b] dark:text-[#d9a45b]">
-              22 starting styles · Editable in full
+              {TEMPLATE_SPECS.length} starting styles · Features The Ember Cat 2.5D
             </p>
             <h1
               className="text-3xl sm:text-4xl font-semibold tracking-tight text-neutral-900 dark:text-[#f2f0ec]"
@@ -81,8 +81,8 @@ export function TemplatesView({
               Start a new storybook your way
             </h1>
             <p className="text-sm text-neutral-600 dark:text-neutral-400">
-              Open a blank archival canvas, pick an illustrated starting template, or save your
-              current book as a reusable template for future chapters.
+              Open a blank canvas, explore our featured 2.5D animated tale &ldquo;The Ember Cat&rdquo;,
+              or save your current book as a reusable template.
             </p>
           </div>
           <button
@@ -234,9 +234,9 @@ export function TemplatesView({
                       referrerPolicy="no-referrer"
                       className="absolute inset-0 h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
                     />
-                    <div className="absolute inset-0 bg-gradient-to-b from-black/70 via-black/20 to-black/35" />
+                    <div className="absolute inset-0 bg-gradient-to-b from-black/75 via-black/55 to-black/70" />
                     <span
-                      className="relative z-10 mt-2 text-lg font-semibold leading-snug text-[#fbf5ea]"
+                      className="relative z-10 mt-2 rounded-lg bg-black/25 px-2.5 py-1 text-lg font-semibold leading-snug text-[#fbf5ea] drop-shadow-[0_2px_8px_rgba(0,0,0,0.85)] backdrop-blur-[1px]"
                       style={{ fontFamily: spec.font }}
                     >
                       {spec.name}

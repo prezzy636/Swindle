@@ -397,22 +397,64 @@ export const LayerContent = memo(function LayerContent({
   if (layer.type === 'text') {
     const fontSize = Math.max(2, (layer.fontSize ?? 24) * scale);
     const letterSpacing = (layer.letterSpacing ?? 0) * scale;
+    const wordSpacing = (layer.wordSpacing ?? 0) * scale;
     const baseFill = layer.fill || '#1e2028';
     const baseBold = Boolean(layer.bold);
     const baseItalic = Boolean(layer.italic);
     const baseUnderline = Boolean(layer.underline);
     const baseFontFamily = layer.fontFamily || '"Fraunces", Georgia, serif';
+
+    const shadowColor = layer.textShadowColor || 'rgba(0,0,0,0.45)';
+    const textShadow =
+      layer.textShadowMode === 'glow'
+        ? `0 0 ${Math.max(4, 14 * scale)}px ${shadowColor}, 0 0 ${Math.max(2, 6 * scale)}px ${shadowColor}`
+        : layer.textShadowMode === 'hard'
+          ? `${Math.max(1, 3 * scale)}px ${Math.max(1, 3 * scale)}px 0 ${shadowColor}`
+          : layer.textShadowMode === 'soft' || layer.shadow
+            ? `0 ${Math.max(1, 2 * scale)}px ${Math.max(3, 12 * scale)}px ${shadowColor}`
+            : 'none';
+
+    const badge = layer.textBadgeStyle || 'none';
+    const hasBadge = badge !== 'none';
+    const badgeBg = layer.textBg || (hasBadge ? 'rgba(255,252,0,0.92)' : 'transparent');
+    const borderW = layer.textBorderWidth ? layer.textBorderWidth * Math.max(0.35, scale) : 0;
+    const borderStyle =
+      layer.textBorder && layer.textBorder !== 'none' && borderW > 0
+        ? `${borderW}px solid ${layer.textBorder}`
+        : undefined;
+    const strokeW = layer.textStrokeWidth ? layer.textStrokeWidth * Math.max(0.25, scale) : 0;
+
+    const badgeClass =
+      badge === 'pill'
+        ? 'rounded-full flex items-center justify-center px-[0.65em] py-[0.22em]'
+        : badge === 'ribbon'
+          ? 'rounded-sm flex items-center justify-center px-[0.75em] py-[0.24em]'
+          : badge === 'callout'
+            ? 'rounded-xl flex items-center justify-center px-[0.6em] py-[0.3em]'
+            : badge === 'banner'
+              ? 'flex items-center justify-center px-[0.8em] py-[0.25em] border-y-2'
+              : '';
+
     const textStyle: React.CSSProperties = {
       color: baseFill,
       fontFamily: baseFontFamily,
       fontSize: `${fontSize}px`,
-      lineHeight: layer.lineHeight ?? 1.35,
+      lineHeight: layer.lineHeight ?? 1.25,
       letterSpacing: `${letterSpacing}px`,
+      wordSpacing: wordSpacing ? `${wordSpacing}px` : undefined,
       fontWeight: baseBold ? 700 : 400,
       fontStyle: baseItalic ? 'italic' : 'normal',
       textDecoration: baseUnderline ? 'underline' : undefined,
       textAlign: layer.align || 'left',
-      textShadow: layer.shadow ? '0 2px 12px rgba(0, 0, 0, 0.45)' : 'none',
+      textShadow,
+      backgroundColor: layer.textBg || (hasBadge ? badgeBg : undefined),
+      border: borderStyle,
+      borderRadius: badge === 'pill' ? 9999 : badge === 'callout' ? Math.max(4, 14 * scale) : layer.radius ? `${layer.radius}%` : undefined,
+      WebkitTextStroke:
+        layer.textStroke && layer.textStroke !== 'none' && strokeW > 0
+          ? `${strokeW}px ${layer.textStroke}`
+          : undefined,
+      paintOrder: strokeW > 0 ? 'stroke fill' : undefined,
     };
 
     if (interactive && isEditingText && onTextChange) {
@@ -446,7 +488,7 @@ export const LayerContent = memo(function LayerContent({
       <div
         data-layer-text=""
         style={textStyle}
-        className="h-full w-full overflow-hidden whitespace-pre-wrap break-words select-none"
+        className={`h-full w-full overflow-hidden whitespace-pre-wrap break-words select-none ${badgeClass}`}
       >
         {segments
           ? segments.map((seg) => (
@@ -526,13 +568,28 @@ export const LayerContent = memo(function LayerContent({
   }
 
   if (layer.type === 'drawing') {
+    const strokeMarkup = buildDrawingInnerSvg(layer, scale);
+    const hitStrokeWidth = Math.max(18, (layer.strokeWidth ?? 4) * 2.6) * Math.max(0.25, scale);
     return (
       <svg
         viewBox="0 0 100 100"
         preserveAspectRatio="none"
         className="block h-full w-full pointer-events-none overflow-visible"
-        dangerouslySetInnerHTML={{ __html: buildDrawingInnerSvg(layer) }}
-      />
+      >
+        <g dangerouslySetInnerHTML={{ __html: strokeMarkup }} />
+        {scale >= 0.25 && layer.path && (
+          <path
+            d={layer.path}
+            fill="none"
+            stroke="transparent"
+            strokeWidth={hitStrokeWidth}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            vectorEffect="non-scaling-stroke"
+            style={{ pointerEvents: 'stroke' }}
+          />
+        )}
+      </svg>
     );
   }
 

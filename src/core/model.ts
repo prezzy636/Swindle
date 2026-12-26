@@ -5,6 +5,7 @@ export type LayerKind = 'text' | 'image' | 'shape' | 'drawing' | 'panel' | '3d';
 export type ShapeKind =
   | 'rect'
   | 'ellipse'
+  | 'semicircle'
   | 'triangle'
   | 'star'
   | 'diamond'
@@ -13,6 +14,9 @@ export type ShapeKind =
   | 'cube'
   | 'sphere'
   | 'cylinder';
+
+export type TextBadgeStyle = 'none' | 'pill' | 'ribbon' | 'callout' | 'banner';
+export type TextShadowMode = 'none' | 'soft' | 'hard' | 'glow';
 
 export type BrushStyle =
   | 'ink'
@@ -78,11 +82,21 @@ export interface Layer {
   fontSize?: number;
   lineHeight?: number;
   letterSpacing?: number;
+  wordSpacing?: number;
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
   align?: 'left' | 'center' | 'right';
   textSpans?: TextSpan[];
+  textStroke?: string;
+  textStrokeWidth?: number;
+  textBorder?: string;
+  textBorderWidth?: number;
+  textBadgeStyle?: TextBadgeStyle;
+  textBg?: string;
+  textShadowMode?: TextShadowMode;
+  textShadowColor?: string;
+  linkedChainId?: string;
   // Image properties
   src?: string;
   fit?: 'cover' | 'contain' | 'fill';
@@ -96,6 +110,14 @@ export interface Layer {
   path?: string;
   nodes?: DrawingNode[];
   brushStyle?: BrushStyle;
+  // 3D shape mesh properties
+  rotX?: number;
+  rotY?: number;
+  rotZ?: number;
+  faceColors?: Record<string, string>;
+  hiddenFaces?: string[];
+  selectedFaces?: string[];
+  showVertices?: boolean;
   [property: string]: unknown;
 }
 
@@ -146,6 +168,8 @@ export interface BookDocument {
   storyBible?: StoryBible;
   linkedFileName?: string;
   linkedFolderLabel?: string;
+  linkedDirectory?: 'documents' | 'external' | 'data';
+  updatedAt?: number;
   [property: string]: unknown;
 }
 
