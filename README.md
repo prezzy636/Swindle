@@ -134,10 +134,3 @@ When offline, SwindleForge skips automatic checks quietly and never blocks readi
 
 ---
 
-## Zero-Social-Media Community Growth Tips for Book Writers
-
-You don't need noisy feeds or constant posting to find real readers for your illustrated books:
-- **Start a tiny email or RSS zine** — Export a clean chapter PDF or HTML page once a month and send it straight to 10–50 curious readers who opted in.
-- **Host local & library swaps** — Print a handful of stapled proof copies from SwindleForge's PDF exporter and leave them at indie bookshops, cafés, comic shops, or community libraries with a QR code to your `.epub`/web reader link.
-- **Write in public via a simple static shelf** — Publish finished books to a free GitHub Pages shelf so readers can bookmark one clean link without accounts or algorithms.
-- **Trade beta reads** — Swap draft `.sfz` or PDF copies with 2–3 fellow writers in focused critique circles; honest page-by-page feedback beats viral likes every time.
