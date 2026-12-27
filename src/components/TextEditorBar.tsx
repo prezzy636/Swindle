@@ -6,6 +6,8 @@ import {
   Bold,
   Check,
   Italic,
+  List,
+  ListOrdered,
   Minus,
   Palette,
   Plus,
@@ -14,12 +16,14 @@ import {
   Underline,
   Upload,
 } from 'lucide-react';
-import type { Layer, UploadedFont } from '../core/model';
+import type { Layer, TextListMode, UploadedFont } from '../core/model';
 import {
+  applyListModeToText,
   applyStyleToRange,
   clearStyleInRange,
   DEFAULT_TEXT_FONT,
   getRangeStyleSummary,
+  isDefaultPlaceholderText,
   stripSpanProp,
   TEXT_COLOR_SWATCHES,
 } from '../core/richText';
@@ -37,7 +41,7 @@ interface TextEditorBarProps {
   onDone: () => void;
 }
 
-type ToolPanel = 'none' | 'color' | 'font' | 'size' | 'style' | 'align';
+type ToolPanel = 'none' | 'color' | 'font' | 'size' | 'style' | 'align' | 'list';
 
 const LINE_HEIGHT_OPTIONS = [
   { value: 1.2, label: 'Tight' },
@@ -214,6 +218,24 @@ export function TextEditorBar({
             ) : (
               <AlignLeft className="h-3 w-3" />
             )}
+          </button>
+
+          <button
+            type="button"
+            data-text-tool-chip="list"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => togglePanel('list')}
+            className={chipBtnClass('list')}
+            aria-expanded={activePanel === 'list'}
+            aria-label="List options"
+            title="Bullet, numbered, or alphabetical list"
+          >
+            {layer.listMode === 'number' ? (
+              <ListOrdered className="h-3 w-3" />
+            ) : (
+              <List className="h-3 w-3" />
+            )}
+            <span className="hidden min-[380px]:inline">List</span>
           </button>
         </div>
 
@@ -446,6 +468,50 @@ export function TextEditorBar({
               <span>{label}</span>
             </button>
           ))}
+        </div>
+      )}
+
+      {activePanel === 'list' && (
+        <div
+          data-text-tool-panel="list"
+          className="mx-auto mt-1.5 flex max-w-3xl items-center gap-1.5 border-t border-neutral-200/70 dark:border-white/[0.08] pt-1.5"
+        >
+          {(
+            [
+              { mode: 'none', label: 'Off', sample: '¶' },
+              { mode: 'bullet', label: 'Bullets', sample: '•' },
+              { mode: 'number', label: '1. 2. 3.', sample: '1.' },
+              { mode: 'alpha', label: 'a. b. c.', sample: 'a.' },
+            ] as Array<{ mode: TextListMode; label: string; sample: string }>
+          ).map(({ mode, label, sample }) => {
+            const curMode = layer.listMode || 'none';
+            const active = curMode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                data-list-mode={mode}
+                aria-pressed={active}
+                aria-label={`Set list mode ${label}`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  const baseText =
+                    isDefaultPlaceholderText(layer.text) && mode !== 'none' ? '' : layer.text || '';
+                  const nextMode: TextListMode = active && mode !== 'none' ? 'none' : mode;
+                  const nextText = applyListModeToText(baseText, nextMode);
+                  onUpdate({ listMode: nextMode, text: nextText, isPlaceholder: false }, true);
+                }}
+                className={`inline-flex h-7 flex-1 items-center justify-center gap-1 rounded border text-[11px] font-medium transition-colors ${
+                  active
+                    ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#FFFC00]'
+                    : 'border-neutral-200 dark:border-white/12 text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]/60'
+                }`}
+              >
+                <span className="font-mono text-[11px] font-bold">{sample}</span>
+                <span className="whitespace-nowrap">{label}</span>
+              </button>
+            );
+          })}
         </div>
       )}
 

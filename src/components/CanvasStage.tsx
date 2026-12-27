@@ -9,8 +9,10 @@ import {
   Copy,
   Download,
   Eraser,
+  Eye,
   EyeOff,
   Grid3X3,
+  GripVertical,
   Heading1,
   LayoutGrid,
   LocateFixed,
@@ -27,6 +29,7 @@ import {
   Redo2,
   RotateCcw,
   RotateCw,
+  Scissors,
   Search,
   SlidersHorizontal,
   Smartphone,
@@ -36,8 +39,14 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { eraseLayerAtCircle, isPointNearDrawingStroke } from '../core/eraser';
-import { get3DFaceIds, type MeshEditMode } from '../core/shapes3d';
+import {
+  appendEraseCircleToLayer,
+  cutLayerWithKnife,
+  isPointNearDrawingStroke,
+} from '../core/eraser';
+import { computePushPullOffsets, get3DFaceIds, type MeshEditMode } from '../core/shapes3d';
+import { computeMinTextBoxCapacity } from '../core/richText';
+import { useDraggablePopup } from '../hooks/useDraggablePopup';
 import { Gizmo3D } from './Gizmo3D';
 import { sampleRenderedPageColorAt } from '../core/export';
 import {
@@ -101,8 +110,11 @@ interface StripThumbProps {
   width: number;
   height: number;
   scale: number;
+  isDragging?: boolean;
+  isDropTarget?: boolean;
   onSelect: (idx: number) => void;
   onOpenMenu: (idx: number) => void;
+  onHoldDragStart?: (e: React.PointerEvent<HTMLButtonElement>, idx: number) => void;
   lastTapRef: React.MutableRefObject<{ idx: number; time: number } | null>;
 }
 
@@ -113,14 +125,19 @@ const StripPageThumbnail = memo(function StripPageThumbnail({
   width,
   height,
   scale,
+  isDragging,
+  isDropTarget,
   onSelect,
   onOpenMenu,
+  onHoldDragStart,
   lastTapRef,
 }: StripThumbProps) {
   return (
     <button
       type="button"
-      title="Double-tap for page actions (Inspect / Save / Delete)"
+      data-strip-page-idx={idx}
+      title="Hold & drag to reorder · Double-tap for page actions"
+      onPointerDown={(e) => onHoldDragStart?.(e, idx)}
       onClick={() => {
         const now = Date.now();
         const prev = lastTapRef.current;
@@ -138,7 +155,9 @@ const StripPageThumbnail = memo(function StripPageThumbnail({
         onSelect(idx);
         onOpenMenu(idx);
       }}
-      className="group flex shrink-0 flex-col items-center gap-1 focus-visible:outline-none"
+      className={`group flex shrink-0 flex-col items-center gap-1 focus-visible:outline-none transition-transform select-none ${
+        isDragging ? 'scale-105 opacity-70 z-20 cursor-grabbing' : ''
+      } ${isDropTarget ? 'ring-2 ring-[#d9a45b] rounded-md px-0.5' : ''}`}
     >
       <div
         style={{
@@ -152,8 +171,10 @@ const StripPageThumbnail = memo(function StripPageThumbnail({
             : 'ring-1 ring-neutral-300 dark:ring-white/15 group-hover:ring-[#d9a45b]/60'
         }`}
       >
-        {page.layers.map((l) =>
-          l.visible === false ? null : (
+        {page.layers.map((l) => {
+          if (l.visible === false) return null;
+          const clip = l.type === 'image' || l.type === 'panel';
+          return (
             <div
               key={l.id}
               style={{
@@ -163,12 +184,12 @@ const StripPageThumbnail = memo(function StripPageThumbnail({
                 height: `${l.h}%`,
                 ...buildLayerVisualStyle(l, scale),
               }}
-              className="absolute overflow-hidden"
+              className={`absolute ${clip ? 'overflow-hidden' : 'overflow-visible'}`}
             >
               <LayerContent layer={l} scale={scale} />
             </div>
-          ),
-        )}
+          );
+        })}
       </div>
       <span
         className={`max-w-[74px] truncate text-[10px] font-medium tabular-nums ${
@@ -186,6 +207,7 @@ export interface BrushSettings {
   width: number;
   style: BrushStyle;
   eraser: boolean;
+  knife?: boolean;
 }
 
 interface CanvasStageProps {
@@ -273,6 +295,13 @@ interface CanvasStageProps {
       nodes: DrawingNode[];
     }>,
   ) => void;
+  onEraseDrawingMask?: (
+    layerId: string,
+    erasePaths: Array<{ d: string; width: number }>,
+  ) => void;
+  onMovePageToIndex?: (fromIdx: number, toIdx: number) => void;
+  show3DBoundingBox?: boolean;
+  onTripleTapLinkedText?: (layerId: string) => void;
   showGizmo?: boolean;
   onToggleGizmo?: () => void;
   onSnapSelectedToPage: () => void;
@@ -337,6 +366,14 @@ type InteractionState =
       flipX: boolean;
       flipY: boolean;
       rect: DOMRect;
+    }
+  | {
+      kind: 'orbit3d';
+      id: string;
+      startX: number;
+      startY: number;
+      origRotX: number;
+      origRotY: number;
     };
 
 function buildOverlayRotateTransform(layer: Layer, rotateOverride?: number): string {
@@ -418,6 +455,10 @@ export function CanvasStage({
   onUpdateLayer,
   onCommitDrawing,
   onReplaceDrawingFragments,
+  onEraseDrawingMask,
+  onMovePageToIndex,
+  show3DBoundingBox = false,
+  onTripleTapLinkedText,
   showGizmo = true,
   onToggleGizmo,
   onSnapSelectedToPage,
@@ -522,6 +563,13 @@ export function CanvasStage({
   const [thumbMenuIndex, setThumbMenuIndex] = useState<number | null>(null);
   const [stripJumpDraft, setStripJumpDraft] = useState('');
   const [canvasWheelTarget, setCanvasWheelTarget] = useState<'brush' | 'mesh-face' | null>(null);
+  const [eraserCursor, setEraserCursor] = useState<{ x: number; y: number } | null>(null);
+  const [stripDrag, setStripDrag] = useState<{ fromIdx: number; overIdx: number } | null>(null);
+  const stripHoldRef = useRef<{ timer: number; idx: number; startX: number; active: boolean } | null>(null);
+  const stripContainerRef = useRef<HTMLDivElement | null>(null);
+  const drawBarDrag = useDraggablePopup();
+  const meshPanelDrag = useDraggablePopup();
+  const layerMenuDrag = useDraggablePopup();
   const lastEditedIdRef = useRef<string | null>(null);
   const [quickAddForm, setQuickAddForm] = useState<{
     layerId: string;
@@ -747,15 +795,10 @@ export function CanvasStage({
         const startDist = getTouchDist(e.touches);
         if (startDist <= 0) return;
 
-        const wasJustSelectedByFinger1 = Date.now() - lastSelectionAtRef.current < 280;
-        if (wasJustSelectedByFinger1 && preTouchSelectedIdRef.current === null) {
-          activeSelectedLayerRef.current = null;
-          onSelectLayerRef.current(null);
-          onEditingTextIdChangeRef.current(null);
-        }
-
+        // Whenever ANY layer is already selected (even tiny objects or 3D shapes with hidden bounding box),
+        // pinching anywhere on screen scales ONLY that selected item while locking page zoom!
         const targetLayer =
-          zoomModeRef.current || wasJustSelectedByFinger1 || eyedropperRef.current
+          zoomModeRef.current || eyedropperRef.current
             ? null
             : activeSelectedLayerRef.current;
 
@@ -1125,6 +1168,18 @@ export function CanvasStage({
           pendingPatchRef.current = { id: interaction.id, patch: { rotate: deg } };
         }
         setHudText(`${deg}°`);
+      } else if (interaction.kind === 'orbit3d') {
+        const dx = e.clientX - interaction.startX;
+        const dy = e.clientY - interaction.startY;
+        const nextRotY = Math.round(((interaction.origRotY + dx * 0.65 + 180) % 360 + 360) % 360 - 180);
+        const nextRotX = Math.max(-89, Math.min(89, Math.round(interaction.origRotX - dy * 0.55)));
+        ensureHistoryRecorded();
+        pendingPatchRef.current = {
+          id: interaction.id,
+          patch: { rotX: nextRotX, rotY: nextRotY },
+        };
+        onUpdateLayerRef.current(interaction.id, { rotX: nextRotX, rotY: nextRotY }, false);
+        setHudText(`Orbit X ${nextRotX}° · Y ${nextRotY}°`);
       } else if (interaction.kind === 'node') {
         let absX = ((e.clientX - interaction.rect.left) / interaction.rect.width) * 100;
         let absY = ((e.clientY - interaction.rect.top) / interaction.rect.height) * 100;
@@ -1288,11 +1343,40 @@ export function CanvasStage({
       if (brush.eraser) {
         erasedInDragRef.current = new Set();
         lastErasePtRef.current = pt;
+        setEraserCursor({ x: pt[0], y: pt[1] });
+        const radiusPct = Math.max(2.6, brush.width * 0.52);
+        const hits = page.layers.filter(
+          (l) =>
+            l.visible !== false &&
+            !l.locked &&
+            l.type === 'drawing' &&
+            isPointNearDrawingStroke(l, pt[0], pt[1], radiusPct + 1.6),
+        );
+        for (const hit of hits) {
+          const nextMasks = appendEraseCircleToLayer(hit, pt[0], pt[1], radiusPct);
+          if (!nextMasks.hit) continue;
+          if (onEraseDrawingMask) {
+            onEraseDrawingMask(hit.id, nextMasks.erasePaths);
+          } else {
+            onUpdateLayer(hit.id, { erasePaths: nextMasks.erasePaths }, true);
+          }
+        }
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (brush.knife) {
+        erasedInDragRef.current = new Set();
+        lastErasePtRef.current = pt;
+        setEraserCursor({ x: pt[0], y: pt[1] });
         const radiusPct = Math.max(2.6, brush.width * 0.52);
         const hit = findDrawingHitAt(page, pt[0], pt[1], radiusPct + 1.2);
         if (hit) {
           if (onReplaceDrawingFragments) {
-            const res = eraseLayerAtCircle(hit, pt[0], pt[1], radiusPct);
+            const res = cutLayerWithKnife(hit, pt[0], pt[1], radiusPct);
             if (res.changed) {
               onReplaceDrawingFragments(hit.id, res.fragments);
             }
@@ -1359,25 +1443,47 @@ export function CanvasStage({
     }
 
     if (!drawMode) return;
-    if (brush.eraser && e.buttons > 0) {
+    if (brush.eraser || brush.knife) {
       const pt = toCanvasPercent(e.clientX, e.clientY);
       if (pt) {
-        const last = lastErasePtRef.current;
-        if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 1.1) {
-          return;
-        }
-        lastErasePtRef.current = pt;
-        const radiusPct = Math.max(2.6, brush.width * 0.52);
-        const hit = findDrawingHitAt(page, pt[0], pt[1], radiusPct + 1.2);
-        if (hit) {
-          if (onReplaceDrawingFragments) {
-            const res = eraseLayerAtCircle(hit, pt[0], pt[1], radiusPct);
-            if (res.changed) {
-              onReplaceDrawingFragments(hit.id, res.fragments);
+        setEraserCursor({ x: pt[0], y: pt[1] });
+        if (e.buttons > 0) {
+          const last = lastErasePtRef.current;
+          if (last && Math.hypot(pt[0] - last[0], pt[1] - last[1]) < 0.9) {
+            return;
+          }
+          lastErasePtRef.current = pt;
+          const radiusPct = Math.max(2.6, brush.width * 0.52);
+          if (brush.eraser) {
+            const hits = page.layers.filter(
+              (l) =>
+                l.visible !== false &&
+                !l.locked &&
+                l.type === 'drawing' &&
+                isPointNearDrawingStroke(l, pt[0], pt[1], radiusPct + 1.6),
+            );
+            for (const hit of hits) {
+              const nextMasks = appendEraseCircleToLayer(hit, pt[0], pt[1], radiusPct, last ?? undefined);
+              if (!nextMasks.hit) continue;
+              if (onEraseDrawingMask) {
+                onEraseDrawingMask(hit.id, nextMasks.erasePaths);
+              } else {
+                onUpdateLayer(hit.id, { erasePaths: nextMasks.erasePaths }, false);
+              }
             }
-          } else if (!erasedInDragRef.current.has(hit.id) && onDeleteLayer) {
-            erasedInDragRef.current.add(hit.id);
-            onDeleteLayer(hit.id);
+          } else {
+            const hit = findDrawingHitAt(page, pt[0], pt[1], radiusPct + 1.2);
+            if (hit) {
+              if (onReplaceDrawingFragments) {
+                const res = cutLayerWithKnife(hit, pt[0], pt[1], radiusPct);
+                if (res.changed) {
+                  onReplaceDrawingFragments(hit.id, res.fragments);
+                }
+              } else if (!erasedInDragRef.current.has(hit.id) && onDeleteLayer) {
+                erasedInDragRef.current.add(hit.id);
+                onDeleteLayer(hit.id);
+              }
+            }
           }
         }
       }
@@ -1393,7 +1499,7 @@ export function CanvasStage({
   const handleStagePointerUp = () => {
     cancelEmptyLongPress();
     if (!drawMode) return;
-    if (brush.eraser) {
+    if (brush.eraser || brush.knife) {
       erasedInDragRef.current = new Set();
       lastErasePtRef.current = null;
       return;
@@ -1568,6 +1674,10 @@ export function CanvasStage({
       if (pendingDeselectTimerRef.current !== null) {
         window.clearTimeout(pendingDeselectTimerRef.current);
         pendingDeselectTimerRef.current = null;
+      }
+      if (layer.type === 'text' && layer.linkedChainId && onTripleTapLinkedText) {
+        onTripleTapLinkedText(layer.id);
+        return;
       }
       openLayerMenu(layer.id);
       return;
@@ -2278,17 +2388,27 @@ export function CanvasStage({
         </div>
       )}
 
-      {/* Live Brush Floating Bar (7 Brush Styles + Eraser) */}
+      {/* Live Brush Floating Bar (7 Brush Styles + Unified Eraser + Separate Knife) */}
       {drawMode && (
-        <div className="absolute left-1/2 top-12 z-30 flex w-max max-w-[95vw] -translate-x-1/2 flex-col gap-1.5 rounded-xl border border-neutral-200 dark:border-white/12 bg-white/95 dark:bg-[#1a1d27]/95 px-3 py-2 shadow-xl backdrop-blur-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-neutral-800 dark:text-neutral-100 whitespace-nowrap">
+        <div
+          style={{
+            transform: `translate(calc(-50% + ${drawBarDrag.offset.x}px), ${drawBarDrag.offset.y}px)`,
+          }}
+          className="sf-panel absolute left-1/2 top-12 z-30 flex w-max max-w-[95vw] flex-col gap-1.5 rounded-xl border border-neutral-200 dark:border-white/12 bg-white/95 dark:bg-[#1a1d27]/95 px-3 py-2 shadow-xl backdrop-blur-sm"
+        >
+          <div
+            {...drawBarDrag.handleProps}
+            title="Drag bar to reposition"
+            className="flex flex-wrap items-center justify-between gap-2 cursor-move select-none"
+          >
+            <div className="flex items-center gap-1 text-xs font-semibold text-neutral-800 dark:text-neutral-100 whitespace-nowrap">
+              <GripVertical className="h-3.5 w-3.5 opacity-45" />
               <PenTool className="h-3.5 w-3.5 text-[#d9a45b]" />
-              <span>{brush.eraser ? 'Eraser' : 'Draw'}</span>
+              <span>{brush.knife ? 'Knife' : brush.eraser ? 'Eraser' : 'Draw'}</span>
             </div>
             <button
               type="button"
-              disabled={brush.eraser}
+              disabled={brush.eraser || Boolean(brush.knife)}
               onClick={() => setCanvasWheelTarget('brush')}
               aria-label="Brush color"
               title="Open spin color wheel for brush"
@@ -2301,23 +2421,42 @@ export function CanvasStage({
               label="Size"
               ariaLabel="Brush size"
               min={1}
-              max={18}
+              max={24}
               unit="px"
               value={brush.width}
               onChange={(val) => onBrushChange({ ...brush, width: val })}
             />
             <button
               type="button"
-              aria-pressed={brush.eraser}
-              onClick={() => onBrushChange({ ...brush, eraser: !brush.eraser })}
+              aria-pressed={brush.eraser && !brush.knife}
+              onClick={() =>
+                onBrushChange({ ...brush, eraser: !(brush.eraser && !brush.knife), knife: false })
+              }
+              title="Smooth circular eraser (keeps drawing as one layer)"
               className={`inline-flex h-7 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors ${
-                brush.eraser
+                brush.eraser && !brush.knife
                   ? 'border-[#d9a45b] bg-[#d9a45b] text-[#111318]'
                   : 'border-neutral-200 dark:border-white/15 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]'
               }`}
             >
               <Eraser className="h-3.5 w-3.5" />
               <span>Eraser</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={Boolean(brush.knife)}
+              onClick={() =>
+                onBrushChange({ ...brush, knife: !brush.knife, eraser: false })
+              }
+              title="Knife tool — cuts strokes into separate layers"
+              className={`inline-flex h-7 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors ${
+                brush.knife
+                  ? 'border-[#d9a45b] bg-[#d9a45b] text-[#111318]'
+                  : 'border-neutral-200 dark:border-white/15 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]'
+              }`}
+            >
+              <Scissors className="h-3.5 w-3.5" />
+              <span>Knife</span>
             </button>
             <button
               type="button"
@@ -2330,14 +2469,14 @@ export function CanvasStage({
           </div>
           <div className="flex flex-wrap items-center gap-1 border-t border-neutral-200/70 dark:border-white/[0.06] pt-1.5">
             {BRUSH_STYLE_OPTIONS.map((opt) => {
-              const active = !brush.eraser && brush.style === opt.id;
+              const active = !brush.eraser && !brush.knife && brush.style === opt.id;
               return (
                 <button
                   key={opt.id}
                   type="button"
                   title={opt.desc}
                   onClick={() =>
-                    onBrushChange({ ...brush, style: opt.id, eraser: false })
+                    onBrushChange({ ...brush, style: opt.id, eraser: false, knife: false })
                   }
                   className={`rounded border px-2 py-0.5 text-[10px] font-medium transition-colors ${
                     active
@@ -2404,12 +2543,22 @@ export function CanvasStage({
         <div
           role="menu"
           aria-label={`Actions for ${menuLayer.name}`}
-          className="sf-panel absolute left-1/2 top-14 z-50 w-max max-w-[94vw] -translate-x-1/2 rounded-xl border border-[#d9a45b]/60 bg-white/98 dark:bg-[#181c26]/98 shadow-2xl overflow-hidden"
+          style={{
+            transform: `translate(calc(-50% + ${layerMenuDrag.offset.x}px), ${layerMenuDrag.offset.y}px)`,
+          }}
+          className="sf-panel absolute left-1/2 top-14 z-50 w-max max-w-[94vw] rounded-xl border border-[#d9a45b]/60 bg-white/98 dark:bg-[#181c26]/98 shadow-2xl overflow-hidden"
         >
-          <div className="flex items-center justify-between gap-4 border-b border-neutral-200/80 dark:border-white/10 px-3 py-1.5">
-            <span className="max-w-[200px] truncate text-[11px] font-semibold text-neutral-700 dark:text-neutral-200">
-              {menuLayer.name}
-            </span>
+          <div
+            {...layerMenuDrag.handleProps}
+            title="Drag menu to reposition"
+            className="flex items-center justify-between gap-4 border-b border-neutral-200/80 dark:border-white/10 px-3 py-1.5 cursor-move select-none"
+          >
+            <div className="flex items-center gap-1 min-w-0">
+              <GripVertical className="h-3 w-3 opacity-45 shrink-0" />
+              <span className="max-w-[200px] truncate text-[11px] font-semibold text-neutral-700 dark:text-neutral-200">
+                {menuLayer.name}
+              </span>
+            </div>
             <button
               type="button"
               aria-label="Close layer menu"
@@ -2611,6 +2760,7 @@ export function CanvasStage({
           onPointerDown={handleStagePointerDown}
           onPointerMove={handleStagePointerMove}
           onPointerUp={handleStagePointerUp}
+          onPointerLeave={() => setEraserCursor(null)}
           onPointerCancel={handleStagePointerUp}
           style={{
             width: `${renderedWidth}px`,
@@ -2667,6 +2817,10 @@ export function CanvasStage({
                     if (eyedropperTarget || zoomMode || drawMode || editingTextId === layer.id) return;
                     if (e.detail === 3) {
                       e.stopPropagation();
+                      if (layer.type === 'text' && layer.linkedChainId && onTripleTapLinkedText) {
+                        onTripleTapLinkedText(layer.id);
+                        return;
+                      }
                       openLayerMenu(layer.id);
                     }
                   }}
@@ -2736,7 +2890,11 @@ export function CanvasStage({
                     selectionRange={isEditing ? textSelection : null}
                     pendingCaretPos={isEditing ? pendingCaretPos : null}
                     onTextChange={(nextText, nextSpans) => {
-                      onUpdateLayer(layer.id, { text: nextText, textSpans: nextSpans }, true);
+                      onUpdateLayer(
+                        layer.id,
+                        { text: nextText, textSpans: nextSpans, isPlaceholder: false },
+                        true,
+                      );
                     }}
                     onSelectionChange={(range) => {
                       setTextSelection((prev) =>
@@ -2744,7 +2902,18 @@ export function CanvasStage({
                       );
                     }}
                     onOverflowCheck={({ scrollHeight, clientHeight, text }) => {
-                      if (scrollHeight > clientHeight + 10 && text.trim().length > 20) {
+                      const minCap = computeMinTextBoxCapacity({
+                        pageWidthPx: renderedWidth,
+                        pageHeightPx: renderedWidth / Math.max(0.2, aspect),
+                        boxWidthPct: layer.w,
+                        fontSize: (layer.fontSize ?? 15) * textScale,
+                        lineHeight: layer.lineHeight ?? 1.5,
+                      });
+                      if (text.length <= minCap) {
+                        overflowNotifiedLenRef.current[layer.id] = 0;
+                        return;
+                      }
+                      if (scrollHeight > clientHeight + 10) {
                         const prevLen = overflowNotifiedLenRef.current[layer.id] ?? 0;
                         if (text.length - prevLen >= 12 || prevLen === 0) {
                           overflowNotifiedLenRef.current[layer.id] = text.length;
@@ -2959,6 +3128,61 @@ export function CanvasStage({
                 : null;
             if (!sel || sel.type === 'drawing' || editingTextId === sel.id || zoomMode) return null;
             const isInteracting = interaction?.id === sel.id;
+            const hide3DBox = is3DLayer(sel) && !show3DBoundingBox;
+            if (hide3DBox) {
+              return (
+                <div
+                  data-selection-overlay=""
+                  data-3d-bbox-hidden="true"
+                  style={{
+                    left: `${sel.x}%`,
+                    top: `${sel.y}%`,
+                    width: `${sel.w}%`,
+                    height: `${sel.h}%`,
+                  }}
+                  className="pointer-events-none absolute z-30"
+                >
+                  <div className="pointer-events-auto absolute -top-6 left-1/2 -translate-x-1/2 flex items-center gap-1 rounded bg-[#14171f]/90 px-2 py-0.5 text-[10px] font-semibold text-[#f2d09a] ring-1 ring-[#d9a45b]/70 shadow-md whitespace-nowrap">
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        if (sel.locked) return;
+                        activePointerIdRef.current = e.pointerId;
+                        setInteraction({
+                          kind: 'orbit3d',
+                          id: sel.id,
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          origRotX: sel.rotX ?? 20,
+                          origRotY: sel.rotY ?? -30,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-white cursor-grab active:cursor-grabbing"
+                      title="Drag to orbit 3D shape"
+                    >
+                      <RotateCw className="h-2.5 w-2.5 text-[#d9a45b]" />
+                      <span>Orbit</span>
+                    </button>
+                    <span className="opacity-35">|</span>
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMeshEditLayerId(sel.id);
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-white"
+                      title="Open 3D face/edge/vertex editor"
+                    >
+                      <Box className="h-2.5 w-2.5 text-[#d9a45b]" />
+                      <span>Edit 3D</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            }
             return (
               <div
                 data-selection-overlay=""
@@ -3079,16 +3303,18 @@ export function CanvasStage({
                 ? pinchActiveLabel
                 : interaction?.kind === 'rotate'
                   ? `${interaction.origRotate}°`
-                  : interaction?.kind === 'node'
-                    ? `Dot ${interaction.nodeIndex + 1}`
-                    : interaction?.kind === 'resize'
-                      ? `${Math.round(interaction.origW)}% × ${Math.round(interaction.origH)}%`
-                      : `X ${Math.round(interaction?.origX ?? 0)}% · Y ${Math.round(interaction?.origY ?? 0)}%`}
+                  : interaction?.kind === 'orbit3d'
+                    ? `Orbit X ${interaction.origRotX}° · Y ${interaction.origRotY}°`
+                    : interaction?.kind === 'node'
+                      ? `Dot ${interaction.nodeIndex + 1}`
+                      : interaction?.kind === 'resize'
+                        ? `${Math.round(interaction.origW)}% × ${Math.round(interaction.origH)}%`
+                        : `X ${Math.round(interaction?.origX ?? 0)}% · Y ${Math.round(interaction?.origY ?? 0)}%`}
             </div>
           )}
 
           {/* Live Freehand Drawing Preview */}
-          {drawPoints.length > 1 && !brush.eraser && (
+          {drawPoints.length > 1 && !brush.eraser && !brush.knife && (
             <svg
               viewBox="0 0 100 100"
               preserveAspectRatio="none"
@@ -3122,6 +3348,24 @@ export function CanvasStage({
                 points={drawPoints.map(([x, y]) => `${x},${y}`).join(' ')}
               />
             </svg>
+          )}
+
+          {/* Visible Circular Eraser / Knife Cursor Ring */}
+          {drawMode && (brush.eraser || brush.knife) && eraserCursor && (
+            <div
+              data-eraser-cursor=""
+              style={{
+                left: `${eraserCursor.x}%`,
+                top: `${eraserCursor.y}%`,
+                width: `${Math.max(2.6, brush.width * 0.52) * 2}%`,
+                aspectRatio: '1 / 1',
+              }}
+              className={`pointer-events-none absolute z-50 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 shadow-sm ${
+                brush.knife
+                  ? 'border-red-500/90 bg-red-500/10'
+                  : 'border-[#d9a45b] bg-white/25'
+              }`}
+            />
           )}
         </div>
       </div>
@@ -3190,6 +3434,44 @@ export function CanvasStage({
           )}
 
           <div
+            ref={stripContainerRef}
+            onPointerMove={(e) => {
+              const hold = stripHoldRef.current;
+              if (!hold) return;
+              if (!hold.active) {
+                if (Math.abs(e.clientX - hold.startX) > 10) {
+                  window.clearTimeout(hold.timer);
+                  stripHoldRef.current = null;
+                }
+                return;
+              }
+              const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-strip-page-idx]') as HTMLElement | null;
+              if (el) {
+                const overIdx = Number(el.dataset.stripPageIdx);
+                if (Number.isFinite(overIdx)) {
+                  setStripDrag((prev) => (prev && prev.overIdx !== overIdx ? { ...prev, overIdx } : prev));
+                }
+              }
+            }}
+            onPointerUp={() => {
+              const hold = stripHoldRef.current;
+              if (hold) {
+                window.clearTimeout(hold.timer);
+                stripHoldRef.current = null;
+              }
+              if (stripDrag && stripDrag.fromIdx !== stripDrag.overIdx) {
+                onMovePageToIndex?.(stripDrag.fromIdx, stripDrag.overIdx);
+              }
+              setStripDrag(null);
+            }}
+            onPointerCancel={() => {
+              const hold = stripHoldRef.current;
+              if (hold) {
+                window.clearTimeout(hold.timer);
+                stripHoldRef.current = null;
+              }
+              setStripDrag(null);
+            }}
             className={`flex shrink-0 items-center gap-2.5 sm:gap-3 overflow-x-auto border-t border-neutral-200/80 dark:border-white/[0.06] bg-white/85 dark:bg-[#12151d]/90 px-3 sm:px-4 ${
               layoutProfile.isCompactLandscape
                 ? 'h-[78px] py-1'
@@ -3244,8 +3526,26 @@ export function CanvasStage({
                   width={thumbDims.width}
                   height={thumbDims.height}
                   scale={thumbDims.scale}
+                  isDragging={stripDrag?.fromIdx === idx}
+                  isDropTarget={stripDrag !== null && stripDrag.overIdx === idx && stripDrag.fromIdx !== idx}
                   lastTapRef={lastThumbTapRef}
+                  onHoldDragStart={(e, startIdx) => {
+                    if (!onMovePageToIndex) return;
+                    if (stripHoldRef.current) window.clearTimeout(stripHoldRef.current.timer);
+                    const startX = e.clientX;
+                    const timer = window.setTimeout(() => {
+                      if (stripHoldRef.current) stripHoldRef.current.active = true;
+                      try {
+                        navigator.vibrate?.(18);
+                      } catch {
+                        // ignore
+                      }
+                      setStripDrag({ fromIdx: startIdx, overIdx: startIdx });
+                    }, 340);
+                    stripHoldRef.current = { timer, idx: startIdx, startX, active: false };
+                  }}
                   onSelect={(i) => {
+                    if (stripDrag) return;
                     setThumbMenuIndex(null);
                     onSelectPage(i);
                   }}
@@ -3318,21 +3618,41 @@ export function CanvasStage({
           for (const fid of targets) nextColors[fid] = color;
           onUpdateLayer(edit3D.id, { faceColors: nextColors }, true);
         };
-        const hideSelected = () => {
+        const allSelectedHidden =
+          selectedFaces.length > 0 && selectedFaces.every((id) => hiddenFaces.includes(id));
+        const toggleHideSelected = () => {
           if (selectedFaces.length === 0) return;
-          const nextHidden = Array.from(new Set([...hiddenFaces, ...selectedFaces]));
-          onUpdateLayer(edit3D.id, { hiddenFaces: nextHidden, selectedFaces: [] }, true);
+          if (allSelectedHidden) {
+            const nextHidden = hiddenFaces.filter((id) => !selectedFaces.includes(id));
+            onUpdateLayer(edit3D.id, { hiddenFaces: nextHidden }, true);
+          } else {
+            const nextHidden = Array.from(new Set([...hiddenFaces, ...selectedFaces]));
+            onUpdateLayer(edit3D.id, { hiddenFaces: nextHidden }, true);
+          }
+        };
+        const applyExtrude = (delta: number) => {
+          if (selectedFaces.length === 0) return;
+          const nextOffsets = computePushPullOffsets(edit3D, selectedFaces, delta);
+          onUpdateLayer(edit3D.id, { vertexOffsets: nextOffsets }, true);
         };
         return (
           <div
             data-mesh-edit-panel=""
+            style={{
+              transform: `translate(${meshPanelDrag.offset.x}px, ${meshPanelDrag.offset.y}px)`,
+            }}
             onPointerDown={(e) => e.stopPropagation()}
-            className="sf-panel absolute right-3 bottom-28 z-50 w-[240px] max-w-[90vw] rounded-2xl border border-neutral-200 dark:border-white/15 bg-white/95 dark:bg-[#151822]/95 p-3 shadow-2xl backdrop-blur-md space-y-2.5 text-xs"
+            className="sf-panel absolute right-3 bottom-28 z-50 w-[248px] max-w-[90vw] rounded-2xl border border-neutral-200 dark:border-white/15 bg-white/95 dark:bg-[#151822]/95 p-3 shadow-2xl backdrop-blur-md space-y-2.5 text-xs"
           >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-semibold text-neutral-900 dark:text-neutral-100">
+            <div
+              {...meshPanelDrag.handleProps}
+              title="Drag panel to reposition"
+              className="flex items-center justify-between gap-2 cursor-move select-none"
+            >
+              <div className="flex items-center gap-1 font-semibold text-neutral-900 dark:text-neutral-100">
+                <GripVertical className="h-3.5 w-3.5 opacity-45 shrink-0" />
                 <Box className="h-3.5 w-3.5 text-[#d9a45b]" />
-                <span>3D Edit · {edit3D.name}</span>
+                <span className="truncate max-w-[140px]">3D Edit · {edit3D.name}</span>
               </div>
               <button
                 type="button"
@@ -3417,12 +3737,36 @@ export function CanvasStage({
               </button>
               <button
                 type="button"
-                onClick={hideSelected}
+                data-3d-toggle-visibility=""
+                onClick={toggleHideSelected}
                 disabled={selectedFaces.length === 0}
-                className="inline-flex items-center gap-1 rounded border border-neutral-200 dark:border-white/15 px-2 py-1 text-[10px] font-medium disabled:opacity-40 hover:border-red-400 hover:text-red-500"
+                className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-[10px] font-medium disabled:opacity-40 ${
+                  allSelectedHidden
+                    ? 'border-emerald-500/70 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    : 'border-neutral-200 dark:border-white/15 hover:border-red-400 hover:text-red-500'
+                }`}
               >
-                <EyeOff className="h-3 w-3" />
-                Hide
+                {allSelectedHidden ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                <span>{allSelectedHidden ? 'Show / Unhide' : 'Hide'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5 pt-1 border-t border-neutral-200/80 dark:border-white/10">
+              <button
+                type="button"
+                disabled={selectedFaces.length === 0}
+                onClick={() => applyExtrude(-0.22)}
+                className="rounded border border-neutral-200 dark:border-white/15 px-2 py-1 text-[10px] font-medium text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-40"
+              >
+                Push In −
+              </button>
+              <button
+                type="button"
+                disabled={selectedFaces.length === 0}
+                onClick={() => applyExtrude(0.22)}
+                className="rounded border border-neutral-200 dark:border-white/15 px-2 py-1 text-[10px] font-medium text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b] disabled:opacity-40"
+              >
+                Pull Out +
               </button>
             </div>
 
@@ -3483,6 +3827,7 @@ export function CanvasStage({
                       faceColors: {},
                       hiddenFaces: [],
                       selectedFaces: [],
+                      vertexOffsets: {},
                       showVertices: false,
                     },
                     true,

@@ -308,6 +308,7 @@ const PrintPageItem = memo(function PrintPageItem({
     >
       {page.layers.map((l) => {
         if (l.visible === false) return null;
+        const clip = l.type === 'image' || l.type === 'panel';
         return (
           <div
             key={l.id}
@@ -317,6 +318,7 @@ const PrintPageItem = memo(function PrintPageItem({
               top: `${l.y}%`,
               width: `${l.w}%`,
               height: `${l.h}%`,
+              overflow: clip ? 'hidden' : 'visible',
               ...buildLayerVisualStyle(l, scale),
             }}
             data-print-size={`${widthIn}x${heightIn}`}
@@ -368,7 +370,19 @@ export default function App() {
     width: 4,
     style: 'ink',
     eraser: false,
+    knife: false,
   });
+  const [chainScopeChoice, setChainScopeChoice] = useState<
+    Record<string, 'this' | 'all' | string[]>
+  >({});
+  const [pendingScopePrompt, setPendingScopePrompt] = useState<{
+    chainId: string;
+    layerName: string;
+    sourcePageId: string;
+    sharedPatch: Partial<Layer>;
+    pages: Array<{ id: string; index: number; name: string }>;
+  } | null>(null);
+  const [scopeSelectedPages, setScopeSelectedPages] = useState<string[]>([]);
   const [eyedropperTarget, setEyedropperTarget] = useState<EyedropperTarget>(null);
   const [deviceFileDialog, setDeviceFileDialog] = useState<{
     mode: 'create-blank' | 'link-existing';
@@ -696,7 +710,7 @@ export default function App() {
     if (!hydrated) return;
     const timer = window.setTimeout(() => {
       void flushBookSave();
-    }, 900);
+    }, 1500);
     return () => window.clearTimeout(timer);
   }, [book, hydrated, flushBookSave]);
 
@@ -829,36 +843,57 @@ export default function App() {
       const hasSharedStylePatch = Object.keys(sharedPatch).length > 0;
 
       if (hasSharedStylePatch) {
+        const activePage = book.pages[pageIndex];
+        const sourceLayer = activePage?.layers.find((l) => l.id === id);
+        const chainId = sourceLayer?.linkedChainId;
+        const linkedPages = chainId
+          ? book.pages
+              .map((p, idx) => ({ id: p.id, index: idx, name: p.name, p }))
+              .filter(({ p }) => p.layers.some((l) => l.linkedChainId === chainId))
+          : [];
+        const savedScope = chainId ? chainScopeChoice[chainId] : undefined;
+
+        if (chainId && linkedPages.length > 1 && !savedScope) {
+          setPendingScopePrompt({
+            chainId,
+            layerName: sourceLayer?.name || 'Linked text',
+            sourcePageId: activePage?.id || '',
+            sharedPatch,
+            pages: linkedPages.map(({ id: pid, index, name }) => ({ id: pid, index, name })),
+          });
+          setScopeSelectedPages(linkedPages.map((lp) => lp.id));
+        }
+
+        const effectiveScope = savedScope ?? 'this';
         if (recordUndo) pushHistory(coalesceKey);
-        setBook((prev) => {
-          const activePage = prev.pages[pageIndex];
-          const sourceLayer = activePage?.layers.find((l) => l.id === id);
-          const chainId = sourceLayer?.linkedChainId;
-          return {
-            ...prev,
-            pages: prev.pages.map((p, i) => {
-              const isActive = i === pageIndex;
-              const hasChainMember = chainId ? p.layers.some((l) => l.linkedChainId === chainId) : false;
-              if (!isActive && !hasChainMember) return p;
-              return {
-                ...p,
-                layers: p.layers.map((l) => {
-                  if (isActive && l.id === id) {
-                    const merged = { ...l, ...patch };
-                    if (geoTouched && patch.allowOutOfBounds === undefined) {
-                      return withSafeBoundsSnapshot(merged);
-                    }
-                    return merged;
+        setBook((prev) => ({
+          ...prev,
+          pages: prev.pages.map((p, i) => {
+            const isActive = i === pageIndex;
+            const shouldPropagate =
+              Boolean(chainId) &&
+              (effectiveScope === 'all' ||
+                (Array.isArray(effectiveScope) && effectiveScope.includes(p.id)));
+            const hasChainMember = chainId ? p.layers.some((l) => l.linkedChainId === chainId) : false;
+            if (!isActive && !(shouldPropagate && hasChainMember)) return p;
+            return {
+              ...p,
+              layers: p.layers.map((l) => {
+                if (isActive && l.id === id) {
+                  const merged = { ...l, ...patch };
+                  if (geoTouched && patch.allowOutOfBounds === undefined) {
+                    return withSafeBoundsSnapshot(merged);
                   }
-                  if (chainId && l.linkedChainId === chainId && l.type === 'text') {
-                    return { ...l, ...sharedPatch };
-                  }
-                  return l;
-                }),
-              };
-            }),
-          };
-        });
+                  return merged;
+                }
+                if (shouldPropagate && chainId && l.linkedChainId === chainId && l.type === 'text') {
+                  return { ...l, ...sharedPatch };
+                }
+                return l;
+              }),
+            };
+          }),
+        }));
         return;
       }
 
@@ -878,7 +913,7 @@ export default function App() {
         coalesceKey,
       );
     },
-    [mutatePage, pageIndex, pushHistory],
+    [book.pages, chainScopeChoice, mutatePage, pageIndex, pushHistory],
   );
 
   const handleAddLayer = useCallback(
@@ -914,6 +949,7 @@ export default function App() {
         w: box.w,
         h: box.h,
         text: 'Chapter Heading',
+        isPlaceholder: true,
         fontFamily: '"Fraunces", Georgia, serif',
         fontSize: 38,
         lineHeight: 1.12,
@@ -933,6 +969,7 @@ export default function App() {
       w: box.w,
       h: box.h,
       text: 'Double-click to edit your story text right on the page.',
+      isPlaceholder: true,
       fontFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
       fontSize: 18,
       lineHeight: 1.55,
@@ -946,6 +983,31 @@ export default function App() {
   const handleAddText = (variant: 'heading' | 'body') => {
     const visibleRect = visibleRectGetterRef.current?.() ?? null;
     const layer = makeTextLayer(variant, undefined, visibleRect);
+    handleAddLayer(layer);
+    setMobileLeftOpen(false);
+  };
+
+  const handleAddSymbol = (symbol: string) => {
+    const isDarkBg = ['#141c28', '#131d2d', '#1b2333', '#17202c', '#23201e'].includes(
+      (page.background || '#fffdf8').toLowerCase(),
+    );
+    const layer: Layer = {
+      id: createId(),
+      type: 'text',
+      name: `Symbol ${symbol}`,
+      x: 42,
+      y: 42,
+      w: 16,
+      h: 12,
+      text: symbol,
+      fontFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
+      fontSize: 48,
+      lineHeight: 1,
+      align: 'center',
+      fill: isDarkBg ? '#f7f1e6' : '#1d2028',
+      opacity: 1,
+      visible: true,
+    };
     handleAddLayer(layer);
     setMobileLeftOpen(false);
   };
@@ -1232,6 +1294,124 @@ export default function App() {
     [mutatePage],
   );
 
+  const handleEraseDrawingMask = useCallback(
+    (layerId: string, erasePaths: Array<{ d: string; width: number }>) => {
+      mutatePage(
+        (p) => ({
+          ...p,
+          layers: p.layers.map((l) => (l.id === layerId ? { ...l, erasePaths } : l)),
+        }),
+        false,
+      );
+    },
+    [mutatePage],
+  );
+
+  const handleBulkDeleteLayers = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      mutatePage(
+        (p) => ({ ...p, layers: p.layers.filter((l) => !idSet.has(l.id)) }),
+        true,
+      );
+      setSelectedId((cur) => (cur && idSet.has(cur) ? null : cur));
+      notify(`Deleted ${ids.length} ${ids.length === 1 ? 'layer' : 'layers'}.`);
+    },
+    [mutatePage, notify],
+  );
+
+  const handleBulkToggleLockLayers = useCallback(
+    (ids: string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      mutatePage((p) => {
+        const targets = p.layers.filter((l) => idSet.has(l.id));
+        const allLocked = targets.length > 0 && targets.every((l) => l.locked);
+        return {
+          ...p,
+          layers: p.layers.map((l) => (idSet.has(l.id) ? { ...l, locked: !allLocked } : l)),
+        };
+      }, true);
+    },
+    [mutatePage],
+  );
+
+  const handleGroupLayers = useCallback(
+    (ids: string[]) => {
+      if (ids.length < 2) return;
+      const idSet = new Set(ids);
+      const groupId = createId();
+      mutatePage((p) => {
+        const groups = { ...(p.layerGroups || {}) };
+        const count = Object.keys(groups).length + 1;
+        groups[groupId] = { name: `Group ${count}`, collapsed: false };
+        return {
+          ...p,
+          layerGroups: groups,
+          layers: p.layers.map((l) => (idSet.has(l.id) ? { ...l, groupId } : l)),
+        };
+      }, true);
+      notify(`Grouped ${ids.length} layers.`);
+    },
+    [mutatePage, notify],
+  );
+
+  const handleUngroupLayer = useCallback(
+    (groupId: string) => {
+      mutatePage((p) => {
+        const groups = { ...(p.layerGroups || {}) };
+        delete groups[groupId];
+        return {
+          ...p,
+          layerGroups: groups,
+          layers: p.layers.map((l) => (l.groupId === groupId ? { ...l, groupId: undefined } : l)),
+        };
+      }, true);
+      notify('Ungrouped layers.');
+    },
+    [mutatePage, notify],
+  );
+
+  const handleToggleGroupCollapsed = useCallback(
+    (groupId: string) => {
+      mutatePage((p) => {
+        const groups = { ...(p.layerGroups || {}) };
+        const cur = groups[groupId] || { name: 'Group', collapsed: false };
+        groups[groupId] = { ...cur, collapsed: !cur.collapsed };
+        return { ...p, layerGroups: groups };
+      }, false);
+    },
+    [mutatePage],
+  );
+
+
+  const handleTripleTapLinkedText = useCallback(
+    (layerId: string) => {
+      const target = page.layers.find((l) => l.id === layerId && l.type === 'text');
+      const chainId = target?.linkedChainId;
+      if (!target || !chainId) return;
+      const linkedPages = book.pages
+        .map((p, idx) => ({ id: p.id, index: idx, name: p.name, p }))
+        .filter(({ p }) => p.layers.some((l) => l.linkedChainId === chainId));
+      if (linkedPages.length <= 1) return;
+      setChainScopeChoice((prev) => {
+        const next = { ...prev };
+        delete next[chainId];
+        return next;
+      });
+      setScopeSelectedPages(linkedPages.map((lp) => lp.id));
+      setPendingScopePrompt({
+        chainId,
+        layerName: target.name,
+        sourcePageId: page.id,
+        sharedPatch: {},
+        pages: linkedPages.map(({ id: pid, index, name }) => ({ id: pid, index, name })),
+      });
+    },
+    [book.pages, page.id, page.layers],
+  );
+
   const handleAddPage = () => {
     pushHistory();
     const newPage: BookPage = {
@@ -1381,6 +1561,18 @@ export default function App() {
       return;
     }
     imageInputRef.current?.click();
+  };
+
+  const handleReplaceLayer = (id: string) => {
+    const target = page.layers.find((l) => l.id === id);
+    if (!target) return;
+    if (target.type === 'image') {
+      void triggerImagePicker(id);
+    } else {
+      setSelectedId(id);
+      setLeftTab('create');
+      notify(`Select a new item from Create to replace "${target.name}".`);
+    }
   };
 
   const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1685,6 +1877,7 @@ export default function App() {
             uploadedFonts={uploadedFonts}
             onAddText={handleAddText}
             onAddShape={handleAddShape}
+            onAddSymbol={handleAddSymbol}
             onAddPanel={handleAddPanel}
             onStartDraw={() => {
               setDrawMode(true);
@@ -1707,6 +1900,11 @@ export default function App() {
               setSelectedId(id);
               setMobileLeftOpen(false);
             }}
+            onUpdateLayer={handleUpdateLayer}
+            onInspectLayer={(id) => {
+              setSelectedId(id);
+              setMobileRightOpen(true);
+            }}
             onToggleVisible={(id) => {
               const target = page.layers.find((l) => l.id === id);
               if (target) handleUpdateLayer(id, { visible: target.visible === false ? true : false });
@@ -1719,6 +1917,12 @@ export default function App() {
             onMoveLayerToIndex={handleMoveLayerToIndex}
             onDuplicateLayer={handleDuplicateLayer}
             onDeleteLayer={handleDeleteLayer}
+            onReplaceLayer={handleReplaceLayer}
+            onBulkDeleteLayers={handleBulkDeleteLayers}
+            onBulkToggleLockLayers={handleBulkToggleLockLayers}
+            onGroupLayers={handleGroupLayers}
+            onUngroupLayer={handleUngroupLayer}
+            onToggleGroupCollapsed={handleToggleGroupCollapsed}
             onSelectPage={(idx) => {
               setPageIndex(idx);
               setSelectedId(null);
@@ -1888,6 +2092,10 @@ export default function App() {
             onBeginInteraction={pushHistory}
             onUpdateLayer={handleUpdateLayer}
             onReplaceDrawingFragments={handleReplaceDrawingFragments}
+            onEraseDrawingMask={handleEraseDrawingMask}
+            onMovePageToIndex={handleMovePageToIndex}
+            show3DBoundingBox={prefs.show3DBoundingBox}
+            onTripleTapLinkedText={handleTripleTapLinkedText}
             showGizmo={prefs.showGizmo}
             onToggleGizmo={() => handleUpdatePrefs({ showGizmo: !prefs.showGizmo })}
             onCommitDrawing={({ x, y, w, h, path, nodes }: {
@@ -2452,6 +2660,123 @@ export default function App() {
                 className="w-full rounded-lg px-3.5 py-2 text-center text-xs text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
               >
                 Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Linked Text Chain Scope Dialog (prompts once; triple-tap linked text to reopen) */}
+      {pendingScopePrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Apply linked text edit"
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
+        >
+          <div className="sf-panel w-full max-w-sm rounded-xl border border-[#d9a45b]/50 bg-white dark:bg-[#171b25] p-5 shadow-2xl space-y-3">
+            <h3
+              className="text-base font-semibold text-neutral-900 dark:text-[#f2f0ec]"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Apply style across linked pages?
+            </h3>
+            <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
+              “{pendingScopePrompt.layerName}” spans {pendingScopePrompt.pages.length} linked pages.
+              Choose once — triple-tap the text later to change this choice.
+            </p>
+            <div className="max-h-36 overflow-y-auto space-y-1 rounded-lg border border-neutral-200 dark:border-white/10 p-2 text-xs">
+              {pendingScopePrompt.pages.map((pg) => {
+                const checked = scopeSelectedPages.includes(pg.id);
+                return (
+                  <label key={pg.id} className="flex items-center gap-2 cursor-pointer py-0.5">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(e) => {
+                        setScopeSelectedPages((prev) =>
+                          e.target.checked
+                            ? [...prev, pg.id]
+                            : prev.filter((pid) => pid !== pg.id),
+                        );
+                      }}
+                      className="h-3.5 w-3.5 accent-[#d9a45b]"
+                    />
+                    <span>
+                      Page {pg.index + 1} · {pg.name}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="space-y-1.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const { chainId, sharedPatch } = pendingScopePrompt;
+                  setChainScopeChoice((prev) => ({ ...prev, [chainId]: 'all' }));
+                  if (Object.keys(sharedPatch).length > 0) {
+                    setBook((prev) => ({
+                      ...prev,
+                      pages: prev.pages.map((p) => ({
+                        ...p,
+                        layers: p.layers.map((l) =>
+                          l.linkedChainId === chainId && l.type === 'text'
+                            ? { ...l, ...sharedPatch }
+                            : l,
+                        ),
+                      })),
+                    }));
+                  }
+                  setPendingScopePrompt(null);
+                  notify('Applied style to all linked pages.');
+                }}
+                className="w-full rounded-lg bg-[#d9a45b] px-3.5 py-2 text-xs font-semibold text-[#111318] hover:bg-[#e5b46e]"
+              >
+                All linked pages
+              </button>
+              <button
+                type="button"
+                disabled={scopeSelectedPages.length === 0}
+                onClick={() => {
+                  const { chainId, sharedPatch } = pendingScopePrompt;
+                  const chosen = [...scopeSelectedPages];
+                  setChainScopeChoice((prev) => ({ ...prev, [chainId]: chosen }));
+                  if (Object.keys(sharedPatch).length > 0) {
+                    setBook((prev) => ({
+                      ...prev,
+                      pages: prev.pages.map((p) =>
+                        chosen.includes(p.id)
+                          ? {
+                              ...p,
+                              layers: p.layers.map((l) =>
+                                l.linkedChainId === chainId && l.type === 'text'
+                                  ? { ...l, ...sharedPatch }
+                                  : l,
+                              ),
+                            }
+                          : p,
+                      ),
+                    }));
+                  }
+                  setPendingScopePrompt(null);
+                  notify(`Applied style to ${chosen.length} selected pages.`);
+                }}
+                className="w-full rounded-lg border border-[#d9a45b]/60 px-3.5 py-2 text-xs font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/15 disabled:opacity-40"
+              >
+                Selected pages ({scopeSelectedPages.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const { chainId } = pendingScopePrompt;
+                  setChainScopeChoice((prev) => ({ ...prev, [chainId]: 'this' }));
+                  setPendingScopePrompt(null);
+                  notify('Future edits apply to this page only.');
+                }}
+                className="w-full rounded-lg border border-neutral-200 dark:border-white/15 px-3.5 py-2 text-xs text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+              >
+                Just this page
               </button>
             </div>
           </div>

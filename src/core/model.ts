@@ -53,6 +53,24 @@ export interface TextSpan {
   fontFamily?: string;
 }
 
+export interface EraseStroke {
+  d: string;
+  width: number;
+}
+
+export type TextListMode = 'none' | 'bullet' | 'number' | 'alpha';
+
+export interface Vec3Offset {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface LayerGroupMeta {
+  name: string;
+  collapsed?: boolean;
+}
+
 export interface Layer {
   id: string;
   type: LayerKind | (string & {});
@@ -78,6 +96,8 @@ export interface Layer {
   lastSafeBounds?: LayerSafeBounds;
   // Text properties
   text?: string;
+  isPlaceholder?: boolean;
+  listMode?: TextListMode;
   fontFamily?: string;
   fontSize?: number;
   lineHeight?: number;
@@ -114,6 +134,7 @@ export interface Layer {
   strokeWidth?: number;
   path?: string;
   nodes?: DrawingNode[];
+  erasePaths?: EraseStroke[];
   brushStyle?: BrushStyle;
   // 3D shape mesh properties
   rotX?: number;
@@ -122,6 +143,9 @@ export interface Layer {
   faceColors?: Record<string, string>;
   hiddenFaces?: string[];
   selectedFaces?: string[];
+  selectedEdges?: string[];
+  selectedVertices?: string[];
+  vertexOffsets?: Record<string, Vec3Offset>;
   showVertices?: boolean;
   [property: string]: unknown;
 }
@@ -162,6 +186,7 @@ export interface BookPage {
   name: string;
   background: string;
   layers: Layer[];
+  layerGroups?: Record<string, LayerGroupMeta>;
   [property: string]: unknown;
 }
 

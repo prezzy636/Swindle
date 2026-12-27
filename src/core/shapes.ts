@@ -91,29 +91,63 @@ export function buildDrawingInnerSvg(layer: Layer, scale = 1): string {
         ? ` stroke-dasharray="${(baseWidth * 2.2).toFixed(2)} ${(baseWidth * 1.6).toFixed(2)}"`
         : '';
 
-  let defs = '';
+  const maskId = `emask_${layer.id}_${safeScale < 0.5 ? 'sm' : 'lg'}`;
+  const erasePaths = Array.isArray(layer.erasePaths) ? layer.erasePaths : [];
+  const hasEraseMask = erasePaths.length > 0;
+
+  let defsInner = '';
   let filterAttr = '';
   if (style === 'paint' && safeScale >= 0.3) {
-    defs = `<defs><filter id="${filterId}" x="-15%" y="-15%" width="130%" height="130%"><feGaussianBlur stdDeviation="${(0.85 * safeScale).toFixed(2)}"/></filter></defs>`;
+    defsInner += `<filter id="${filterId}" x="-15%" y="-15%" width="130%" height="130%"><feGaussianBlur stdDeviation="${(0.85 * safeScale).toFixed(2)}"/></filter>`;
     filterAttr = ` filter="url(#${filterId})"`;
   } else if (style === 'airbrush' && safeScale >= 0.3) {
-    defs = `<defs><filter id="${filterId}" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="${(2.1 * safeScale).toFixed(2)}"/></filter></defs>`;
+    defsInner += `<filter id="${filterId}" x="-25%" y="-25%" width="150%" height="150%"><feGaussianBlur stdDeviation="${(2.1 * safeScale).toFixed(2)}"/></filter>`;
     filterAttr = ` filter="url(#${filterId})"`;
+  }
+  if (hasEraseMask) {
+    const maskCutouts = erasePaths
+      .map(
+        (ep) =>
+          `<path d="${ep.d}" fill="none" stroke="black" stroke-width="${Math.max(1, ep.width).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      )
+      .join('');
+    defsInner += `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="-40" y="-40" width="180" height="180"><rect x="-40" y="-40" width="180" height="180" fill="white"/>${maskCutouts}</mask>`;
   }
 
   const parts: string[] = [];
-  if (defs) parts.push(defs);
+  if (defsInner) parts.push(`<defs>${defsInner}</defs>`);
+
+  const maskAttr = hasEraseMask ? ` mask="url(#${maskId})"` : '';
+  const innerParts: string[] = [];
 
   // Optional backing outline if user assigned stroke vs fill separately
   if (hasOutline && outlineStroke && outlineStroke !== color) {
-    parts.push(
+    innerParts.push(
       `<path d="${path}" fill="none" stroke="${outlineStroke}" stroke-width="${(baseWidth * widthMult + 2.5 * safeScale).toFixed(2)}" stroke-linecap="${lineCap}" stroke-linejoin="round" vector-effect="non-scaling-stroke" opacity="${strokeOpacity}"/>`,
     );
   }
 
-  parts.push(
+  innerParts.push(
     `<path d="${path}" fill="none" stroke="${color}" stroke-width="${(baseWidth * widthMult).toFixed(2)}" stroke-linecap="${lineCap}" stroke-linejoin="round" vector-effect="non-scaling-stroke" opacity="${strokeOpacity}"${dashAttr}${filterAttr}/>`,
   );
 
+  parts.push(hasEraseMask ? `<g${maskAttr}>${innerParts.join('')}</g>` : innerParts.join(''));
   return parts.join('');
 }
+
+export const SYMBOL_ARROWS: string[] = [
+  '→', '←', '↑', '↓', '↗', '↘', '↙', '↖',
+  '↔', '↕', '⇒', '⇐', '⇑', '⇓', '⇔', '➜',
+  '➔', '➤', '▸', '◂', '▴', '▾', '»', '«',
+  '》', '《', '↪', '↩', '↺', '↻', '⇄', '⇅',
+];
+
+export const SYMBOL_MARKS: string[] = [
+  '%', '@', '#', '!', '_', '-', '?', '¡',
+  '¿', '*', '&', '^', '~', '`', '\\', '/',
+  '|', '(', ')', '[', ']', '{', '}', '…',
+  '●', '○', '°', '•', '☆', '★', '▪', '▫',
+  '◇', '◆', '△', '▽', '§', '¶', '†', '‡',
+  '©', '®', '™', '±', '×', '÷', '∞', '✓',
+];
+

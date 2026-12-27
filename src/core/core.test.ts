@@ -1,5 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { formatReleaseAssetLabel } from './branding';
+import { appendEraseCircleToLayer } from './eraser';
+import {
+  applyListModeToText,
+  computeMinTextBoxCapacity,
+  getNextListPrefix,
+  isDefaultPlaceholderText,
+  PLACEHOLDER_BODY_TEXT,
+  PLACEHOLDER_HEADING_TEXT,
+} from './richText';
+import { computePushPullOffsets } from './shapes3d';
 import {
   alignLayer,
   bringLayerBackToPage,
@@ -1352,5 +1363,93 @@ test('computeTightTextHeightPct hugs content height and clamps safely', () => {
     5,
   );
 });
+
+test('formatReleaseAssetLabel differentiates duplicate platform builds by extension', () => {
+  assert.equal(formatReleaseAssetLabel('Swindle-v2.0.2-macOS.dmg'), 'macOS (.dmg)');
+  assert.equal(formatReleaseAssetLabel('Swindle-v2.0.2-macOS.zip'), 'macOS (.zip)');
+  assert.equal(formatReleaseAssetLabel('Swindle-v2.0.2-Windows.exe'), 'Windows Portable (.exe)');
+  assert.equal(formatReleaseAssetLabel('Swindle-v2.0.2-Windows.zip'), 'Windows Portable (.zip)');
+  assert.equal(formatReleaseAssetLabel('Swindle-v2.0.2-web-app.zip'), 'Web App (.zip)');
+  assert.equal(formatReleaseAssetLabel('Swindle-v2.0.2.apk'), 'Android APK');
+});
+
+test('placeholder detection and min text box capacity behave reliably', () => {
+  assert.equal(isDefaultPlaceholderText(PLACEHOLDER_HEADING_TEXT), true);
+  assert.equal(isDefaultPlaceholderText(PLACEHOLDER_BODY_TEXT), true);
+  assert.equal(isDefaultPlaceholderText('Real chapter title'), false);
+  const cap = computeMinTextBoxCapacity({
+    pageWidthPx: 620,
+    pageHeightPx: 802,
+    boxWidthPct: 80,
+    fontSize: 18,
+    lineHeight: 1.5,
+  });
+  assert.ok(cap > 400, `expected large min capacity, got ${cap}`);
+});
+
+test('list helpers auto-continue bullet, number, and alpha lists', () => {
+  assert.equal(getNextListPrefix('bullet', '• First item', 12), '• ');
+  assert.equal(getNextListPrefix('number', '1. First\n2. Second', 18), '3. ');
+  assert.equal(getNextListPrefix('alpha', 'a. Alpha\nb. Beta', 16), 'c. ');
+  assert.equal(getNextListPrefix('none', '1. Plain', 8), null);
+  assert.equal(applyListModeToText('One\nTwo', 'bullet'), '• One\n• Two');
+  assert.equal(applyListModeToText('• One\n• Two', 'number'), '1. One\n2. Two');
+  assert.equal(applyListModeToText('1. One\n2. Two', 'alpha'), 'a. One\nb. Two');
+  assert.equal(applyListModeToText('a. One\nb. Two', 'none'), 'One\nTwo');
+});
+
+test('appendEraseCircleToLayer stores unified non-splitting mask paths on drawing layer', () => {
+  const layer = {
+    id: 'draw-1',
+    type: 'drawing' as const,
+    name: 'Brush stroke',
+    x: 10,
+    y: 10,
+    w: 50,
+    h: 50,
+    path: 'M 0 0 L 100 100',
+    opacity: 1,
+    visible: true,
+  };
+  const first = appendEraseCircleToLayer(layer, 35, 35, 5);
+  assert.equal(first.hit, true);
+  assert.equal(first.erasePaths.length, 1);
+  assert.ok(first.erasePaths[0].d.includes('M '));
+
+  const second = appendEraseCircleToLayer(
+    { ...layer, erasePaths: first.erasePaths },
+    40,
+    40,
+    5,
+    [35, 35],
+  );
+  assert.equal(second.hit, true);
+  assert.equal(second.erasePaths.length, 1);
+  assert.ok(second.erasePaths[0].d.includes('L '));
+});
+
+test('computePushPullOffsets extrudes selected 3D cube face along outward normal', () => {
+  const cube = {
+    id: 'cube-1',
+    type: '3d' as const,
+    shape: 'cube' as const,
+    name: 'Cube',
+    x: 20,
+    y: 20,
+    w: 40,
+    h: 40,
+    opacity: 1,
+    visible: true,
+  };
+  const offsets = computePushPullOffsets(cube, ['top'], 0.25);
+  const keys = Object.keys(offsets);
+  assert.ok(keys.length > 0, 'expected displaced vertex keys');
+  const firstOffset = offsets[keys[0]];
+  assert.ok(
+    Math.abs(firstOffset.x) + Math.abs(firstOffset.y) + Math.abs(firstOffset.z) > 0,
+    'expected non-zero displacement',
+  );
+});
+
 
 

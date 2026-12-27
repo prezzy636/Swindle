@@ -148,6 +148,7 @@ export interface AppPreferences {
   toolTabOrder: StudioToolTabId[];
   keepScreenAwake: boolean;
   showGizmo: boolean;
+  show3DBoundingBox: boolean;
   skipAccessibilityChecks: boolean;
   ignoredAccessibilityIds: string[];
 }
@@ -159,6 +160,7 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   toolTabOrder: [...DEFAULT_TOOL_TAB_ORDER],
   keepScreenAwake: false,
   showGizmo: true,
+  show3DBoundingBox: false,
   skipAccessibilityChecks: false,
   ignoredAccessibilityIds: [],
 };
@@ -204,6 +206,7 @@ export function loadAppPreferences(): AppPreferences {
       toolTabOrder: normalizeToolTabOrder(parsed.toolTabOrder),
       keepScreenAwake: Boolean(parsed.keepScreenAwake),
       showGizmo: parsed.showGizmo !== false,
+      show3DBoundingBox: Boolean(parsed.show3DBoundingBox),
       skipAccessibilityChecks: Boolean(parsed.skipAccessibilityChecks),
       ignoredAccessibilityIds: Array.isArray(parsed.ignoredAccessibilityIds)
         ? parsed.ignoredAccessibilityIds.filter((id): id is string => typeof id === 'string')
@@ -371,3 +374,18 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+/** Format GitHub release asset names with distinct file extensions so duplicate platforms are clear. */
+export function formatReleaseAssetLabel(filename: string): string {
+  const lower = String(filename || '').toLowerCase();
+  if (lower.endsWith('.apk')) return 'Android APK';
+  if (lower.includes('web-app') && lower.endsWith('.zip')) return 'Web App (.zip)';
+  if (lower.endsWith('.dmg')) return 'macOS (.dmg)';
+  if (lower.includes('macos') && lower.endsWith('.zip')) return 'macOS (.zip)';
+  if (lower.includes('macos')) return 'macOS';
+  if (lower.endsWith('.exe')) return 'Windows Portable (.exe)';
+  if (lower.includes('windows') && lower.endsWith('.zip')) return 'Windows Portable (.zip)';
+  if (lower.includes('windows')) return 'Windows Portable';
+  if (lower.endsWith('.ipa')) return 'iOS (unsigned .ipa)';
+  if (lower.includes('ios') && lower.endsWith('.zip')) return 'iOS (unsigned .zip)';
+  return filename;
+}

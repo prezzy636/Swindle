@@ -54,7 +54,9 @@ function RenderedPage({
               height: `${layer.h}%`,
               ...buildLayerVisualStyle(layer, scale),
             }}
-            className="absolute overflow-hidden"
+            className={`absolute ${
+              layer.type === 'image' || layer.type === 'panel' ? 'overflow-hidden' : 'overflow-visible'
+            }`}
           >
             <LayerContent layer={layer} scale={scale} />
           </div>

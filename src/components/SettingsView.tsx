@@ -22,6 +22,7 @@ import {
   GITHUB_RELEASES_API,
   GITHUB_REPO_URL,
   compareSemver,
+  formatReleaseAssetLabel,
   type AppPreferences,
   type GlassStyle,
   type StudioToolTabId,
@@ -370,16 +371,7 @@ export function SettingsView({
                   .filter((a) => /\.(apk|exe|dmg|ipa|zip)$/i.test(a.name))
                   .slice(0, 6)
                   .map((asset) => {
-                    const lower = asset.name.toLowerCase();
-                    const label = lower.endsWith('.apk')
-                      ? 'Android APK'
-                      : lower.endsWith('.exe') || lower.includes('windows')
-                        ? 'Windows Portable'
-                        : lower.endsWith('.dmg') || lower.includes('macos')
-                          ? 'macOS'
-                          : lower.endsWith('.ipa') || lower.includes('ios')
-                            ? 'iOS (unsigned)'
-                            : asset.name;
+                    const label = formatReleaseAssetLabel(asset.name);
                     return (
                       <a
                         key={asset.name}
@@ -561,6 +553,19 @@ export function SettingsView({
                 type="checkbox"
                 checked={prefs.showGizmo}
                 onChange={(e) => onUpdatePrefs({ showGizmo: e.target.checked })}
+                className="h-4 w-4 accent-[#d9a45b]"
+              />
+            </label>
+            <label className="flex items-center justify-between gap-3 rounded-xl border border-neutral-200 dark:border-white/10 p-3 cursor-pointer">
+              <div>
+                <div className="text-[12.5px] font-medium">Show 3D Bounding Box</div>
+                <div className="text-[10.5px] text-neutral-500 dark:text-neutral-400">Display rectangular outline around selected 3D shapes</div>
+              </div>
+              <input
+                type="checkbox"
+                data-3d-bbox-toggle=""
+                checked={Boolean(prefs.show3DBoundingBox)}
+                onChange={(e) => onUpdatePrefs({ show3DBoundingBox: e.target.checked })}
                 className="h-4 w-4 accent-[#d9a45b]"
               />
             </label>

@@ -80,6 +80,70 @@ export function eraseLayerAtCircle(
   return { changed: true, fragments };
 }
 
+export const cutLayerWithKnife = eraseLayerAtCircle;
+
+/**
+ * Append a circular erase cutout into `layer.erasePaths` in layer-local `0..100`
+ * coordinates so erasing removes ink seamlessly in a single pass WITHOUT splitting
+ * the drawing into multiple layers.
+ */
+export function appendEraseCircleToLayer(
+  layer: Layer,
+  cxPagePct: number,
+  cyPagePct: number,
+  radiusPagePct: number,
+  prevPagePt?: [number, number] | null,
+): { erasePaths: Array<{ d: string; width: number }>; hit: boolean } {
+  const w = Math.max(0.5, layer.w);
+  const h = Math.max(0.5, layer.h);
+  const toLocal = (px: number, py: number): [number, number] => [
+    ((px - layer.x) / w) * 100,
+    ((py - layer.y) / h) * 100,
+  ];
+
+  // Quick reject if circle doesn't even touch the layer's padded bounding box
+  const pad = radiusPagePct + Math.max(1.5, (layer.strokeWidth ?? 4) * 0.45);
+  if (
+    cxPagePct < layer.x - pad ||
+    cxPagePct > layer.x + w + pad ||
+    cyPagePct < layer.y - pad ||
+    cyPagePct > layer.y + h + pad
+  ) {
+    return { erasePaths: layer.erasePaths || [], hit: false };
+  }
+
+  const [lx, ly] = toLocal(cxPagePct, cyPagePct);
+  const avgScale = (w + h) / 2;
+  const localDiameter = Math.max(1, ((radiusPagePct * 2) / Math.max(0.5, avgScale)) * 100);
+
+  let d: string;
+  if (prevPagePt) {
+    const [plx, ply] = toLocal(prevPagePt[0], prevPagePt[1]);
+    d = `M ${plx.toFixed(2)} ${ply.toFixed(2)} L ${lx.toFixed(2)} ${ly.toFixed(2)}`;
+  } else {
+    d = `M ${lx.toFixed(2)} ${ly.toFixed(2)} L ${(lx + 0.01).toFixed(2)} ${ly.toFixed(2)}`;
+  }
+
+  const prevPaths = Array.isArray(layer.erasePaths) ? layer.erasePaths : [];
+  // Merge consecutive drag strokes of the same width into a single SVG path for fast 60fps rendering
+  if (prevPagePt && prevPaths.length > 0) {
+    const last = prevPaths[prevPaths.length - 1];
+    if (Math.abs(last.width - localDiameter) < 0.8) {
+      const updated = prevPaths.slice(0, -1);
+      updated.push({
+        width: last.width,
+        d: `${last.d} L ${lx.toFixed(2)} ${ly.toFixed(2)}`,
+      });
+      return { erasePaths: updated, hit: true };
+    }
+  }
+
+  return {
+    erasePaths: [...prevPaths, { d, width: Number(localDiameter.toFixed(2)) }],
+    hit: true,
+  };
+}
+
 /** Check whether a page-space point `(px, py)` lies within `tolerancePct` of any segment of a freehand stroke. */
 export function isPointNearDrawingStroke(
   layer: Layer,

@@ -467,3 +467,117 @@ export function splitTextAtBoundary(
   };
 }
 
+export const PLACEHOLDER_HEADING_TEXT = 'Chapter Heading';
+export const PLACEHOLDER_BODY_TEXT = 'Double-click to edit your story text right on the page.';
+
+export function isDefaultPlaceholderText(text: string | undefined): boolean {
+  const trimmed = String(text ?? '').trim();
+  return trimmed === PLACEHOLDER_HEADING_TEXT || trimmed === PLACEHOLDER_BODY_TEXT;
+}
+
+/**
+ * Compute the minimum character count a text box must hold before triggering overflow,
+ * assuming it spanned from the top of the page down to the bottom margin.
+ */
+export function computeMinTextBoxCapacity(params: {
+  pageWidthPx?: number;
+  pageHeightPx?: number;
+  boxWidthPct?: number;
+  fontSize?: number;
+  lineHeight?: number;
+}): number {
+  const pageW = Math.max(240, params.pageWidthPx ?? 620);
+  const pageH = Math.max(320, params.pageHeightPx ?? 802);
+  const widthPct = Math.max(20, Math.min(100, params.boxWidthPct ?? 80));
+  const fontSize = Math.max(8, Math.min(160, params.fontSize ?? 18));
+  const lineHeight = Math.max(1.0, Math.min(3.0, params.lineHeight ?? 1.45));
+
+  const usableW = pageW * (widthPct / 100) - 12;
+  const usableH = pageH * 0.88;
+  const avgCharW = Math.max(4.5, fontSize * 0.54);
+  const lineH = fontSize * lineHeight;
+
+  const charsPerLine = Math.max(12, Math.floor(usableW / avgCharW));
+  const linesPerPage = Math.max(6, Math.floor(usableH / lineH));
+  return Math.max(180, Math.round(charsPerLine * linesPerPage * 0.92));
+}
+
+export type ListModeType = 'none' | 'bullet' | 'number' | 'alpha';
+
+function formatAlphaIndex(idx: number): string {
+  // 0 -> a, 25 -> z, 26 -> aa
+  let n = Math.max(0, Math.floor(idx));
+  let out = '';
+  do {
+    out = String.fromCharCode(97 + (n % 26)) + out;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return out;
+}
+
+function parseAlphaIndex(letters: string): number {
+  const clean = letters.toLowerCase().replace(/[^a-z]/g, '');
+  if (!clean) return -1;
+  let val = 0;
+  for (let i = 0; i < clean.length; i++) {
+    val = val * 26 + (clean.charCodeAt(i) - 96);
+  }
+  return val - 1;
+}
+
+/**
+ * Given the current text and caret position before Enter is pressed, return the next
+ * list prefix (e.g. `• `, `2. `, `b. `) to insert automatically when `listMode` is active.
+ */
+export function getNextListPrefix(
+  listMode: ListModeType | undefined,
+  text: string,
+  caretPos: number,
+): string | null {
+  if (!listMode || listMode === 'none') return null;
+  const safeCaret = Math.max(0, Math.min(text.length, caretPos));
+  const before = text.slice(0, safeCaret);
+  const lineStart = before.lastIndexOf('\n') + 1;
+  const currentLine = before.slice(lineStart);
+
+  if (listMode === 'bullet') {
+    return '• ';
+  }
+  if (listMode === 'number') {
+    const match = currentLine.match(/^\s*(\d+)[.)]\s+/);
+    const nextNum = match ? Number.parseInt(match[1], 10) + 1 : 1;
+    return `${nextNum}. `;
+  }
+  if (listMode === 'alpha') {
+    const match = currentLine.match(/^\s*([a-zA-Z]+)[.)]\s+/);
+    const prevIdx = match ? parseAlphaIndex(match[1]) : -1;
+    return `${formatAlphaIndex(prevIdx + 1)}. `;
+  }
+  return null;
+}
+
+/** Toggle or apply a list prefix style across all non-empty lines in `text`. */
+export function applyListModeToText(text: string, mode: ListModeType): string {
+  const lines = String(text ?? '').split('\n');
+  const stripPrefix = (line: string) =>
+    line.replace(/^(?:•\s+|-\s+|\*\s+|\d+[.)]\s+|[a-zA-Z]{1,3}[.)]\s+)/, '');
+
+  if (mode === 'none') {
+    return lines.map(stripPrefix).join('\n');
+  }
+  let counter = 0;
+  return lines
+    .map((raw) => {
+      const clean = stripPrefix(raw);
+      if (lines.length > 1 && clean.trim() === '') return raw;
+      if (mode === 'bullet') return `• ${clean}`;
+      if (mode === 'number') {
+        counter += 1;
+        return `${counter}. ${clean}`;
+      }
+      const prefix = `${formatAlphaIndex(counter)}. `;
+      counter += 1;
+      return `${prefix}${clean}`;
+    })
+    .join('\n');
+}

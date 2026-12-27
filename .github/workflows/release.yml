@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.0.1)"
+        description: "Release version tag (e.g. v2.0.2)"
         required: false
-        default: ""
+        default: "v2.0.2"
 
 permissions:
   contents: write
@@ -110,6 +110,15 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           SAFE_TAG="${{ needs.prepare-meta.outputs.safe_tag }}"
+          CLEAN_VER="${SAFE_TAG#v}"
+          IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${CLEAN_VER%%-*}"
+          V_MAJ="${V_MAJ:-2}"
+          V_MIN="${V_MIN:-0}"
+          V_PAT="${V_PAT:-2}"
+          VER_CODE=$(( V_MAJ * 10000 + V_MIN * 100 + V_PAT ))
+          echo "Patching Android versionCode=${VER_CODE}, versionName=${CLEAN_VER}"
+          sed -i -E "s/versionCode[[:space:]]+[0-9]+/versionCode ${VER_CODE}/" android/app/build.gradle
+          sed -i -E "s/versionName[[:space:]]+\"[^\"]*\"/versionName \"${CLEAN_VER}\"/" android/app/build.gradle
           echo "sdk.dir=${ANDROID_SDK_ROOT}" > android/local.properties
           cd android
           chmod +x gradlew
@@ -133,6 +142,10 @@ jobs:
               rm -f release.keystore
               APK_OUT="app/build/outputs/apk/release/app-release-signed.apk"
             fi
+          fi
+          APKSIGNER="${ANDROID_SDK_ROOT}/build-tools/35.0.0/apksigner"
+          if [ -x "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "${APK_OUT}"
           fi
           cd ..
           cp "android/${APK_OUT}" "release_assets/SwindleForge-${SAFE_TAG}.apk"
@@ -187,8 +200,15 @@ jobs:
           cd desktop-stage
           npm install --no-save electron electron-builder
           npx electron-builder --win portable zip --x64
-          cp out/SwindleForge*.exe "../release_assets/SwindleForge-Windows-Portable-${SAFE_TAG}.exe" || true
-          cp out/*win*.zip "../release_assets/SwindleForge-Windows-Portable-${SAFE_TAG}.zip" || true
+          ls -la out/
+          EXE_FILE="$(find out -maxdepth 2 -name '*.exe' ! -name '*uninstaller*' | head -n1)"
+          if [ -n "$EXE_FILE" ]; then
+            cp "$EXE_FILE" "../release_assets/SwindleForge-Windows-Portable-${SAFE_TAG}.exe"
+          fi
+          ZIP_FILE="$(find out -maxdepth 2 -name '*win*.zip' | head -n1)"
+          if [ -n "$ZIP_FILE" ]; then
+            cp "$ZIP_FILE" "../release_assets/SwindleForge-Windows-Portable-${SAFE_TAG}.zip"
+          fi
 
       - name: Upload Windows Portable artifact
         uses: actions/upload-artifact@v4
@@ -321,10 +341,13 @@ jobs:
         with:
           tag_name: ${{ needs.prepare-meta.outputs.tag }}
           name: SwindleForge ${{ needs.prepare-meta.outputs.tag }}
+          draft: false
+          prerelease: false
+          make_latest: "true"
           generate_release_notes: true
           body: |
             ### SwindleForge Multi-Platform Builds (${{ needs.prepare-meta.outputs.tag }})
-            - **Android APK**: Offline-bundled APK (`SwindleForge-*.apk`)
+            - **Android APK**: Offline-bundled APK (`SwindleForge-*.apk`). *If Android says "App not installed as package appears to be invalid", back up your project folder, uninstall the older Swindle APK once (different signing key), then install this new APK.*
             - **Windows Portable**: Run directly without installing (`SwindleForge-Windows-Portable-*.exe` / `.zip`)
             - **macOS**: Desktop app (`SwindleForge-macOS-*.dmg` / `.zip` — right-click → Open if unsigned)
             - **iOS (Unsigned IPA)**: Requires sideloading (AltStore/Sideloadly) or signing with an Apple Developer account in Xcode

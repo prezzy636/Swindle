@@ -142,6 +142,13 @@ export function build3DScene(layer: Layer): Rendered3DScene {
   const faceColors = (layer.faceColors || {}) as Record<string, string>;
   const hiddenSet = new Set(Array.isArray(layer.hiddenFaces) ? layer.hiddenFaces : []);
   const selectedSet = new Set(Array.isArray(layer.selectedFaces) ? layer.selectedFaces : []);
+  const vOffsets = (layer.vertexOffsets || {}) as Record<string, { x: number; y: number; z: number }>;
+
+  const applyOffset = (id: string, v: Vec3): Vec3 => {
+    const o = vOffsets[id];
+    if (!o) return v;
+    return { x: v.x + (o.x || 0), y: v.y + (o.y || 0), z: v.z + (o.z || 0) };
+  };
 
   const faces: Rendered3DFace[] = [];
   const vertices: Array<{ id: string; x: number; y: number; z: number }> = [];
@@ -157,7 +164,7 @@ export function build3DScene(layer: Layer): Rendered3DScene {
       { x: 1, y: -1, z: 1 },   // 5
       { x: 1, y: 1, z: 1 },    // 6
       { x: -1, y: 1, z: 1 },   // 7
-    ];
+    ].map((v, idx) => applyOffset(`v${idx}`, v));
     const rv = rawVerts.map((v) => rotatePoint(v, rx, ry, rz));
     const pv = rv.map((v) => project(v, 24));
     pv.forEach((p, idx) => vertices.push({ id: `v${idx}`, x: p.x, y: p.y, z: p.z }));
@@ -203,8 +210,8 @@ export function build3DScene(layer: Layer): Rendered3DScene {
       const a = (i / segs) * Math.PI * 2;
       const cx = Math.cos(a) * 0.92;
       const cz = Math.sin(a) * 0.92;
-      topRaw.push({ x: cx, y: -1.05, z: cz });
-      botRaw.push({ x: cx, y: 1.05, z: cz });
+      topRaw.push(applyOffset(`vt${i}`, { x: cx, y: -1.05, z: cz }));
+      botRaw.push(applyOffset(`vb${i}`, { x: cx, y: 1.05, z: cz }));
     }
     const rTop = topRaw.map((v) => rotatePoint(v, rx, ry, rz));
     const rBot = botRaw.map((v) => rotatePoint(v, rx, ry, rz));
@@ -379,3 +386,98 @@ export function build3DShapeInnerSvg(layer: Layer): string {
 
   return `<g>${faceSvg}${wireSvg}${vertSvg}</g>`;
 }
+
+/** Return vertex IDs and outward push/pull normal vector for a cube or cylinder face/edge/vertex. */
+export function get3DFacePushInfo(
+  shape: Layer['shape'],
+  faceId: string,
+): { vertexIds: string[]; normal: Vec3 } {
+  if (shape === 'cylinder') {
+    const segs = 12;
+    if (faceId === 'top') {
+      return {
+        vertexIds: Array.from({ length: segs }, (_, i) => `vt${i}`),
+        normal: { x: 0, y: -1, z: 0 },
+      };
+    }
+    if (faceId === 'bottom') {
+      return {
+        vertexIds: Array.from({ length: segs }, (_, i) => `vb${i}`),
+        normal: { x: 0, y: 1, z: 0 },
+      };
+    }
+    const sideMatch = faceId.match(/^side-(\d+)$/);
+    if (sideMatch) {
+      const targetSide = Number.parseInt(sideMatch[1], 10);
+      const ids: string[] = [];
+      let sx = 0;
+      let sz = 0;
+      let count = 0;
+      for (let i = 0; i < segs; i++) {
+        if (i % 8 === targetSide) {
+          const ni = (i + 1) % segs;
+          ids.push(`vt${i}`, `vt${ni}`, `vb${i}`, `vb${ni}`);
+          const a = ((i + 0.5) / segs) * Math.PI * 2;
+          sx += Math.cos(a);
+          sz += Math.sin(a);
+          count += 1;
+        }
+      }
+      const len = Math.hypot(sx, sz) || 1;
+      return {
+        vertexIds: Array.from(new Set(ids)),
+        normal: { x: count ? sx / len : 1, y: 0, z: count ? sz / len : 0 },
+      };
+    }
+    return { vertexIds: [], normal: { x: 0, y: 0, z: 1 } };
+  }
+
+  // Cube default
+  switch (faceId) {
+    case 'front':
+      return { vertexIds: ['v4', 'v5', 'v6', 'v7'], normal: { x: 0, y: 0, z: 1 } };
+    case 'back':
+      return { vertexIds: ['v0', 'v1', 'v2', 'v3'], normal: { x: 0, y: 0, z: -1 } };
+    case 'top':
+      return { vertexIds: ['v0', 'v1', 'v4', 'v5'], normal: { x: 0, y: -1, z: 0 } };
+    case 'bottom':
+      return { vertexIds: ['v2', 'v3', 'v6', 'v7'], normal: { x: 0, y: 1, z: 0 } };
+    case 'right':
+      return { vertexIds: ['v1', 'v2', 'v5', 'v6'], normal: { x: 1, y: 0, z: 0 } };
+    case 'left':
+      return { vertexIds: ['v0', 'v3', 'v4', 'v7'], normal: { x: -1, y: 0, z: 0 } };
+    default:
+      return { vertexIds: [], normal: { x: 0, y: 0, z: 1 } };
+  }
+}
+
+/**
+ * Push, pull, or extrude the selected faces on a 3D shape along each face's outward normal,
+ * returning an updated `vertexOffsets` map while keeping all untouched vertices intact.
+ */
+export function computePushPullOffsets(
+  layer: Layer,
+  selectedFaces: string[],
+  amount: number,
+): Record<string, Vec3> {
+  const next: Record<string, Vec3> = {};
+  const existing = (layer.vertexOffsets || {}) as Record<string, Vec3>;
+  for (const [k, v] of Object.entries(existing)) {
+    next[k] = { x: v.x || 0, y: v.y || 0, z: v.z || 0 };
+  }
+  const shape = layer.shape || 'cube';
+  const targets = selectedFaces.length > 0 ? selectedFaces : [];
+  for (const fid of targets) {
+    const info = get3DFacePushInfo(shape, fid);
+    for (const vid of info.vertexIds) {
+      const cur = next[vid] || { x: 0, y: 0, z: 0 };
+      next[vid] = {
+        x: Number(Math.max(-1.8, Math.min(1.8, cur.x + info.normal.x * amount)).toFixed(3)),
+        y: Number(Math.max(-1.8, Math.min(1.8, cur.y + info.normal.y * amount)).toFixed(3)),
+        z: Number(Math.max(-1.8, Math.min(1.8, cur.z + info.normal.z * amount)).toFixed(3)),
+      };
+    }
+  }
+  return next;
+}
+

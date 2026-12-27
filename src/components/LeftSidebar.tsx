@@ -6,10 +6,13 @@ import {
   BookMarked,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Eye,
   EyeOff,
   FilePlus2,
+  Folder,
   FolderOpen,
   GripVertical,
   HardDrive,
@@ -19,7 +22,9 @@ import {
   Lock,
   PenTool,
   Plus,
+  RefreshCw,
   Shapes,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Type,
@@ -39,7 +44,7 @@ import {
   type UploadedFont,
 } from '../core/model';
 import { resolveProjectFileName } from '../core/projectFolder';
-import { SHAPE_OPTIONS } from '../core/shapes';
+import { SHAPE_OPTIONS, SYMBOL_ARROWS, SYMBOL_MARKS } from '../core/shapes';
 import {
   normalizeStoryBible,
   STORY_BIBLE_CATEGORIES,
@@ -65,6 +70,7 @@ interface LeftSidebarProps {
   uploadedFonts: UploadedFont[];
   onAddText: (variant: 'heading' | 'body') => void;
   onAddShape: (kind: ShapeKind, is3D?: boolean) => void;
+  onAddSymbol?: (symbol: string) => void;
   onAddPanel: () => void;
   onStartDraw: () => void;
   onTriggerImageUpload: () => void;
@@ -73,12 +79,20 @@ interface LeftSidebarProps {
   onInsertAsset: (asset: StarterAsset) => void;
   onDeleteUploadedAsset?: (id: string) => void;
   onSelectLayer: (id: string) => void;
+  onUpdateLayer?: (id: string, patch: Partial<Layer>, recordUndo?: boolean) => void;
+  onInspectLayer?: (id: string) => void;
   onToggleVisible: (id: string) => void;
   onToggleLock: (id: string) => void;
   onReorderLayer: (id: string, dir: 'up' | 'down') => void;
   onMoveLayerToIndex?: (id: string, toActualIdx: number) => void;
   onDuplicateLayer: (id: string) => void;
   onDeleteLayer: (id: string) => void;
+  onReplaceLayer?: (id: string) => void;
+  onBulkDeleteLayers?: (ids: string[]) => void;
+  onBulkToggleLockLayers?: (ids: string[]) => void;
+  onGroupLayers?: (ids: string[]) => void;
+  onUngroupLayer?: (groupId: string) => void;
+  onToggleGroupCollapsed?: (groupId: string) => void;
   onSelectPage: (index: number) => void;
   onAddPage: () => void;
   onDuplicatePage: (index: number) => void;
@@ -119,8 +133,10 @@ const SidebarPagePreview = memo(function SidebarPagePreview({
       }}
       className="relative shrink-0 overflow-hidden rounded-[2px] ring-1 ring-black/15"
     >
-      {page.layers.map((l) =>
-        l.visible === false ? null : (
+      {page.layers.map((l) => {
+        if (l.visible === false) return null;
+        const clip = l.type === 'image' || l.type === 'panel';
+        return (
           <div
             key={l.id}
             style={{
@@ -129,12 +145,12 @@ const SidebarPagePreview = memo(function SidebarPagePreview({
               width: `${l.w}%`,
               height: `${l.h}%`,
             }}
-            className="absolute overflow-hidden"
+            className={`absolute ${clip ? 'overflow-hidden' : 'overflow-visible'}`}
           >
             <LayerContent layer={l} scale={38 / 620} />
           </div>
-        ),
-      )}
+        );
+      })}
     </div>
   );
 });
@@ -163,6 +179,7 @@ export const LeftSidebar = memo(function LeftSidebar({
   uploadedFonts,
   onAddText,
   onAddShape,
+  onAddSymbol,
   onAddPanel,
   onStartDraw,
   onTriggerImageUpload,
@@ -171,12 +188,20 @@ export const LeftSidebar = memo(function LeftSidebar({
   onInsertAsset,
   onDeleteUploadedAsset,
   onSelectLayer,
+  onUpdateLayer,
+  onInspectLayer,
   onToggleVisible,
   onToggleLock,
   onReorderLayer,
   onMoveLayerToIndex,
   onDuplicateLayer,
   onDeleteLayer,
+  onReplaceLayer,
+  onBulkDeleteLayers,
+  onBulkToggleLockLayers,
+  onGroupLayers,
+  onUngroupLayer,
+  onToggleGroupCollapsed,
   onSelectPage,
   onAddPage,
   onDuplicatePage,
@@ -219,6 +244,24 @@ export const LeftSidebar = memo(function LeftSidebar({
   const [dragOverPageIdx, setDragOverPageIdx] = useState<number | null>(null);
   const [dragRailTabIdx, setDragRailTabIdx] = useState<number | null>(null);
   const pageListRef = useRef<HTMLDivElement | null>(null);
+
+  // Layers tab overhaul: inline double-click properties, long-press menu, multi-select
+  const [expandedLayerId, setExpandedLayerId] = useState<string | null>(null);
+  const [layerRowMenuId, setLayerRowMenuId] = useState<string | null>(null);
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);
+  const layerRowHoldTimerRef = useRef<number | null>(null);
+  const autoScrollDuringDrag = (el: HTMLElement | null, clientY: number) => {
+    let scroller: HTMLElement | null = el?.parentElement || null;
+    while (scroller && scroller.scrollHeight <= scroller.clientHeight) {
+      scroller = scroller.parentElement;
+    }
+    if (!scroller) return;
+    const rect = scroller.getBoundingClientRect();
+    const edge = 48;
+    if (clientY < rect.top + edge) scroller.scrollTop -= 12;
+    else if (clientY > rect.bottom - edge) scroller.scrollTop += 12;
+  };
 
   const orderedRailItems = useMemo(() => {
     if (!toolTabOrder || toolTabOrder.length === 0) return RAIL_ITEMS;
@@ -523,6 +566,40 @@ export const LeftSidebar = memo(function LeftSidebar({
                 </div>
               </div>
 
+              {onAddSymbol && (
+                <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-4 space-y-2.5">
+                  <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                    Symbols &amp; Arrows
+                  </h3>
+                  <div className="grid grid-cols-6 gap-1">
+                    {SYMBOL_ARROWS.map((sym) => (
+                      <button
+                        key={`arrow-${sym}`}
+                        type="button"
+                        aria-label={`Insert symbol ${sym}`}
+                        data-symbol-btn={sym}
+                        onClick={() => onAddSymbol(sym)}
+                        className="flex h-8 items-center justify-center rounded border border-neutral-200/80 dark:border-white/[0.08] bg-neutral-50/60 dark:bg-white/[0.03] text-sm font-semibold text-neutral-800 dark:text-neutral-100 hover:border-[#d9a45b] hover:bg-[#d9a45b]/15 transition-colors"
+                      >
+                        {sym}
+                      </button>
+                    ))}
+                    {SYMBOL_MARKS.map((sym) => (
+                      <button
+                        key={`mark-${sym}`}
+                        type="button"
+                        aria-label={`Insert symbol ${sym}`}
+                        data-symbol-btn={sym}
+                        onClick={() => onAddSymbol(sym)}
+                        className="flex h-8 items-center justify-center rounded border border-neutral-200/80 dark:border-white/[0.08] bg-neutral-50/60 dark:bg-white/[0.03] text-sm font-semibold text-neutral-800 dark:text-neutral-100 hover:border-[#d9a45b] hover:bg-[#d9a45b]/15 transition-colors"
+                      >
+                        {sym}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-4 space-y-1.5">
                 <button
                   type="button"
@@ -539,26 +616,86 @@ export const LeftSidebar = memo(function LeftSidebar({
             </>
           )}
 
-          {/* LAYERS TAB (with Hold-and-Drag Reordering + Arrow controls) */}
+          {/* LAYERS TAB (Double-click inline edit, Long-press menu, Multi-select, Collapsible Groups, Smooth Drag) */}
           {activeTab === 'layers' && (
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400">
+              <div className="flex items-center justify-between text-[11px] text-neutral-500 dark:text-neutral-400 gap-1">
                 <span>
                   Page {pageIndex + 1} · {page.layers.length}{' '}
                   {page.layers.length === 1 ? 'layer' : 'layers'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => onAddText('body')}
-                  className="font-medium text-[#9a6b2b] dark:text-[#e5b874] hover:underline"
-                >
-                  + Add text
-                </button>
+                <div className="flex items-center gap-2">
+                  {page.layers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMultiSelectMode((v) => !v);
+                        setMultiSelectedIds([]);
+                      }}
+                      className={`font-medium transition-colors ${
+                        multiSelectMode
+                          ? 'text-[#9a6b2b] dark:text-[#FFFC00]'
+                          : 'text-neutral-500 hover:text-neutral-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {multiSelectMode ? 'Done' : 'Select'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onAddText('body')}
+                    className="font-medium text-[#9a6b2b] dark:text-[#e5b874] hover:underline"
+                  >
+                    + Add text
+                  </button>
+                </div>
               </div>
 
-              {page.layers.length > 1 && (
+              {multiSelectMode && (
+                <div className="flex flex-wrap items-center gap-1 rounded-lg border border-[#d9a45b]/50 bg-[#d9a45b]/10 p-1.5 text-[10px]">
+                  <span className="font-semibold text-[#9a6b2b] dark:text-[#e5b874] px-1">
+                    {multiSelectedIds.length} selected
+                  </span>
+                  <button
+                    type="button"
+                    disabled={multiSelectedIds.length < 2 || !onGroupLayers}
+                    onClick={() => {
+                      onGroupLayers?.(multiSelectedIds);
+                      setMultiSelectedIds([]);
+                      setMultiSelectMode(false);
+                    }}
+                    className="rounded bg-white/80 dark:bg-white/10 px-2 py-0.5 font-medium hover:bg-[#d9a45b]/25 disabled:opacity-40"
+                  >
+                    Group
+                  </button>
+                  <button
+                    type="button"
+                    disabled={multiSelectedIds.length === 0 || !onBulkToggleLockLayers}
+                    onClick={() => {
+                      onBulkToggleLockLayers?.(multiSelectedIds);
+                    }}
+                    className="rounded bg-white/80 dark:bg-white/10 px-2 py-0.5 font-medium hover:bg-[#d9a45b]/25 disabled:opacity-40"
+                  >
+                    Lock/Unlock
+                  </button>
+                  <button
+                    type="button"
+                    disabled={multiSelectedIds.length === 0 || !onBulkDeleteLayers}
+                    onClick={() => {
+                      onBulkDeleteLayers?.(multiSelectedIds);
+                      setMultiSelectedIds([]);
+                      setMultiSelectMode(false);
+                    }}
+                    className="rounded bg-red-500/15 px-2 py-0.5 font-medium text-red-600 dark:text-red-400 hover:bg-red-500/25 disabled:opacity-40"
+                  >
+                    Delete
+                  </button>
+                </div>
+              )}
+
+              {page.layers.length > 1 && !multiSelectMode && (
                 <p className="text-[10px] text-neutral-400 dark:text-neutral-500">
-                  Hold <span className="font-semibold">⋮⋮</span> to drag layers or use ↑ / ↓ arrows.
+                  Hold <span className="font-semibold">⋮⋮</span> to drag · Double-click row to edit · Long-press for menu.
                 </p>
               )}
 
@@ -568,142 +705,352 @@ export const LeftSidebar = memo(function LeftSidebar({
                 </div>
               ) : (
                 <ul ref={layerListRef} className="space-y-1">
-                  {reversedLayers.map((layer: Layer, revIdx) => {
-                    const active = layer.id === selectedId;
-                    const actualIdx = page.layers.length - 1 - revIdx;
-                    const isDraggingThis = dragLayerId === layer.id;
-                    const isDropTarget = dragLayerId !== null && dragOverRevIdx === revIdx && !isDraggingThis;
+                  {(() => {
+                    const renderedGroupIds = new Set<string>();
+                    const groupsMap = page.layerGroups || {};
+                    const renderLayerRow = (layer: Layer, revIdx: number, indented = false) => {
+                      const active = layer.id === selectedId;
+                      const actualIdx = page.layers.length - 1 - revIdx;
+                      const isDraggingThis = dragLayerId === layer.id;
+                      const isDropTarget =
+                        dragLayerId !== null && dragOverRevIdx === revIdx && !isDraggingThis;
+                      const isChecked = multiSelectedIds.includes(layer.id);
+                      const isInlineOpen = expandedLayerId === layer.id;
+                      const isRowMenuOpen = layerRowMenuId === layer.id;
 
-                    return (
-                      <li
-                        key={layer.id}
-                        data-rev-idx={revIdx}
-                        className={`flex items-center gap-1 rounded-md border px-1.5 py-1.5 transition-colors ${
-                          isDraggingThis
-                            ? 'border-[#d9a45b] bg-[#d9a45b]/20 shadow-md'
-                            : isDropTarget
-                              ? 'border-t-2 border-t-[#d9a45b] border-transparent bg-[#d9a45b]/10'
-                              : active
-                                ? 'border-[#d9a45b] bg-[#d9a45b]/10'
-                                : 'border-transparent hover:bg-neutral-100 dark:hover:bg-white/[0.04]'
-                        }`}
-                      >
-                        {page.layers.length > 1 && onMoveLayerToIndex && (
-                          <button
-                            type="button"
-                            aria-label={`Drag ${layer.name} to reorder`}
-                            title="Hold and drag to reorder layer"
-                            style={{ touchAction: 'none' }}
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              layerDragStartYRef.current = e.clientY;
-                              const target = e.currentTarget;
-                              try {
-                                target.setPointerCapture(e.pointerId);
-                              } catch {
-                                // ignore
-                              }
-                              setDragLayerId(layer.id);
-                              setDragOverRevIdx(revIdx);
-                            }}
-                            onPointerMove={(e) => {
-                              if (dragLayerId !== layer.id || !layerListRef.current) return;
-                              const items = Array.from(
-                                layerListRef.current.querySelectorAll('[data-rev-idx]'),
-                              ) as HTMLElement[];
-                              let closestIdx = revIdx;
-                              let closestDist = Infinity;
-                              for (const el of items) {
-                                const r = el.getBoundingClientRect();
-                                const mid = r.top + r.height / 2;
-                                const d = Math.abs(e.clientY - mid);
-                                if (d < closestDist) {
-                                  closestDist = d;
-                                  closestIdx = Number(el.dataset.revIdx ?? revIdx);
+                      return (
+                        <li
+                          key={layer.id}
+                          data-rev-idx={revIdx}
+                          className={`rounded-md border transition-colors ${indented ? 'ml-4' : ''} ${
+                            isDraggingThis
+                              ? 'border-[#d9a45b] bg-[#d9a45b]/20 shadow-md'
+                              : isDropTarget
+                                ? 'border-t-2 border-t-[#d9a45b] border-transparent bg-[#d9a45b]/10'
+                                : active
+                                  ? 'border-[#d9a45b] bg-[#d9a45b]/10'
+                                  : 'border-transparent hover:bg-neutral-100 dark:hover:bg-white/[0.04]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1 px-1.5 py-1.5">
+                            {multiSelectMode ? (
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                aria-label={`Select ${layer.name}`}
+                                onChange={(e) => {
+                                  setMultiSelectedIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, layer.id]
+                                      : prev.filter((id) => id !== layer.id),
+                                  );
+                                }}
+                                className="h-3.5 w-3.5 accent-[#d9a45b] shrink-0"
+                              />
+                            ) : (
+                              page.layers.length > 1 &&
+                              onMoveLayerToIndex && (
+                                <button
+                                  type="button"
+                                  aria-label={`Drag ${layer.name} to reorder`}
+                                  title="Hold and drag to reorder layer"
+                                  style={{ touchAction: 'none' }}
+                                  onPointerDown={(e) => {
+                                    e.stopPropagation();
+                                    layerDragStartYRef.current = e.clientY;
+                                    try {
+                                      e.currentTarget.setPointerCapture(e.pointerId);
+                                    } catch {
+                                      // ignore
+                                    }
+                                    setDragLayerId(layer.id);
+                                    setDragOverRevIdx(revIdx);
+                                  }}
+                                  onPointerMove={(e) => {
+                                    if (dragLayerId !== layer.id || !layerListRef.current) return;
+                                    autoScrollDuringDrag(layerListRef.current, e.clientY);
+                                    const items = Array.from(
+                                      layerListRef.current.querySelectorAll('[data-rev-idx]'),
+                                    ) as HTMLElement[];
+                                    let closestIdx = revIdx;
+                                    let closestDist = Infinity;
+                                    for (const el of items) {
+                                      const r = el.getBoundingClientRect();
+                                      const mid = r.top + r.height / 2;
+                                      const d = Math.abs(e.clientY - mid);
+                                      if (d < closestDist) {
+                                        closestDist = d;
+                                        closestIdx = Number(el.dataset.revIdx ?? revIdx);
+                                      }
+                                    }
+                                    setDragOverRevIdx(closestIdx);
+                                  }}
+                                  onPointerUp={() => {
+                                    if (dragLayerId === layer.id && dragOverRevIdx !== null) {
+                                      const targetActualIdx = page.layers.length - 1 - dragOverRevIdx;
+                                      if (targetActualIdx !== actualIdx) {
+                                        onMoveLayerToIndex(layer.id, targetActualIdx);
+                                      }
+                                    }
+                                    setDragLayerId(null);
+                                    setDragOverRevIdx(null);
+                                  }}
+                                  onPointerCancel={() => {
+                                    setDragLayerId(null);
+                                    setDragOverRevIdx(null);
+                                  }}
+                                  className="cursor-grab active:cursor-grabbing p-1 text-neutral-400 hover:text-[#d9a45b]"
+                                >
+                                  <GripVertical className="h-3.5 w-3.5" />
+                                </button>
+                              )
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onToggleVisible(layer.id)}
+                              aria-label={layer.visible === false ? `Show ${layer.name}` : `Hide ${layer.name}`}
+                              className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
+                            >
+                              {layer.visible === false ? (
+                                <EyeOff className="h-3.5 w-3.5 opacity-60" />
+                              ) : (
+                                <Eye className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (multiSelectMode) {
+                                  setMultiSelectedIds((prev) =>
+                                    prev.includes(layer.id)
+                                      ? prev.filter((id) => id !== layer.id)
+                                      : [...prev, layer.id],
+                                  );
+                                } else {
+                                  onSelectLayer(layer.id);
                                 }
-                              }
-                              setDragOverRevIdx(closestIdx);
-                            }}
-                            onPointerUp={() => {
-                              if (dragLayerId === layer.id && dragOverRevIdx !== null) {
-                                const targetActualIdx = page.layers.length - 1 - dragOverRevIdx;
-                                if (targetActualIdx !== actualIdx) {
-                                  onMoveLayerToIndex(layer.id, targetActualIdx);
+                              }}
+                              onDoubleClick={() => {
+                                onSelectLayer(layer.id);
+                                setExpandedLayerId((cur) => (cur === layer.id ? null : layer.id));
+                              }}
+                              onPointerDown={() => {
+                                if (multiSelectMode) return;
+                                if (layerRowHoldTimerRef.current !== null) {
+                                  window.clearTimeout(layerRowHoldTimerRef.current);
                                 }
-                              }
-                              setDragLayerId(null);
-                              setDragOverRevIdx(null);
-                            }}
-                            onPointerCancel={() => {
-                              setDragLayerId(null);
-                              setDragOverRevIdx(null);
-                            }}
-                            className="cursor-grab active:cursor-grabbing p-1 text-neutral-400 hover:text-[#d9a45b]"
-                          >
-                            <GripVertical className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onToggleVisible(layer.id)}
-                          aria-label={layer.visible === false ? `Show ${layer.name}` : `Hide ${layer.name}`}
-                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
-                        >
-                          {layer.visible === false ? (
-                            <EyeOff className="h-3.5 w-3.5 opacity-60" />
-                          ) : (
-                            <Eye className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onSelectLayer(layer.id)}
-                          className="min-w-0 flex-1 text-left"
-                        >
-                          <div className="truncate text-xs font-medium text-neutral-900 dark:text-neutral-100">
-                            {layer.name}
+                                layerRowHoldTimerRef.current = window.setTimeout(() => {
+                                  layerRowHoldTimerRef.current = null;
+                                  setLayerRowMenuId(layer.id);
+                                }, 480);
+                              }}
+                              onPointerUp={() => {
+                                if (layerRowHoldTimerRef.current !== null) {
+                                  window.clearTimeout(layerRowHoldTimerRef.current);
+                                  layerRowHoldTimerRef.current = null;
+                                }
+                              }}
+                              onPointerLeave={() => {
+                                if (layerRowHoldTimerRef.current !== null) {
+                                  window.clearTimeout(layerRowHoldTimerRef.current);
+                                  layerRowHoldTimerRef.current = null;
+                                }
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setLayerRowMenuId(layer.id);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <div className="truncate text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                                {layer.name}
+                              </div>
+                              <div className="text-[10px] text-neutral-500 dark:text-neutral-400 capitalize">
+                                {layer.type}
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onToggleLock(layer.id)}
+                              aria-label={layer.locked ? `Unlock ${layer.name}` : `Lock ${layer.name}`}
+                              className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
+                            >
+                              {layer.locked ? (
+                                <Lock className="h-3 w-3 text-[#d9a45b]" />
+                              ) : (
+                                <Unlock className="h-3 w-3 opacity-60" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actualIdx >= page.layers.length - 1}
+                              onClick={() => onReorderLayer(layer.id, 'up')}
+                              aria-label={`Bring ${layer.name} forward`}
+                              className="p-0.5 text-neutral-400 hover:text-neutral-900 dark:hover:text-white disabled:opacity-25"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actualIdx <= 0}
+                              onClick={() => onReorderLayer(layer.id, 'down')}
+                              aria-label={`Send ${layer.name} backward`}
+                              className="p-0.5 text-neutral-400 hover:text-neutral-900 dark:hover:text-white disabled:opacity-25"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
                           </div>
-                          <div className="text-[10px] text-neutral-500 dark:text-neutral-400 capitalize">
-                            {layer.type}
-                          </div>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onToggleLock(layer.id)}
-                          aria-label={layer.locked ? `Unlock ${layer.name}` : `Lock ${layer.name}`}
-                          className="p-1 text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
-                        >
-                          {layer.locked ? (
-                            <Lock className="h-3 w-3 text-[#d9a45b]" />
-                          ) : (
-                            <Unlock className="h-3 w-3 opacity-60" />
+
+                          {/* Long-press context popup menu */}
+                          {isRowMenuOpen && (
+                            <div
+                              role="menu"
+                              className="mx-1.5 mb-1.5 flex flex-wrap items-center gap-1 rounded-lg border border-[#d9a45b]/60 bg-white dark:bg-[#171b25] p-1 text-[10px] shadow-md"
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setMultiSelectMode(true);
+                                  setMultiSelectedIds([layer.id]);
+                                  setLayerRowMenuId(null);
+                                }}
+                                className="rounded px-2 py-1 font-medium hover:bg-[#d9a45b]/20"
+                              >
+                                Multi-select
+                              </button>
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setLayerRowMenuId(null);
+                                  onInspectLayer?.(layer.id);
+                                }}
+                                className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium hover:bg-[#d9a45b]/20"
+                              >
+                                <SlidersHorizontal className="h-3 w-3" />
+                                Inspect
+                              </button>
+                              {onReplaceLayer && (
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    setLayerRowMenuId(null);
+                                    onReplaceLayer(layer.id);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium hover:bg-[#d9a45b]/20"
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                  Replace
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                  setLayerRowMenuId(null);
+                                  onDeleteLayer(layer.id);
+                                }}
+                                className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium text-red-600 dark:text-red-400 hover:bg-red-500/15"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setLayerRowMenuId(null)}
+                                className="ml-auto p-1 opacity-60 hover:opacity-100"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </div>
                           )}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={actualIdx >= page.layers.length - 1}
-                          onClick={() => onReorderLayer(layer.id, 'up')}
-                          aria-label={`Bring ${layer.name} forward`}
-                          className="p-0.5 text-neutral-400 hover:text-neutral-900 dark:hover:text-white disabled:opacity-25"
-                        >
-                          <ArrowUp className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={actualIdx <= 0}
-                          onClick={() => onReorderLayer(layer.id, 'down')}
-                          aria-label={`Send ${layer.name} backward`}
-                          className="p-0.5 text-neutral-400 hover:text-neutral-900 dark:hover:text-white disabled:opacity-25"
-                        >
-                          <ArrowDown className="h-3 w-3" />
-                        </button>
-                      </li>
-                    );
-                  })}
+
+                          {/* Double-click inline compact properties editor (stays in Layers tab!) */}
+                          {isInlineOpen && onUpdateLayer && (
+                            <div className="mx-1.5 mb-1.5 space-y-1.5 rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50/80 dark:bg-white/[0.03] p-2 text-[10px]">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-neutral-500 w-10 shrink-0">Name</span>
+                                <input
+                                  type="text"
+                                  value={layer.name}
+                                  onChange={(e) => onUpdateLayer(layer.id, { name: e.target.value }, false)}
+                                  className="min-w-0 flex-1 rounded border border-neutral-200 dark:border-white/15 bg-white dark:bg-[#11141c] px-1.5 py-0.5 text-[11px] focus:border-[#d9a45b] focus:outline-none"
+                                />
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-neutral-500 w-10 shrink-0">Opacity</span>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={100}
+                                  value={Math.round((layer.opacity ?? 1) * 100)}
+                                  onChange={(e) =>
+                                    onUpdateLayer(layer.id, { opacity: Number(e.target.value) / 100 }, false)
+                                  }
+                                  className="flex-1 accent-[#d9a45b]"
+                                />
+                                <span className="w-8 text-right font-mono tabular-nums">
+                                  {Math.round((layer.opacity ?? 1) * 100)}%
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    };
+
+                    return reversedLayers.map((layer: Layer, revIdx) => {
+                      const gid = layer.groupId;
+                      if (!gid) return renderLayerRow(layer, revIdx, false);
+                      if (renderedGroupIds.has(gid)) return null;
+                      renderedGroupIds.add(gid);
+                      const meta = groupsMap[gid] || { name: 'Group', collapsed: false };
+                      const members = reversedLayers
+                        .map((l, idx) => ({ l, idx }))
+                        .filter((x) => x.l.groupId === gid);
+                      return (
+                        <div key={`grp-${gid}`} className="space-y-1">
+                          <div className="flex items-center gap-1 rounded-md border border-neutral-200/80 dark:border-white/10 bg-neutral-100/70 dark:bg-white/[0.04] px-1.5 py-1 text-xs">
+                            <button
+                              type="button"
+                              aria-label={meta.collapsed ? `Expand ${meta.name}` : `Collapse ${meta.name}`}
+                              onClick={() => onToggleGroupCollapsed?.(gid)}
+                              className="p-0.5 text-neutral-500 hover:text-[#d9a45b]"
+                            >
+                              {meta.collapsed ? (
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <Folder className="h-3.5 w-3.5 text-[#d9a45b] shrink-0" />
+                            <span className="flex-1 truncate font-semibold text-neutral-800 dark:text-neutral-100">
+                              {meta.name}
+                            </span>
+                            <span className="text-[10px] text-neutral-400 tabular-nums">
+                              {members.length}
+                            </span>
+                            {onUngroupLayer && (
+                              <button
+                                type="button"
+                                onClick={() => onUngroupLayer(gid)}
+                                className="rounded px-1.5 py-0.5 text-[10px] font-medium text-neutral-500 hover:text-[#d9a45b]"
+                              >
+                                Ungroup
+                              </button>
+                            )}
+                          </div>
+                          {!meta.collapsed && members.map(({ l, idx }) => renderLayerRow(l, idx, true))}
+                        </div>
+                      );
+                    });
+                  })()}
                 </ul>
               )}
 
-              {selectedId && (
+              {selectedId && !multiSelectMode && (
                 <div className="flex items-center gap-2 border-t border-neutral-200/80 dark:border-white/[0.06] pt-3">
                   <button
                     type="button"
@@ -818,6 +1165,7 @@ export const LeftSidebar = memo(function LeftSidebar({
                             }}
                             onPointerMove={(e) => {
                               if (dragPageIdx !== idx || !pageListRef.current) return;
+                              autoScrollDuringDrag(pageListRef.current, e.clientY);
                               const items = Array.from(
                                 pageListRef.current.querySelectorAll('[data-page-idx]'),
                               ) as HTMLElement[];

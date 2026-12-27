@@ -1,7 +1,12 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import type { Layer, TextSpan } from '../core/model';
-import { buildStyledSegments, shiftSpansForTextEdit } from '../core/richText';
+import {
+  buildStyledSegments,
+  getNextListPrefix,
+  isDefaultPlaceholderText,
+  shiftSpansForTextEdit,
+} from '../core/richText';
 import { buildDrawingInnerSvg, buildShapeInnerSvg } from '../core/shapes';
 
 export interface TextSelectionRange {
@@ -220,19 +225,31 @@ function InlineCanvasEditor({
   const selectionRangeRef = useRef<TextSelectionRange | null>(selectionRange ?? null);
   selectionRangeRef.current = selectionRange ?? null;
 
+  const isPlaceholderInitial =
+    Boolean(layer.isPlaceholder) || isDefaultPlaceholderText(layer.text);
+
   // Populate initial content and focus directly inside the book page canvas
   useEffect(() => {
     const el = editRef.current;
     if (!el) return;
-    el.innerHTML = buildInlineRichHtml(layer);
-    lastTextRef.current = layer.text ?? '';
-    lastSpansJsonRef.current = JSON.stringify(layer.textSpans || []);
-    lastLayerIdRef.current = layer.id;
+    if (isPlaceholderInitial) {
+      el.innerHTML = '';
+      lastTextRef.current = '';
+      lastSpansJsonRef.current = '[]';
+      lastLayerIdRef.current = layer.id;
+      el.focus();
+      onSelectionChange?.({ start: 0, end: 0 });
+    } else {
+      el.innerHTML = buildInlineRichHtml(layer);
+      lastTextRef.current = layer.text ?? '';
+      lastSpansJsonRef.current = JSON.stringify(layer.textSpans || []);
+      lastLayerIdRef.current = layer.id;
 
-    el.focus();
-    const len = (layer.text ?? '').length;
-    setSelectionOffsets(el, len, len);
-    onSelectionChange?.({ start: len, end: len });
+      el.focus();
+      const len = (layer.text ?? '').length;
+      setSelectionOffsets(el, len, len);
+      onSelectionChange?.({ start: len, end: len });
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer.id]);
 
@@ -365,8 +382,37 @@ function InlineCanvasEditor({
         if (e.key === 'Escape') {
           e.stopPropagation();
           onFinishEdit?.();
+          return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey && layer.listMode && layer.listMode !== 'none') {
+          const el = editRef.current;
+          if (!el) return;
+          const offsets = getSelectionOffsets(el) || { start: lastTextRef.current.length, end: lastTextRef.current.length };
+          const curText = readEditablePlainText(el);
+          const prefix = getNextListPrefix(layer.listMode, curText, offsets.start);
+          if (prefix) {
+            e.preventDefault();
+            e.stopPropagation();
+            const before = curText.slice(0, offsets.start);
+            const after = curText.slice(offsets.end);
+            const nextText = `${before}\n${prefix}${after}`;
+            const nextCaret = before.length + 1 + prefix.length;
+            const shiftedSpans = shiftSpansForTextEdit(lastTextRef.current, nextText, layer.textSpans);
+            lastTextRef.current = nextText;
+            lastSpansJsonRef.current = JSON.stringify(shiftedSpans);
+            el.innerHTML = escapeHtml(nextText).replace(/\n/g, '<br>');
+            setSelectionOffsets(el, nextCaret, nextCaret);
+            onTextChange(nextText, shiftedSpans);
+            onSelectionChange?.({ start: nextCaret, end: nextCaret });
+            emitOverflowCheck(el, nextText);
+          }
         }
       }}
+      data-placeholder={
+        isPlaceholderInitial
+          ? layer.text || 'Type your text here…'
+          : undefined
+      }
       style={{
         ...style,
         lineHeight: Math.max(layer.lineHeight ?? 1.35, 1.35),
@@ -375,7 +421,7 @@ function InlineCanvasEditor({
         userSelect: 'text',
         WebkitUserSelect: 'text',
       }}
-      className="h-full w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent outline-none ring-2 ring-[#d9a45b] ring-offset-2 ring-offset-white/60 rounded-[2px]"
+      className="h-full w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent outline-none ring-2 ring-[#d9a45b] ring-offset-2 ring-offset-white/60 rounded-[2px] empty:before:content-[attr(data-placeholder)] empty:before:opacity-40 empty:before:pointer-events-none"
     />
   );
 }
@@ -507,6 +553,8 @@ export const LayerContent = memo(function LayerContent({
     }
 
     const rawText = layer.text ?? '';
+    const isPlaceholderDisplay =
+      Boolean(layer.isPlaceholder) || isDefaultPlaceholderText(rawText);
     const hasSpans = Array.isArray(layer.textSpans) && layer.textSpans.length > 0;
     const segments = hasSpans
       ? buildStyledSegments(rawText, layer.textSpans, {
@@ -519,12 +567,15 @@ export const LayerContent = memo(function LayerContent({
       : null;
 
     return (
-      <div className="relative h-full w-full">
+      <div className="relative h-full w-full overflow-visible">
         {badgeBackdropStyle && <div data-label-backdrop="" style={badgeBackdropStyle} />}
         <div
           data-layer-text=""
-          style={textStyle}
-          className="relative z-[1] h-full w-full overflow-hidden whitespace-pre-wrap break-words select-none"
+          style={{
+            ...textStyle,
+            ...(isPlaceholderDisplay ? { opacity: 0.55 } : {}),
+          }}
+          className="relative z-[1] h-full w-full overflow-visible whitespace-pre-wrap break-words select-none"
         >
           {segments
             ? segments.map((seg) => (
