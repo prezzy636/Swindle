@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Ban, Pipette } from 'lucide-react';
+import { isValidHex, normalizeHex6 } from '../core/color';
+import { ProColorWheelModal } from './ProColorWheelModal';
 
 interface ColorControlProps {
   label: string;
@@ -23,24 +25,9 @@ const DEFAULT_SWATCHES = [
   '#7c3aed',
 ];
 
-function isValidHex(val: string): boolean {
-  return /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(val.trim());
-}
-
-/** Expand `#abc` to `#aabbcc` so native `<input type="color">` always accepts the value cleanly. */
-function normalizeHex6(val: string): string {
-  const trimmed = val.trim();
-  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase();
-  if (/^#[0-9a-f]{3}$/i.test(trimmed)) {
-    const [, r, g, b] = trimmed.split('');
-    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
-  }
-  return '#d9a45b';
-}
-
 /**
  * Compact Inspector Color Control supporting swatches, editable `#hex`,
- * native color wheel, optional `'none'` transparent fill/stroke, and Canvas Eyedropper sampling.
+ * Pro Spin Color Wheel modal, optional `'none'` transparent fill/stroke, and Canvas Eyedropper sampling.
  */
 export function ColorControl({
   label,
@@ -54,6 +41,7 @@ export function ColorControl({
   const isNone = value === 'none';
   const pickerHex = isNone ? '#d9a45b' : normalizeHex6(value || '#d9a45b');
   const [hexDraft, setHexDraft] = useState<string>(isNone ? 'none' : value || '#d9a45b');
+  const [wheelOpen, setWheelOpen] = useState(false);
 
   useEffect(() => {
     setHexDraft(isNone ? 'none' : value || '#d9a45b');
@@ -97,13 +85,23 @@ export function ColorControl({
               <Pipette className="h-3 w-3" />
             </button>
           )}
-          <input
-            type="color"
+          <button
+            type="button"
+            data-open-color-wheel=""
+            onClick={() => setWheelOpen(true)}
             aria-label={`${label} color picker`}
-            value={pickerHex}
-            onChange={(e) => onChange(e.target.value)}
-            className="h-6 w-7 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
-          />
+            title={`Open spin color wheel for ${label}`}
+            className="h-6 w-7 shrink-0 cursor-pointer rounded border border-neutral-300 dark:border-white/25 p-0.5 bg-neutral-100 dark:bg-white/10 hover:border-[#d9a45b] transition-colors"
+          >
+            <span
+              style={{
+                background: isNone
+                  ? 'repeating-linear-gradient(45deg,#ccc,#ccc 2px,#fff 2px,#fff 4px)'
+                  : pickerHex,
+              }}
+              className="block h-full w-full rounded-[3px]"
+            />
+          </button>
           <input
             type="text"
             aria-label={`${label} hex value`}
@@ -142,6 +140,15 @@ export function ColorControl({
           );
         })}
       </div>
+
+      <ProColorWheelModal
+        open={wheelOpen}
+        label={label}
+        value={pickerHex}
+        onApply={(hex) => onChange(hex)}
+        onRequestCanvasEyedropper={onToggleEyedropper}
+        onClose={() => setWheelOpen(false)}
+      />
     </div>
   );
 }

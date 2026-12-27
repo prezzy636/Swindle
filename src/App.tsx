@@ -87,7 +87,12 @@ import {
   normalizeUploadedFonts,
   validateBook,
 } from './core/validation';
-import { computeLayoutProfile, type LayoutPreference } from './core/viewport';
+import {
+  computeCenteredVisibleTextBox,
+  computeLayoutProfile,
+  type LayoutPreference,
+  type VisiblePageRect,
+} from './core/viewport';
 import { useViewportMetrics } from './hooks/useViewportMetrics';
 
 const BOOK_STORAGE_KEY = 'storyforge-studio-book-v3';
@@ -416,6 +421,7 @@ export default function App() {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const svgInputRef = useRef<HTMLInputElement | null>(null);
   const projectInputRef = useRef<HTMLInputElement | null>(null);
+  const visibleRectGetterRef = useRef<(() => VisiblePageRect | null) | null>(null);
   const fontInputRef = useRef<HTMLInputElement | null>(null);
   const replaceImageTargetRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -801,6 +807,11 @@ export default function App() {
         'wordSpacing',
         'textBadgeStyle',
         'textBg',
+        'textBgOffsetX',
+        'textBgOffsetY',
+        'textBgPadX',
+        'textBgPadY',
+        'textBgRadius',
         'textBorder',
         'textBorderWidth',
         'textStroke',
@@ -883,42 +894,44 @@ export default function App() {
   const makeTextLayer = (
     variant: 'heading' | 'body',
     coords?: { x: number; y: number },
+    visibleRect?: VisiblePageRect | null,
   ): Layer => {
     const isDarkBg = ['#141c28', '#131d2d', '#1b2333', '#17202c', '#23201e'].includes(
       (page.background || '#fffdf8').toLowerCase(),
     );
+    const box = computeCenteredVisibleTextBox({
+      variant,
+      visibleRect,
+      anchor: coords ? { xPct: coords.x, yPct: coords.y } : null,
+    });
     if (variant === 'heading') {
-      const w = coords ? 64 : 76;
-      const h = 12;
       return {
         id: createId(),
         type: 'text',
         name: `Heading ${page.layers.length + 1}`,
-        x: coords ? Math.max(2, Math.min(100 - w, coords.x)) : 12,
-        y: coords ? Math.max(2, Math.min(100 - h, coords.y)) : 16,
-        w,
-        h,
+        x: box.x,
+        y: box.y,
+        w: box.w,
+        h: box.h,
         text: 'Chapter Heading',
         fontFamily: '"Fraunces", Georgia, serif',
         fontSize: 38,
         lineHeight: 1.12,
         bold: true,
-        align: coords ? 'left' : 'center',
+        align: 'center',
         fill: isDarkBg ? '#f7f1e6' : '#1d2028',
         opacity: 1,
         visible: true,
       };
     }
-    const w = coords ? 64 : 72;
-    const h = 18;
     return {
       id: createId(),
       type: 'text',
       name: `Text ${page.layers.length + 1}`,
-      x: coords ? Math.max(2, Math.min(100 - w, coords.x)) : 14,
-      y: coords ? Math.max(2, Math.min(100 - h, coords.y)) : 36,
-      w,
-      h,
+      x: box.x,
+      y: box.y,
+      w: box.w,
+      h: box.h,
       text: 'Double-click to edit your story text right on the page.',
       fontFamily: '"Plus Jakarta Sans", system-ui, sans-serif',
       fontSize: 18,
@@ -931,17 +944,42 @@ export default function App() {
   };
 
   const handleAddText = (variant: 'heading' | 'body') => {
-    const layer = makeTextLayer(variant);
+    const visibleRect = visibleRectGetterRef.current?.() ?? null;
+    const layer = makeTextLayer(variant, undefined, visibleRect);
     handleAddLayer(layer);
     setMobileLeftOpen(false);
   };
 
-  const handleInsertTextAt = (variant: 'heading' | 'body', xPct: number, yPct: number) => {
-    const layer = makeTextLayer(variant, { x: xPct, y: yPct });
+  const handleInsertTextAt = (
+    variant: 'heading' | 'body',
+    xPct: number,
+    yPct: number,
+    visibleRect?: VisiblePageRect | null,
+  ) => {
+    const rect = visibleRect ?? visibleRectGetterRef.current?.() ?? null;
+    const layer = makeTextLayer(variant, { x: xPct, y: yPct }, rect);
     handleAddLayer(layer);
-    setEditingTextId(layer.id);
+    // Keep newly inserted text cleanly selected & centered instead of slamming open the mobile keyboard
     setMobileLeftOpen(false);
   };
+
+  const handleEditingTextIdChange = useCallback(
+    (nextId: string | null) => {
+      if (editingTextId && nextId === null) {
+        const edited = page.layers.find((l) => l.id === editingTextId && l.type === 'text');
+        if (edited && !(edited.text || '').trim()) {
+          mutatePage(
+            (p) => ({ ...p, layers: p.layers.filter((l) => l.id !== edited.id) }),
+            true,
+          );
+          setSelectedId((cur) => (cur === edited.id ? null : cur));
+          notify('Removed empty text box.');
+        }
+      }
+      setEditingTextId(nextId);
+    },
+    [editingTextId, page.layers, mutatePage, notify],
+  );
 
   const handleAddShape = (kind: ShapeKind, is3D?: boolean) => {
     handleAddLayer({
@@ -1126,14 +1164,16 @@ export default function App() {
     layerId: string,
     match: StoryMentionMatch,
     rawName: string,
+    rawSynopsis?: string,
   ) => {
     const name = rawName.trim();
     if (!name) return;
+    const synopsis = (rawSynopsis || '').trim();
     const entry: StoryBibleEntry = {
       id: createId(),
       category: match.category,
       name,
-      synopsis: '',
+      synopsis,
     };
     setBook((prev) => {
       const current = normalizeStoryBible(prev.storyBible);
@@ -1147,7 +1187,7 @@ export default function App() {
       };
     });
     handleInsertStoryMention(layerId, match, entry);
-    notify(`Added "${name}" to Story Bible.`);
+    notify(`Saved "${name}" to Story Bible (${match.category}).`);
   };
 
   const handleReplaceDrawingFragments = useCallback(
@@ -1718,6 +1758,19 @@ export default function App() {
               setMobileLeftOpen(false);
             }}
             onOpenProjectImport={() => projectInputRef.current?.click()}
+            skipAccessibilityChecks={prefs.skipAccessibilityChecks}
+            ignoredAccessibilityIds={prefs.ignoredAccessibilityIds}
+            onToggleSkipAccessibility={() =>
+              handleUpdatePrefs({ skipAccessibilityChecks: !prefs.skipAccessibilityChecks })
+            }
+            onIgnoreAccessibilityIssue={(issueId) =>
+              handleUpdatePrefs({
+                ignoredAccessibilityIds: prefs.ignoredAccessibilityIds.includes(issueId)
+                  ? prefs.ignoredAccessibilityIds
+                  : [...prefs.ignoredAccessibilityIds, issueId],
+              })
+            }
+            onResetIgnoredAccessibility={() => handleUpdatePrefs({ ignoredAccessibilityIds: [] })}
           />
 
           <CanvasStage
@@ -1737,6 +1790,7 @@ export default function App() {
             uploadedFonts={uploadedFonts}
             storyBible={book.storyBible}
             pendingCaretPos={pendingCaretPos}
+            visibleRectGetterRef={visibleRectGetterRef}
             eyedropperTarget={eyedropperTarget}
             canUndo={historyState.past.length > 0}
             canRedo={historyState.future.length > 0}
@@ -1749,7 +1803,7 @@ export default function App() {
                 setShowStrip(false);
               }
             }}
-            onEditingTextIdChange={setEditingTextId}
+            onEditingTextIdChange={handleEditingTextIdChange}
             onZoomChange={setZoom}
             onToggleGuides={() => setShowGuides((g) => !g)}
             onToggleGridSnap={() => setGridSnap((s) => !s)}
@@ -2101,6 +2155,10 @@ export default function App() {
         onPrint={() => window.print()}
         onTriggerImport={() => projectInputRef.current?.click()}
         onNotify={notify}
+        skipAccessibilityChecks={prefs.skipAccessibilityChecks}
+        onToggleSkipAccessibility={() =>
+          handleUpdatePrefs({ skipAccessibilityChecks: !prefs.skipAccessibilityChecks })
+        }
       />
 
       {/* Text overflow split / continue prompt */}
@@ -2210,7 +2268,7 @@ export default function App() {
             aria-label="Text longer than box"
             className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px]"
           >
-            <div className="w-full max-w-sm rounded-xl border border-[#d9a45b]/50 bg-white dark:bg-[#171b25] p-5 shadow-2xl space-y-3">
+            <div className="sf-panel w-full max-w-sm rounded-xl border border-[#d9a45b]/50 bg-white dark:bg-[#171b25] p-5 shadow-2xl space-y-3">
               <h3
                 className="text-base font-semibold text-neutral-900 dark:text-[#f2f0ec]"
                 style={{ fontFamily: 'var(--font-display)' }}

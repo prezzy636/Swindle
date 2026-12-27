@@ -94,6 +94,11 @@ export interface Layer {
   textBorderWidth?: number;
   textBadgeStyle?: TextBadgeStyle;
   textBg?: string;
+  textBgOffsetX?: number;
+  textBgOffsetY?: number;
+  textBgPadX?: number;
+  textBgPadY?: number;
+  textBgRadius?: number;
   textShadowMode?: TextShadowMode;
   textShadowColor?: string;
   linkedChainId?: string;

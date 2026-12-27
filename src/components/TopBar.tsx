@@ -171,7 +171,7 @@ export function TopBar({
 
       {/* Mobile inline book rename bar */}
       {mobileRenameOpen && (
-        <div className="md:hidden flex items-center gap-2 border-b border-[#d9a45b]/40 bg-white dark:bg-[#171b25] px-3 py-2 shadow-md">
+        <div className="sf-panel md:hidden flex items-center gap-2 border-b border-[#d9a45b]/40 bg-white dark:bg-[#171b25] px-3 py-2 shadow-md">
           <label htmlFor="mobile-book-title" className="shrink-0 text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
             Book title
           </label>

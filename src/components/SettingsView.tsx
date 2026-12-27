@@ -21,11 +21,13 @@ import {
   DEFAULT_TOOL_TAB_ORDER,
   GITHUB_RELEASES_API,
   GITHUB_REPO_URL,
+  compareSemver,
   type AppPreferences,
   type GlassStyle,
   type StudioToolTabId,
 } from '../core/branding';
 import { SwindleForgeLogo } from './SwindleForgeLogo';
+import { ProColorWheelModal } from './ProColorWheelModal';
 
 interface SettingsViewProps {
   prefs: AppPreferences;
@@ -69,6 +71,9 @@ export function SettingsView({
   const [downloadBytes, setDownloadBytes] = useState<string>('');
   const [updateMessage, setUpdateMessage] = useState<string>('');
   const [downloadUrl, setDownloadUrl] = useState<string>('');
+  const [releaseAssets, setReleaseAssets] = useState<
+    Array<{ name: string; url: string; size?: number }>
+  >([]);
 
   const [storageInfo, setStorageInfo] = useState<{ usage: number; quota: number; cacheCount: number }>({
     usage: 0,
@@ -77,6 +82,7 @@ export function SettingsView({
   });
   const [cacheNotice, setCacheNotice] = useState<string>('');
   const [dragTabIdx, setDragTabIdx] = useState<number | null>(null);
+  const [accentPickerOpen, setAccentPickerOpen] = useState(false);
 
   useEffect(() => {
     const onOnline = () => setOnline(true);
@@ -133,17 +139,29 @@ export function SettingsView({
         tarball_url?: string;
       };
       const tag = String(data.tag_name || '').replace(/^v/i, '');
+      const assets = Array.isArray(data.assets) ? data.assets : [];
       setLatestTag(tag || APP_VERSION);
       setReleaseNotes(String(data.body || '').slice(0, 320));
-      const apkAsset = data.assets?.find((a) => a.name.toLowerCase().endsWith('.apk'));
-      setDownloadUrl(apkAsset?.browser_download_url || data.assets?.[0]?.browser_download_url || data.tarball_url || '');
+      setReleaseAssets(
+        assets.map((a) => ({
+          name: a.name,
+          url: a.browser_download_url,
+          size: a.size,
+        })),
+      );
+      const apkAsset = assets.find((a) => a.name.toLowerCase().endsWith('.apk'));
+      setDownloadUrl(apkAsset?.browser_download_url || assets[0]?.browser_download_url || data.tarball_url || '');
 
-      if (tag && tag !== APP_VERSION) {
+      if (tag && compareSemver(tag, APP_VERSION) > 0) {
         setUpdateState('available');
         setUpdateMessage(`New version v${tag} is ready to download.`);
       } else {
         setUpdateState('up-to-date');
-        setUpdateMessage(`You are already running the latest SwindleForge (v${APP_VERSION}).`);
+        setUpdateMessage(
+          tag && compareSemver(tag, APP_VERSION) < 0
+            ? `You are ahead of GitHub's latest release (running v${APP_VERSION}, latest release is v${tag}).`
+            : `You are already running the latest SwindleForge (v${APP_VERSION}).`,
+        );
       }
     } catch {
       setUpdateState('up-to-date');
@@ -221,7 +239,7 @@ export function SettingsView({
   };
 
   return (
-    <div className="h-full overflow-y-auto bg-[#f4f2ee] dark:bg-[#0f1116] p-4 sm:p-6" data-settings-view="">
+    <div className="sf-backdrop h-full overflow-y-auto bg-[#f4f2ee] dark:bg-[#0f1116] p-4 sm:p-6" data-settings-view="">
       <div className="mx-auto max-w-4xl space-y-5 pb-16">
         <header className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -254,11 +272,11 @@ export function SettingsView({
         </header>
 
         {/* Version & GitHub Updater */}
-        <section className="sf-panel rounded-2xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#151822] p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div>
+        <section className="sf-panel min-w-0 overflow-hidden rounded-2xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#151822] p-4 space-y-3">
+          <div className="flex items-start justify-between gap-2 min-w-0">
+            <div className="min-w-0">
               <h2 className="text-[14px] font-semibold flex items-center gap-2">
-                <Download className="h-4 w-4 sf-accent-text" />
+                <Download className="h-4 w-4 shrink-0 sf-accent-text" />
                 App Updates &amp; GitHub
               </h2>
               <p className="text-[11.5px] text-neutral-500 dark:text-neutral-400">
@@ -333,14 +351,50 @@ export function SettingsView({
           )}
 
           {updateMessage && (
-            <div className="rounded-lg bg-neutral-100 dark:bg-white/5 px-3 py-2 text-[11.5px] text-neutral-700 dark:text-neutral-300">
+            <div className="min-w-0 rounded-lg bg-neutral-100 dark:bg-white/5 px-3 py-2 text-[11.5px] text-neutral-700 dark:text-neutral-300 break-words">
               {updateMessage}
             </div>
           )}
           {releaseNotes && (
-            <pre className="whitespace-pre-wrap rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-black/25 p-2.5 text-[11px] text-neutral-600 dark:text-neutral-300">
+            <pre className="min-w-0 w-full max-w-full overflow-hidden whitespace-pre-wrap break-all rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-black/25 p-2.5 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
               {releaseNotes}
             </pre>
+          )}
+          {releaseAssets.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              <div className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
+                Platform builds in latest release
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {releaseAssets
+                  .filter((a) => /\.(apk|exe|dmg|ipa|zip)$/i.test(a.name))
+                  .slice(0, 6)
+                  .map((asset) => {
+                    const lower = asset.name.toLowerCase();
+                    const label = lower.endsWith('.apk')
+                      ? 'Android APK'
+                      : lower.endsWith('.exe') || lower.includes('windows')
+                        ? 'Windows Portable'
+                        : lower.endsWith('.dmg') || lower.includes('macos')
+                          ? 'macOS'
+                          : lower.endsWith('.ipa') || lower.includes('ios')
+                            ? 'iOS (unsigned)'
+                            : asset.name;
+                    return (
+                      <a
+                        key={asset.name}
+                        href={asset.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-white/15 px-2.5 py-1 text-[11px] font-medium hover:bg-neutral-100 dark:hover:bg-white/10 max-w-full truncate"
+                      >
+                        <Download className="h-3 w-3 shrink-0" />
+                        <span className="truncate">{label}</span>
+                      </a>
+                    );
+                  })}
+              </div>
+            </div>
           )}
         </section>
 
@@ -352,15 +406,17 @@ export function SettingsView({
           </h2>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <label className="inline-flex items-center gap-2 rounded-lg border border-neutral-300 dark:border-white/15 px-3 py-1.5 text-[12px]">
+            <button
+              type="button"
+              onClick={() => setAccentPickerOpen(true)}
+              className="inline-flex items-center gap-2 rounded-lg border border-neutral-300 dark:border-white/15 px-3 py-1.5 text-[12px] font-medium hover:bg-neutral-50 dark:hover:bg-white/5"
+            >
               <span>Custom color</span>
-              <input
-                type="color"
-                value={prefs.accentColor}
-                onChange={(e) => onUpdatePrefs({ accentColor: e.target.value })}
-                className="h-6 w-7 cursor-pointer rounded border-0 bg-transparent p-0"
+              <span
+                className="h-5 w-6 rounded border border-black/15 dark:border-white/20"
+                style={{ backgroundColor: prefs.accentColor }}
               />
-            </label>
+            </button>
             {QUICK_ACCENTS.map((hex) => (
               <button
                 key={hex}
@@ -377,7 +433,7 @@ export function SettingsView({
             ))}
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-2">
             {([
               { id: 'solid', label: 'Solid', desc: 'Crisp studio panels' },
               { id: 'frosted', label: 'Frosted Glass', desc: 'Soft blurred backdrop' },
@@ -388,14 +444,14 @@ export function SettingsView({
                 type="button"
                 data-glass-option={opt.id}
                 onClick={() => onUpdatePrefs({ glassStyle: opt.id })}
-                className={`rounded-xl border p-3 text-left transition ${
+                className={`flex flex-col justify-start rounded-xl border p-2.5 sm:p-3 text-left transition min-h-[72px] ${
                   prefs.glassStyle === opt.id
                     ? 'sf-accent-border bg-amber-500/10 dark:bg-white/10 ring-1 ring-[var(--sf-accent)]'
                     : 'border-neutral-200 dark:border-white/10 hover:bg-neutral-50 dark:hover:bg-white/5'
                 }`}
               >
-                <div className="text-[12.5px] font-semibold">{opt.label}</div>
-                <div className="text-[10.5px] text-neutral-500 dark:text-neutral-400 mt-0.5">{opt.desc}</div>
+                <div className="text-[12px] sm:text-[12.5px] font-semibold leading-tight">{opt.label}</div>
+                <div className="text-[10.5px] text-neutral-500 dark:text-neutral-400 mt-1 leading-snug">{opt.desc}</div>
               </button>
             ))}
           </div>
@@ -508,6 +564,19 @@ export function SettingsView({
                 className="h-4 w-4 accent-[#d9a45b]"
               />
             </label>
+            <label className="flex items-center justify-between gap-3 rounded-xl border border-neutral-200 dark:border-white/10 p-3 cursor-pointer">
+              <div>
+                <div className="text-[12.5px] font-medium">Skip Accessibility Checks</div>
+                <div className="text-[10.5px] text-neutral-500 dark:text-neutral-400">Hide contrast, font size &amp; alt text notes without affecting exports</div>
+              </div>
+              <input
+                type="checkbox"
+                data-skip-accessibility-toggle=""
+                checked={prefs.skipAccessibilityChecks}
+                onChange={(e) => onUpdatePrefs({ skipAccessibilityChecks: e.target.checked })}
+                className="h-4 w-4 accent-[#d9a45b]"
+              />
+            </label>
           </section>
 
           <section className="sf-panel rounded-2xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#151822] p-4 space-y-3">
@@ -543,6 +612,13 @@ export function SettingsView({
           </section>
         </div>
       </div>
+      <ProColorWheelModal
+        open={accentPickerOpen}
+        label="App Accent Color"
+        value={prefs.accentColor}
+        onApply={(hex) => onUpdatePrefs({ accentColor: hex })}
+        onClose={() => setAccentPickerOpen(false)}
+      />
     </div>
   );
 }

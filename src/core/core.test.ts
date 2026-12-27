@@ -45,14 +45,26 @@ import {
   TEMPLATE_SPECS,
 } from './templates';
 import {
+  computeCenteredVisibleTextBox,
   computeFitPageWidth,
   computeLayoutProfile,
   computePinchZoom,
   computeReadingPageWidth,
+  computeTightTextHeightPct,
   MAX_ZOOM,
   MIN_ZOOM,
   shouldPanInsteadOfDrag,
 } from './viewport';
+import {
+  computeColorHarmonies,
+  hexToHsv,
+  hexToRgb,
+  hsvToHex,
+  hsvToHsl,
+  isValidHex,
+  normalizeHex6,
+  rgbToHex,
+} from './color';
 import {
   buildPdfFromJpegs,
   buildVectorPdf,
@@ -111,6 +123,7 @@ import {
 import {
   APP_ICON_PRESETS,
   buildAppIconSvgDataUrl,
+  compareSemver,
   DEFAULT_TOOL_TAB_ORDER,
   getStartupModalMode,
   hexToRgba,
@@ -1259,3 +1272,85 @@ test('eraser splits freehand strokes edge-by-edge and direct-stroke hit-test ign
   const miss = eraseLayerAtCircle(lineLayer, 50, 80, 4);
   assert.equal(miss.changed, false);
 });
+
+test('compareSemver prevents older GitHub releases from offering downgrades', () => {
+  assert.equal(compareSemver('1.0.6', '2.0.0'), -1);
+  assert.equal(compareSemver('v1.0.6', '2.0.0'), -1);
+  assert.equal(compareSemver('2.0.0', 'v2.0.0'), 0);
+  assert.equal(compareSemver('v2.0.1', '2.0.0'), 1);
+  assert.equal(compareSemver('2.1.0', '2.0.9'), 1);
+  assert.equal(compareSemver('3.0.0-beta.1', '2.9.9'), 1);
+});
+
+test('computeCenteredVisibleTextBox shrinks and centers text boxes inside zoomed viewports', () => {
+  // Simulate 250% zoom where only 40% wide x 32% tall slice of page is visible
+  const visibleRect = { leftPct: 30, topPct: 40, widthPct: 40, heightPct: 32 };
+  const body = computeCenteredVisibleTextBox({
+    variant: 'body',
+    visibleRect,
+    anchor: { xPct: 68, yPct: 55 },
+  });
+  // Fits strictly inside visible horizontal bounds (never overflows right edge)
+  assert.ok(body.w <= 40 * 0.87, `expected w=${body.w} to fit inside zoomed slice`);
+  assert.ok(body.x >= visibleRect.leftPct);
+  assert.ok(body.x + body.w <= visibleRect.leftPct + visibleRect.widthPct);
+  // Centered horizontally inside the visible slice
+  const bodyCenterX = body.x + body.w / 2;
+  assert.ok(Math.abs(bodyCenterX - 50) <= 0.2, `expected centered X around 50, got ${bodyCenterX}`);
+
+  // Also test heading created via Create menu (no anchor) at extreme zoom
+  const heading = computeCenteredVisibleTextBox({
+    variant: 'heading',
+    visibleRect: { leftPct: 10, topPct: 20, widthPct: 35, heightPct: 28 },
+  });
+  assert.ok(heading.w < 35);
+  assert.ok(heading.x >= 10);
+  assert.ok(heading.x + heading.w <= 45);
+  const headingCenterX = heading.x + heading.w / 2;
+  assert.ok(Math.abs(headingCenterX - 27.5) <= 0.2);
+});
+
+test('color helpers convert HEX/RGB/HSV/HSL accurately and compute harmonies', () => {
+  assert.equal(isValidHex('#fff'), true);
+  assert.equal(isValidHex('#D9A45B'), true);
+  assert.equal(isValidHex('nope'), false);
+  assert.equal(normalizeHex6('#f0a'), '#ff00aa');
+  assert.equal(normalizeHex6('bad', '#112233'), '#112233');
+
+  const rgb = hexToRgb('#d9a45b');
+  assert.deepEqual(rgb, { r: 217, g: 164, b: 91 });
+  assert.equal(rgbToHex(rgb), '#d9a45b');
+
+  const hsv = hexToHsv('#ff0000');
+  assert.deepEqual(hsv, { h: 0, s: 100, v: 100 });
+  assert.equal(hsvToHex({ h: 120, s: 100, v: 100 }), '#00ff00');
+  assert.deepEqual(hsvToHsl({ h: 240, s: 100, v: 100 }), { h: 240, s: 100, l: 50 });
+
+  const harmonies = computeColorHarmonies('#ff0000');
+  assert.equal(isValidHex(harmonies.complementary), true);
+  assert.equal(harmonies.complementary, '#00ffff');
+  assert.equal(harmonies.analogous.length, 2);
+  assert.equal(harmonies.triadic.length, 2);
+  assert.equal(harmonies.split.length, 2);
+});
+
+test('computeTightTextHeightPct hugs content height and clamps safely', () => {
+  assert.equal(
+    computeTightTextHeightPct({ contentHeightPx: 42, canvasHeightPx: 800, paddingPx: 8 }),
+    6.3,
+  );
+  assert.equal(
+    computeTightTextHeightPct({ contentHeightPx: 4, canvasHeightPx: 800, paddingPx: 4, minHPct: 4.5 }),
+    4.5,
+  );
+  assert.equal(
+    computeTightTextHeightPct({ contentHeightPx: 1200, canvasHeightPx: 800, paddingPx: 8, maxHPct: 96 }),
+    96,
+  );
+  assert.equal(
+    computeTightTextHeightPct({ contentHeightPx: NaN, canvasHeightPx: 800, minHPct: 5 }),
+    5,
+  );
+});
+
+

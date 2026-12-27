@@ -416,7 +416,7 @@ export const LayerContent = memo(function LayerContent({
 
     const badge = layer.textBadgeStyle || 'none';
     const hasBadge = badge !== 'none';
-    const badgeBg = layer.textBg || (hasBadge ? 'rgba(255,252,0,0.92)' : 'transparent');
+    const badgeBg = hasBadge ? layer.textBg || 'rgba(255,252,0,0.92)' : undefined;
     const borderW = layer.textBorderWidth ? layer.textBorderWidth * Math.max(0.35, scale) : 0;
     const borderStyle =
       layer.textBorder && layer.textBorder !== 'none' && borderW > 0
@@ -424,16 +424,46 @@ export const LayerContent = memo(function LayerContent({
         : undefined;
     const strokeW = layer.textStrokeWidth ? layer.textStrokeWidth * Math.max(0.25, scale) : 0;
 
-    const badgeClass =
+    const labelOffsetX = layer.textBgOffsetX ?? 0;
+    const labelOffsetY = layer.textBgOffsetY ?? 0;
+    const labelPadX = (layer.textBgPadX ?? 0) * scale;
+    const labelPadY = (layer.textBgPadY ?? 0) * scale;
+    const defaultBadgeRadius =
       badge === 'pill'
-        ? 'rounded-full flex items-center justify-center px-[0.65em] py-[0.22em]'
-        : badge === 'ribbon'
-          ? 'rounded-sm flex items-center justify-center px-[0.75em] py-[0.24em]'
-          : badge === 'callout'
-            ? 'rounded-xl flex items-center justify-center px-[0.6em] py-[0.3em]'
-            : badge === 'banner'
-              ? 'flex items-center justify-center px-[0.8em] py-[0.25em] border-y-2'
-              : '';
+        ? 9999
+        : badge === 'callout'
+          ? Math.max(4, 14 * scale)
+          : badge === 'ribbon'
+            ? Math.max(2, 4 * scale)
+            : layer.radius
+              ? `${layer.radius}%`
+              : 0;
+    const badgeRadius =
+      layer.textBgRadius !== undefined
+        ? Math.max(0, layer.textBgRadius * Math.max(0.35, scale))
+        : defaultBadgeRadius;
+
+    const badgeBackdropStyle: React.CSSProperties | null = hasBadge
+      ? {
+          position: 'absolute',
+          left: `${-labelPadX}px`,
+          right: `${-labelPadX}px`,
+          top: `${-labelPadY}px`,
+          bottom: `${-labelPadY}px`,
+          backgroundColor: badgeBg,
+          borderRadius: badgeRadius,
+          borderTop: badge === 'banner' ? '2px solid rgba(0,0,0,0.22)' : borderStyle,
+          borderBottom: badge === 'banner' ? '2px solid rgba(0,0,0,0.22)' : borderStyle,
+          borderLeft: badge === 'banner' ? undefined : borderStyle,
+          borderRight: badge === 'banner' ? undefined : borderStyle,
+          transform:
+            labelOffsetX !== 0 || labelOffsetY !== 0
+              ? `translate(${labelOffsetX}%, ${labelOffsetY}%)`
+              : undefined,
+          pointerEvents: 'none',
+          zIndex: 0,
+        }
+      : null;
 
     const textStyle: React.CSSProperties = {
       color: baseFill,
@@ -447,9 +477,8 @@ export const LayerContent = memo(function LayerContent({
       textDecoration: baseUnderline ? 'underline' : undefined,
       textAlign: layer.align || 'left',
       textShadow,
-      backgroundColor: layer.textBg || (hasBadge ? badgeBg : undefined),
-      border: borderStyle,
-      borderRadius: badge === 'pill' ? 9999 : badge === 'callout' ? Math.max(4, 14 * scale) : layer.radius ? `${layer.radius}%` : undefined,
+      border: hasBadge ? undefined : borderStyle,
+      borderRadius: !hasBadge && layer.radius ? `${layer.radius}%` : undefined,
       WebkitTextStroke:
         layer.textStroke && layer.textStroke !== 'none' && strokeW > 0
           ? `${strokeW}px ${layer.textStroke}`
@@ -459,16 +488,21 @@ export const LayerContent = memo(function LayerContent({
 
     if (interactive && isEditingText && onTextChange) {
       return (
-        <InlineCanvasEditor
-          layer={layer}
-          style={textStyle}
-          selectionRange={selectionRange}
-          pendingCaretPos={pendingCaretPos}
-          onTextChange={onTextChange}
-          onSelectionChange={onSelectionChange}
-          onOverflowCheck={onOverflowCheck}
-          onFinishEdit={onFinishEdit}
-        />
+        <div className="relative h-full w-full">
+          {badgeBackdropStyle && <div data-label-backdrop="" style={badgeBackdropStyle} />}
+          <div className="relative z-[1] h-full w-full">
+            <InlineCanvasEditor
+              layer={layer}
+              style={textStyle}
+              selectionRange={selectionRange}
+              pendingCaretPos={pendingCaretPos}
+              onTextChange={onTextChange}
+              onSelectionChange={onSelectionChange}
+              onOverflowCheck={onOverflowCheck}
+              onFinishEdit={onFinishEdit}
+            />
+          </div>
+        </div>
       );
     }
 
@@ -485,13 +519,15 @@ export const LayerContent = memo(function LayerContent({
       : null;
 
     return (
-      <div
-        data-layer-text=""
-        style={textStyle}
-        className={`h-full w-full overflow-hidden whitespace-pre-wrap break-words select-none ${badgeClass}`}
-      >
-        {segments
-          ? segments.map((seg) => (
+      <div className="relative h-full w-full">
+        {badgeBackdropStyle && <div data-label-backdrop="" style={badgeBackdropStyle} />}
+        <div
+          data-layer-text=""
+          style={textStyle}
+          className="relative z-[1] h-full w-full overflow-hidden whitespace-pre-wrap break-words select-none"
+        >
+          {segments
+            ? segments.map((seg) => (
               <span
                 key={`${seg.start}-${seg.end}`}
                 style={{
@@ -506,6 +542,7 @@ export const LayerContent = memo(function LayerContent({
               </span>
             ))
           : rawText}
+        </div>
       </div>
     );
   }

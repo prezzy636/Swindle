@@ -45,6 +45,7 @@ import {
 } from '../core/templates';
 import { ColorControl } from './ColorControl';
 import { PrecisionHoldSlider } from './PrecisionHoldSlider';
+import { ProColorWheelModal } from './ProColorWheelModal';
 
 export type EyedropperTarget = 'page-bg' | 'text' | 'layer-fill' | 'layer-stroke' | null;
 
@@ -100,10 +101,13 @@ export const RightInspector = memo(function RightInspector({
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const textSelRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
   const [textSel, setTextSel] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
+  const [textEffectTab, setTextEffectTab] = useState<'none' | 'spacing' | 'label' | 'shadow' | 'outline' | 'border'>('none');
+  const [effectWheelTarget, setEffectWheelTarget] = useState<'textBg' | 'textShadowColor' | 'textStroke' | 'textBorder' | null>(null);
 
   useEffect(() => {
     textSelRef.current = { start: 0, end: 0 };
     setTextSel({ start: 0, end: 0 });
+    setTextEffectTab('none');
   }, [selectedLayer?.id]);
 
   const syncTextSel = () => {
@@ -799,132 +803,257 @@ export const RightInspector = memo(function RightInspector({
                       ))}
                     </div>
 
-                    {/* Advanced Text Effects: Label/Badge, Spacing, Outline Stroke, Border & Shadow */}
-                    <div className="border-t border-neutral-200/70 dark:border-white/[0.06] pt-2.5 space-y-2.5">
+                    {/* Modular Text Effect Sections — tap any pill to activate */}
+                    <div className="border-t border-neutral-200/70 dark:border-white/[0.06] pt-2.5 space-y-2">
                       <span className="text-[10px] font-semibold uppercase tracking-wide text-neutral-500 dark:text-neutral-400">
-                        Spacing, Badge &amp; Outline
+                        Text effects (tap to open)
                       </span>
+                      <div className="flex flex-wrap gap-1">
+                        {([
+                          { id: 'spacing', label: 'Spacing' },
+                          { id: 'label', label: 'Label' },
+                          { id: 'shadow', label: 'Shadow' },
+                          { id: 'outline', label: 'Outline' },
+                          { id: 'border', label: 'Border' },
+                        ] as const).map((tab) => {
+                          const active = textEffectTab === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              data-inspector-effect-tab={tab.id}
+                              aria-pressed={active}
+                              onClick={() => setTextEffectTab((cur) => (cur === tab.id ? 'none' : tab.id))}
+                              className={`h-7 rounded-md border px-2 text-[10.5px] font-medium transition-colors ${
+                                active
+                                  ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#FFFC00]'
+                                  : 'border-neutral-200 dark:border-white/12 bg-neutral-50/70 dark:bg-white/[0.03] text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]/60'
+                              }`}
+                            >
+                              {tab.label}
+                            </button>
+                          );
+                        })}
+                      </div>
 
-                      <PrecisionHoldSlider
-                        label="Word spacing"
-                        ariaLabel="Word spacing"
-                        min={-4}
-                        max={28}
-                        unit="px"
-                        value={selectedLayer.wordSpacing ?? 0}
-                        onChange={(val) => onUpdateLayer(selectedLayer.id, { wordSpacing: val })}
-                      />
+                      {textEffectTab === 'spacing' && (
+                        <div className="sf-card rounded-lg border border-neutral-200/80 dark:border-white/10 bg-neutral-50/50 dark:bg-white/[0.02] p-2.5 space-y-2">
+                          <PrecisionHoldSlider
+                            label="Word spacing"
+                            ariaLabel="Word spacing"
+                            min={-4}
+                            max={28}
+                            unit="px"
+                            value={selectedLayer.wordSpacing ?? 0}
+                            onChange={(val) => onUpdateLayer(selectedLayer.id, { wordSpacing: val })}
+                          />
+                        </div>
+                      )}
 
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="block space-y-1">
-                          <span className="text-[10px] text-neutral-500 dark:text-neutral-400">Label design</span>
-                          <select
-                            value={selectedLayer.textBadgeStyle || 'none'}
-                            onChange={(e) =>
-                              onUpdateLayer(selectedLayer.id, {
-                                textBadgeStyle: e.target.value as Layer['textBadgeStyle'],
-                              }, true)
-                            }
-                            className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 text-[11px]"
+                      {textEffectTab === 'label' && (
+                        <div className="sf-card rounded-lg border border-neutral-200/80 dark:border-white/10 bg-neutral-50/50 dark:bg-white/[0.02] p-2.5 space-y-2.5">
+                          <label className="block space-y-1">
+                            <span className="text-[10px] text-neutral-500 dark:text-neutral-400">Label design</span>
+                            <select
+                              value={selectedLayer.textBadgeStyle || 'none'}
+                              onChange={(e) => {
+                                const styleVal = e.target.value as Layer['textBadgeStyle'];
+                                onUpdateLayer(
+                                  selectedLayer.id,
+                                  styleVal === 'none'
+                                    ? { textBadgeStyle: 'none', textBg: undefined }
+                                    : {
+                                        textBadgeStyle: styleVal,
+                                        textBg: selectedLayer.textBg || '#FFFC00',
+                                      },
+                                  true,
+                                );
+                              }}
+                              className="sf-input w-full rounded-md border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#0f1219] px-2 py-1.5 text-[11px]"
+                            >
+                              <option value="none">None</option>
+                              <option value="pill">Pill</option>
+                              <option value="ribbon">Ribbon</option>
+                              <option value="callout">Callout</option>
+                              <option value="banner">Banner</option>
+                            </select>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setEffectWheelTarget('textBg')}
+                            className="flex w-full items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/12 px-2.5 py-1.5 text-[11px] hover:border-[#d9a45b]"
                           >
-                            <option value="none">None</option>
-                            <option value="pill">Pill</option>
-                            <option value="ribbon">Ribbon</option>
-                            <option value="callout">Callout</option>
-                            <option value="banner">Banner</option>
-                          </select>
-                        </label>
-                        <label className="block space-y-1">
-                          <span className="text-[10px] text-neutral-500 dark:text-neutral-400">Shadow mode</span>
-                          <select
-                            value={selectedLayer.textShadowMode || (selectedLayer.shadow ? 'soft' : 'none')}
-                            onChange={(e) => {
-                              const mode = e.target.value as Layer['textShadowMode'];
-                              onUpdateLayer(selectedLayer.id, {
-                                textShadowMode: mode,
-                                shadow: mode !== 'none',
-                              }, true);
-                            }}
-                            className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] px-2 py-1 text-[11px]"
+                            <span>Badge bg color</span>
+                            <span className="h-5 w-7 rounded border border-neutral-300 dark:border-white/25 p-0.5">
+                              <span
+                                style={{ backgroundColor: selectedLayer.textBg || '#FFFC00' }}
+                                className="block h-full w-full rounded-[2px]"
+                              />
+                            </span>
+                          </button>
+                          {(selectedLayer.textBadgeStyle || 'none') !== 'none' && (
+                            <div className="space-y-2 border-t border-neutral-200/70 dark:border-white/[0.08] pt-2">
+                              <PrecisionHoldSlider
+                                label="Label Left / Right"
+                                ariaLabel="Label horizontal position"
+                                min={-60}
+                                max={60}
+                                unit="%"
+                                value={selectedLayer.textBgOffsetX ?? 0}
+                                onChange={(val) => onUpdateLayer(selectedLayer.id, { textBgOffsetX: val })}
+                              />
+                              <PrecisionHoldSlider
+                                label="Label Up / Down"
+                                ariaLabel="Label vertical position"
+                                min={-60}
+                                max={60}
+                                unit="%"
+                                value={selectedLayer.textBgOffsetY ?? 0}
+                                onChange={(val) => onUpdateLayer(selectedLayer.id, { textBgOffsetY: val })}
+                              />
+                              <PrecisionHoldSlider
+                                label="Label Width Pad"
+                                ariaLabel="Label horizontal padding"
+                                min={0}
+                                max={48}
+                                unit="px"
+                                value={selectedLayer.textBgPadX ?? 0}
+                                onChange={(val) => onUpdateLayer(selectedLayer.id, { textBgPadX: val })}
+                              />
+                              <PrecisionHoldSlider
+                                label="Label Height Pad"
+                                ariaLabel="Label vertical padding"
+                                min={0}
+                                max={36}
+                                unit="px"
+                                value={selectedLayer.textBgPadY ?? 0}
+                                onChange={(val) => onUpdateLayer(selectedLayer.id, { textBgPadY: val })}
+                              />
+                              <PrecisionHoldSlider
+                                label="Label Corner Radius"
+                                ariaLabel="Label corner radius"
+                                min={0}
+                                max={80}
+                                unit="px"
+                                value={selectedLayer.textBgRadius ?? (selectedLayer.textBadgeStyle === 'pill' ? 80 : selectedLayer.textBadgeStyle === 'callout' ? 14 : 4)}
+                                onChange={(val) => onUpdateLayer(selectedLayer.id, { textBgRadius: val })}
+                              />
+                              {(selectedLayer.textBgOffsetX || selectedLayer.textBgOffsetY || selectedLayer.textBgPadX || selectedLayer.textBgPadY || selectedLayer.textBgRadius !== undefined) ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateLayer(
+                                      selectedLayer.id,
+                                      {
+                                        textBgOffsetX: 0,
+                                        textBgOffsetY: 0,
+                                        textBgPadX: 0,
+                                        textBgPadY: 0,
+                                        textBgRadius: undefined,
+                                      },
+                                      true,
+                                    )
+                                  }
+                                  className="w-full rounded-md border border-neutral-200 dark:border-white/15 py-1 text-[10.5px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]"
+                                >
+                                  Reset label position
+                                </button>
+                              ) : null}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {textEffectTab === 'shadow' && (
+                        <div className="sf-card rounded-lg border border-neutral-200/80 dark:border-white/10 bg-neutral-50/50 dark:bg-white/[0.02] p-2.5 space-y-2">
+                          <label className="block space-y-1">
+                            <span className="text-[10px] text-neutral-500 dark:text-neutral-400">Shadow mode</span>
+                            <select
+                              value={selectedLayer.textShadowMode || (selectedLayer.shadow ? 'soft' : 'none')}
+                              onChange={(e) => {
+                                const mode = e.target.value as Layer['textShadowMode'];
+                                onUpdateLayer(selectedLayer.id, {
+                                  textShadowMode: mode,
+                                  shadow: mode !== 'none',
+                                }, true);
+                              }}
+                              className="w-full rounded-md border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#0f1219] px-2 py-1.5 text-[11px]"
+                            >
+                              <option value="none">None</option>
+                              <option value="soft">Soft</option>
+                              <option value="hard">Hard</option>
+                              <option value="glow">Neon Glow</option>
+                            </select>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setEffectWheelTarget('textShadowColor')}
+                            className="flex w-full items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/12 px-2.5 py-1.5 text-[11px] hover:border-[#d9a45b]"
                           >
-                            <option value="none">None</option>
-                            <option value="soft">Soft</option>
-                            <option value="hard">Hard</option>
-                            <option value="glow">Neon Glow</option>
-                          </select>
-                        </label>
-                      </div>
+                            <span>Shadow hue</span>
+                            <span className="h-5 w-7 rounded border border-neutral-300 dark:border-white/25 p-0.5">
+                              <span
+                                style={{ backgroundColor: selectedLayer.textShadowColor || '#000000' }}
+                                className="block h-full w-full rounded-[2px]"
+                              />
+                            </span>
+                          </button>
+                        </div>
+                      )}
 
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
-                          <span>Badge bg</span>
-                          <input
-                            type="color"
-                            value={(selectedLayer.textBg || '#FFFC00').startsWith('#') ? selectedLayer.textBg || '#FFFC00' : '#FFFC00'}
-                            onChange={(e) => onUpdateLayer(selectedLayer.id, { textBg: e.target.value }, true)}
-                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
+                      {textEffectTab === 'outline' && (
+                        <div className="sf-card rounded-lg border border-neutral-200/80 dark:border-white/10 bg-neutral-50/50 dark:bg-white/[0.02] p-2.5 space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => setEffectWheelTarget('textStroke')}
+                            className="flex w-full items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/12 px-2.5 py-1.5 text-[11px] hover:border-[#d9a45b]"
+                          >
+                            <span>Outline color</span>
+                            <span className="h-5 w-7 rounded border border-neutral-300 dark:border-white/25 p-0.5">
+                              <span
+                                style={{ backgroundColor: selectedLayer.textStroke || '#111318' }}
+                                className="block h-full w-full rounded-[2px]"
+                              />
+                            </span>
+                          </button>
+                          <PrecisionHoldSlider
+                            label="Outline size"
+                            ariaLabel="Text outline size"
+                            min={0}
+                            max={8}
+                            unit="px"
+                            value={selectedLayer.textStrokeWidth ?? 0}
+                            onChange={(val) => onUpdateLayer(selectedLayer.id, { textStrokeWidth: val })}
                           />
-                        </label>
-                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
-                          <span>Shadow hue</span>
-                          <input
-                            type="color"
-                            value={(selectedLayer.textShadowColor || '#000000').startsWith('#') ? selectedLayer.textShadowColor || '#000000' : '#000000'}
-                            onChange={(e) => onUpdateLayer(selectedLayer.id, { textShadowColor: e.target.value }, true)}
-                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
-                          />
-                        </label>
-                      </div>
+                        </div>
+                      )}
 
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
-                          <span>Text stroke</span>
-                          <input
-                            type="color"
-                            value={(selectedLayer.textStroke || '#111318').startsWith('#') ? selectedLayer.textStroke || '#111318' : '#111318'}
-                            onChange={(e) =>
-                              onUpdateLayer(selectedLayer.id, {
-                                textStroke: e.target.value,
-                                textStrokeWidth: Math.max(0.8, selectedLayer.textStrokeWidth ?? 1.2),
-                              }, true)
-                            }
-                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
+                      {textEffectTab === 'border' && (
+                        <div className="sf-card rounded-lg border border-neutral-200/80 dark:border-white/10 bg-neutral-50/50 dark:bg-white/[0.02] p-2.5 space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => setEffectWheelTarget('textBorder')}
+                            className="flex w-full items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/12 px-2.5 py-1.5 text-[11px] hover:border-[#d9a45b]"
+                          >
+                            <span>Border color</span>
+                            <span className="h-5 w-7 rounded border border-neutral-300 dark:border-white/25 p-0.5">
+                              <span
+                                style={{ backgroundColor: selectedLayer.textBorder || '#111318' }}
+                                className="block h-full w-full rounded-[2px]"
+                              />
+                            </span>
+                          </button>
+                          <PrecisionHoldSlider
+                            label="Border width"
+                            ariaLabel="Text border width"
+                            min={0}
+                            max={10}
+                            unit="px"
+                            value={selectedLayer.textBorderWidth ?? 0}
+                            onChange={(val) => onUpdateLayer(selectedLayer.id, { textBorderWidth: val })}
                           />
-                        </label>
-                        <label className="flex items-center justify-between gap-2 rounded-md border border-neutral-200 dark:border-white/10 px-2 py-1 text-[10px]">
-                          <span>Border</span>
-                          <input
-                            type="color"
-                            value={(selectedLayer.textBorder || '#111318').startsWith('#') ? selectedLayer.textBorder || '#111318' : '#111318'}
-                            onChange={(e) =>
-                              onUpdateLayer(selectedLayer.id, {
-                                textBorder: e.target.value,
-                                textBorderWidth: Math.max(1, selectedLayer.textBorderWidth ?? 2),
-                              }, true)
-                            }
-                            className="h-5 w-6 rounded border-0 bg-transparent p-0"
-                          />
-                        </label>
-                      </div>
-
-                      <PrecisionHoldSlider
-                        label="Outline size"
-                        ariaLabel="Text outline size"
-                        min={0}
-                        max={8}
-                        unit="px"
-                        value={selectedLayer.textStrokeWidth ?? 0}
-                        onChange={(val) => onUpdateLayer(selectedLayer.id, { textStrokeWidth: val })}
-                      />
-                      <PrecisionHoldSlider
-                        label="Border width"
-                        ariaLabel="Text border width"
-                        min={0}
-                        max={10}
-                        unit="px"
-                        value={selectedLayer.textBorderWidth ?? 0}
-                        onChange={(val) => onUpdateLayer(selectedLayer.id, { textBorderWidth: val })}
-                      />
+                        </div>
+                      )}
                     </div>
                   </div>
                 );
@@ -1215,6 +1344,74 @@ export const RightInspector = memo(function RightInspector({
           )}
         </div>
       </aside>
+
+      {selectedLayer && effectWheelTarget && (
+        <ProColorWheelModal
+          open={true}
+          label={
+            effectWheelTarget === 'textBg'
+              ? 'Badge Background'
+              : effectWheelTarget === 'textShadowColor'
+                ? 'Shadow Hue'
+                : effectWheelTarget === 'textStroke'
+                  ? 'Text Outline Color'
+                  : 'Text Border Color'
+          }
+          value={
+            effectWheelTarget === 'textBg'
+              ? selectedLayer.textBg || '#FFFC00'
+              : effectWheelTarget === 'textShadowColor'
+                ? selectedLayer.textShadowColor || '#000000'
+                : effectWheelTarget === 'textStroke'
+                  ? selectedLayer.textStroke || '#111318'
+                  : selectedLayer.textBorder || '#111318'
+          }
+          onApply={(hex) => {
+            if (effectWheelTarget === 'textBg') {
+              onUpdateLayer(
+                selectedLayer.id,
+                {
+                  textBg: hex,
+                  textBadgeStyle:
+                    selectedLayer.textBadgeStyle && selectedLayer.textBadgeStyle !== 'none'
+                      ? selectedLayer.textBadgeStyle
+                      : 'pill',
+                },
+                true,
+              );
+            } else if (effectWheelTarget === 'textShadowColor') {
+              onUpdateLayer(selectedLayer.id, { textShadowColor: hex }, true);
+            } else if (effectWheelTarget === 'textStroke') {
+              onUpdateLayer(
+                selectedLayer.id,
+                {
+                  textStroke: hex,
+                  textStrokeWidth: Math.max(0.8, selectedLayer.textStrokeWidth ?? 1.2),
+                },
+                true,
+              );
+            } else if (effectWheelTarget === 'textBorder') {
+              onUpdateLayer(
+                selectedLayer.id,
+                {
+                  textBorder: hex,
+                  textBorderWidth: Math.max(1, selectedLayer.textBorderWidth ?? 2),
+                },
+                true,
+              );
+            }
+          }}
+          onRequestCanvasEyedropper={
+            onToggleEyedropper
+              ? () => {
+                  onToggleEyedropper('text');
+                  onCloseMobile();
+                }
+              : undefined
+          }
+          onClose={() => setEffectWheelTarget(null)}
+        />
+      )}
     </>
   );
 });

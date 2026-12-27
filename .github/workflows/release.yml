@@ -1,4 +1,4 @@
-name: Build & Publish Release
+name: Build & Publish Multi-Platform Release
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v1.0.4)"
+        description: "Release version tag (e.g. v2.0.1)"
         required: false
         default: ""
 
@@ -17,13 +17,16 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  prepare-meta:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      safe_tag: ${{ steps.meta.outputs.safe_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release tag
+      - name: Resolve release tag from APP_VERSION
         id: meta
         shell: bash
         run: |
@@ -32,11 +35,20 @@ jobs:
           elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            TAG="v1.0.${GITHUB_RUN_NUMBER}"
+            APP_VER="$(grep -oE "APP_VERSION = '[^']+'" src/core/branding.ts | head -n1 | cut -d"'" -f2)"
+            APP_VER="${APP_VER:-2.0.2}"
+            TAG="v${APP_VER}"
           fi
           SAFE_TAG="${TAG//\//-}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "safe_tag=$SAFE_TAG" >> "$GITHUB_OUTPUT"
+
+  build-android:
+    needs: prepare-meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -60,8 +72,6 @@ jobs:
           if [ -x "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses >/dev/null || true
             "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-          else
-            echo "Warning: sdkmanager not found at $SDKMANAGER; relying on pre-installed SDK packages"
           fi
 
       - name: Install dependencies
@@ -73,10 +83,10 @@ jobs:
       - name: Package web app archives
         shell: bash
         run: |
-          SAFE_TAG="${{ steps.meta.outputs.safe_tag }}"
+          SAFE_TAG="${{ needs.prepare-meta.outputs.safe_tag }}"
           mkdir -p release_assets
-          (cd dist && zip -r "../release_assets/Swindle-web-app-${SAFE_TAG}.zip" .)
-          tar -czf "release_assets/Swindle-web-app-${SAFE_TAG}.tar.gz" -C dist .
+          (cd dist && zip -r "../release_assets/SwindleForge-web-app-${SAFE_TAG}.zip" .)
+          tar -czf "release_assets/SwindleForge-web-app-${SAFE_TAG}.tar.gz" -C dist .
 
       - name: Generate and sync Android project
         run: |
@@ -95,17 +105,19 @@ jobs:
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          SAFE_TAG="${{ steps.meta.outputs.safe_tag }}"
+          SAFE_TAG="${{ needs.prepare-meta.outputs.safe_tag }}"
           echo "sdk.dir=${ANDROID_SDK_ROOT}" > android/local.properties
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
           APK_OUT="app/build/outputs/apk/debug/app-debug.apk"
 
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+          ALIAS="${ANDROID_KEY_ALIAS:-$ANDROID_KEYSTORE_ALIAS}"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ALIAS" ]; then
             ./gradlew assembleRelease
             RAW_REL="app/build/outputs/apk/release/app-release-unsigned.apk"
             if [ -f "$RAW_REL" ]; then
@@ -114,7 +126,7 @@ jobs:
               "$APKSIGNER" sign \
                 --ks release.keystore \
                 --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
-                --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+                --ks-key-alias "${ALIAS}" \
                 --key-pass "pass:${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
                 --out app/build/outputs/apk/release/app-release-signed.apk \
                 "$RAW_REL"
@@ -123,23 +135,199 @@ jobs:
             fi
           fi
           cd ..
-          cp "android/${APK_OUT}" "release_assets/Swindle-${SAFE_TAG}.apk"
+          cp "android/${APK_OUT}" "release_assets/SwindleForge-${SAFE_TAG}.apk"
+
+      - name: Upload Android & Web artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-android-web
+          path: release_assets/*
+
+  build-windows:
+    needs: prepare-meta
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build production web app
+        run: npm run build
+
+      - name: Package Windows Portable (.exe)
+        shell: bash
+        run: |
+          SAFE_TAG="${{ needs.prepare-meta.outputs.safe_tag }}"
+          mkdir -p desktop-stage release_assets
+          cp -r dist electron desktop-stage/
+          cat > desktop-stage/package.json <<EOF
+          {
+            "name": "swindleforge-desktop",
+            "productName": "SwindleForge",
+            "version": "2.0.2",
+            "main": "electron/main.cjs",
+            "description": "SwindleForge Offline Book Studio",
+            "author": "SwindleForge",
+            "build": {
+              "appId": "io.github.prezzy636.swindle",
+              "productName": "SwindleForge",
+              "directories": { "output": "out" },
+              "files": ["dist/**/*", "electron/**/*", "package.json"],
+              "win": { "target": ["portable", "zip"] }
+            }
+          }
+          EOF
+          cd desktop-stage
+          npm install --no-save electron electron-builder
+          npx electron-builder --win portable zip --x64
+          cp out/SwindleForge*.exe "../release_assets/SwindleForge-Windows-Portable-${SAFE_TAG}.exe" || true
+          cp out/*win*.zip "../release_assets/SwindleForge-Windows-Portable-${SAFE_TAG}.zip" || true
+
+      - name: Upload Windows Portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-windows
+          path: release_assets/*
+
+  build-macos:
+    needs: prepare-meta
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build production web app
+        run: npm run build
+
+      - name: Package macOS desktop app (.dmg & .zip)
+        shell: bash
+        run: |
+          SAFE_TAG="${{ needs.prepare-meta.outputs.safe_tag }}"
+          mkdir -p desktop-stage release_assets
+          cp -r dist electron desktop-stage/
+          cat > desktop-stage/package.json <<EOF
+          {
+            "name": "swindleforge-desktop",
+            "productName": "SwindleForge",
+            "version": "2.0.2",
+            "main": "electron/main.cjs",
+            "description": "SwindleForge Offline Book Studio",
+            "author": "SwindleForge",
+            "build": {
+              "appId": "io.github.prezzy636.swindle",
+              "productName": "SwindleForge",
+              "directories": { "output": "out" },
+              "files": ["dist/**/*", "electron/**/*", "package.json"],
+              "mac": { "target": ["dmg", "zip"], "identity": null }
+            }
+          }
+          EOF
+          cd desktop-stage
+          npm install --no-save electron electron-builder
+          npx electron-builder --mac dmg zip
+          cp out/*.dmg "../release_assets/SwindleForge-macOS-${SAFE_TAG}.dmg" || true
+          cp out/*mac*.zip "../release_assets/SwindleForge-macOS-${SAFE_TAG}.zip" || true
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-macos
+          path: release_assets/*
+
+  build-ios-unsigned:
+    needs: prepare-meta
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies & Capacitor iOS
+        run: |
+          npm install --legacy-peer-deps
+          npm install --no-save @capacitor/ios@^7.0.0
+
+      - name: Build production web app
+        run: npm run build
+
+      - name: Generate iOS Xcode project & build unsigned archive
+        shell: bash
+        run: |
+          SAFE_TAG="${{ needs.prepare-meta.outputs.safe_tag }}"
+          mkdir -p release_assets
+          rm -rf ios
+          npx cap add ios
+          npx cap sync ios
+          xcodebuild -workspace ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath ios/build
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/App.app"
+          if [ -d "$APP_PATH" ]; then
+            mkdir -p ios/Payload
+            cp -r "$APP_PATH" ios/Payload/
+            (cd ios && zip -r "../release_assets/SwindleForge-iOS-unsigned-${SAFE_TAG}.ipa" Payload)
+          fi
+
+      - name: Upload iOS unsigned artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets-ios
+          path: release_assets/*
+
+  publish-release:
+    needs: [prepare-meta, build-android, build-windows, build-macos, build-ios-unsigned]
+    if: ${{ always() && needs.build-android.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
 
       - name: Generate SHA-256 checksums
         shell: bash
         run: |
           cd release_assets
-          sha256sum Swindle-*.apk Swindle-web-app-*.zip Swindle-web-app-*.tar.gz > SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
           ls -lh
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Swindle ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.prepare-meta.outputs.tag }}
+          name: SwindleForge ${{ needs.prepare-meta.outputs.tag }}
           generate_release_notes: true
+          body: |
+            ### SwindleForge Multi-Platform Builds (${{ needs.prepare-meta.outputs.tag }})
+            - **Android APK**: Offline-bundled APK (`SwindleForge-*.apk`)
+            - **Windows Portable**: Run directly without installing (`SwindleForge-Windows-Portable-*.exe` / `.zip`)
+            - **macOS**: Desktop app (`SwindleForge-macOS-*.dmg` / `.zip` — right-click → Open if unsigned)
+            - **iOS (Unsigned IPA)**: Requires sideloading (AltStore/Sideloadly) or signing with an Apple Developer account in Xcode
+            - **Web App**: Offline static bundle (`.zip` / `.tar.gz`)
           files: |
-            release_assets/*.apk
-            release_assets/*.zip
-            release_assets/*.tar.gz
-            release_assets/SHA256SUMS.txt
+            release_assets/*

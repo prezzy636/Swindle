@@ -96,6 +96,11 @@ interface LeftSidebarProps {
   onJumpToIssue: (pageIndex: number, layerId?: string) => void;
   onSaveAsTemplate: () => void;
   onOpenProjectImport: () => void;
+  skipAccessibilityChecks?: boolean;
+  ignoredAccessibilityIds?: string[];
+  onToggleSkipAccessibility?: () => void;
+  onIgnoreAccessibilityIssue?: (issueId: string) => void;
+  onResetIgnoredAccessibility?: () => void;
 }
 
 const SidebarPagePreview = memo(function SidebarPagePreview({
@@ -189,6 +194,11 @@ export const LeftSidebar = memo(function LeftSidebar({
   onJumpToIssue,
   onSaveAsTemplate,
   onOpenProjectImport,
+  skipAccessibilityChecks: propsSkipA11y = false,
+  ignoredAccessibilityIds: propsIgnoredA11y = [],
+  onToggleSkipAccessibility,
+  onIgnoreAccessibilityIssue,
+  onResetIgnoredAccessibility,
 }: LeftSidebarProps) {
   const [confirmDeletePage, setConfirmDeletePage] = useState<number | null>(null);
   const [pageJumpDraft, setPageJumpDraft] = useState('');
@@ -247,10 +257,15 @@ export const LeftSidebar = memo(function LeftSidebar({
 
   const page = book.pages[pageIndex] || book.pages[0];
   const reversedLayers = useMemo(() => [...page.layers].reverse(), [page.layers]);
-  const issues = useMemo(
-    () => (activeTab === 'book' ? checkAccessibility(book) : []),
-    [activeTab, book],
+  const rawIssues = useMemo(
+    () => (activeTab === 'book' && !propsSkipA11y ? checkAccessibility(book) : []),
+    [activeTab, book, propsSkipA11y],
   );
+  const issues = useMemo(
+    () => rawIssues.filter((issue) => !propsIgnoredA11y.includes(issue.id)),
+    [rawIssues, propsIgnoredA11y],
+  );
+  const ignoredCount = Math.max(0, rawIssues.length - issues.length);
   const aspect = (book.pageSize?.width || 8.5) / (book.pageSize?.height || 11);
 
   // Windowed pagination slice for 13,000+ page scalability (renders at most 51 thumbnails)
@@ -1367,18 +1382,48 @@ export const LeftSidebar = memo(function LeftSidebar({
               </div>
 
               <div className="border-t border-neutral-200/80 dark:border-white/[0.06] pt-3 space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h3 className="text-[11px] font-semibold text-neutral-500 dark:text-neutral-400">
                     Accessibility check
                   </h3>
-                  <span className="font-mono text-[10px] tabular-nums text-neutral-500">
-                    {issues.length} {issues.length === 1 ? 'note' : 'notes'}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    {!propsSkipA11y && (
+                      <span className="font-mono text-[10px] tabular-nums text-neutral-500">
+                        {issues.length} {issues.length === 1 ? 'note' : 'notes'}
+                      </span>
+                    )}
+                    {onToggleSkipAccessibility && (
+                      <button
+                        type="button"
+                        data-skip-a11y-btn=""
+                        onClick={onToggleSkipAccessibility}
+                        className="rounded border border-neutral-300 dark:border-white/15 px-1.5 py-0.5 text-[10px] font-medium text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b] hover:text-[#9a6b2b] dark:hover:text-[#e5b874]"
+                      >
+                        {propsSkipA11y ? 'Enable checks' : 'Skip checks'}
+                      </button>
+                    )}
+                  </div>
                 </div>
-                {issues.length === 0 ? (
-                  <div className="flex items-start gap-2 rounded-lg bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
-                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
-                    <span>All images, contrast ratios, and metadata look ready for EPUB export.</span>
+                {propsSkipA11y ? (
+                  <div className="flex items-start gap-2 rounded-lg bg-neutral-100 dark:bg-white/[0.05] p-3 text-xs text-neutral-600 dark:text-neutral-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5 text-emerald-500" />
+                    <span>Accessibility checks are skipped. Contrast and style notes will never block saving or exporting.</span>
+                  </div>
+                ) : issues.length === 0 ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-start gap-2 rounded-lg bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                      <span>All active checks look ready for export.</span>
+                    </div>
+                    {ignoredCount > 0 && onResetIgnoredAccessibility && (
+                      <button
+                        type="button"
+                        onClick={onResetIgnoredAccessibility}
+                        className="text-[10px] font-medium text-neutral-500 hover:text-[#d9a45b] hover:underline"
+                      >
+                        Restore {ignoredCount} ignored {ignoredCount === 1 ? 'note' : 'notes'}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <ul className="space-y-1.5">
@@ -1391,17 +1436,39 @@ export const LeftSidebar = memo(function LeftSidebar({
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
                           <span>{issue.message}</span>
                         </div>
-                        {issue.pageIndex !== undefined && (
-                          <button
-                            type="button"
-                            onClick={() => onJumpToIssue(issue.pageIndex!, issue.layerId)}
-                            className="mt-1.5 text-[10px] font-semibold text-[#9a6b2b] dark:text-[#e5b874] hover:underline"
-                          >
-                            Jump to layer →
-                          </button>
-                        )}
+                        <div className="mt-1.5 flex items-center gap-3">
+                          {issue.pageIndex !== undefined && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpToIssue(issue.pageIndex!, issue.layerId)}
+                              className="text-[10px] font-semibold text-[#9a6b2b] dark:text-[#e5b874] hover:underline"
+                            >
+                              Jump to layer →
+                            </button>
+                          )}
+                          {onIgnoreAccessibilityIssue && (
+                            <button
+                              type="button"
+                              onClick={() => onIgnoreAccessibilityIssue(issue.id)}
+                              className="text-[10px] font-medium text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200 hover:underline"
+                            >
+                              Ignore
+                            </button>
+                          )}
+                        </div>
                       </li>
                     ))}
+                    {ignoredCount > 0 && onResetIgnoredAccessibility && (
+                      <li>
+                        <button
+                          type="button"
+                          onClick={onResetIgnoredAccessibility}
+                          className="text-[10px] font-medium text-neutral-500 hover:text-[#d9a45b] hover:underline"
+                        >
+                          Restore {ignoredCount} ignored {ignoredCount === 1 ? 'note' : 'notes'}
+                        </button>
+                      </li>
+                    )}
                   </ul>
                 )}
               </div>

@@ -1,8 +1,11 @@
 {
   "appId": "io.github.prezzy636.swindle",
-  "appName": "Swindle",
+  "appName": "SwindleForge",
   "webDir": "dist",
   "android": {
+    "backgroundColor": "#11131a"
+  },
+  "ios": {
     "backgroundColor": "#11131a"
   },
   "server": {

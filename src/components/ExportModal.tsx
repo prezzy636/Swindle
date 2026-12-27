@@ -41,6 +41,8 @@ interface ExportModalProps {
   onPrint: () => void;
   onTriggerImport: () => void;
   onNotify: (msg: string) => void;
+  skipAccessibilityChecks?: boolean;
+  onToggleSkipAccessibility?: () => void;
 }
 
 const IMAGE_FORMAT_OPTIONS: Array<{ id: ImageExportFormat; label: string; hint: string }> = [
@@ -77,6 +79,8 @@ export function ExportModal({
   onPrint,
   onTriggerImport,
   onNotify,
+  skipAccessibilityChecks = false,
+  onToggleSkipAccessibility,
 }: ExportModalProps) {
   const [busy, setBusy] = useState<
     'epub' | 'img' | 'pdf' | 'pdf-exact' | 'rtf' | 'html' | 'md' | 'txt' | 'json' | 'sfz' | null
@@ -141,7 +145,7 @@ export function ExportModal({
         if (e.target === e.currentTarget && busy === null) onClose();
       }}
     >
-      <div className="flex max-h-[92dvh] w-full max-w-lg flex-col rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#161922] shadow-2xl overflow-hidden">
+      <div className="sf-panel flex max-h-[92dvh] w-full max-w-lg flex-col rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#161922] shadow-2xl overflow-hidden">
         <div className="flex shrink-0 items-center justify-between border-b border-neutral-200/80 dark:border-white/[0.08] px-5 py-3.5">
           <div className="min-w-0">
             <h2
@@ -189,6 +193,20 @@ export function ExportModal({
               </button>
             )}
           </div>
+
+          {onToggleSkipAccessibility && (
+            <label className="flex items-center justify-between gap-2 rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50/60 dark:bg-white/[0.02] px-3 py-2 text-[11px] cursor-pointer">
+              <span className="text-neutral-600 dark:text-neutral-300">
+                Skip accessibility checks (contrast, font size, alt text) — never blocks save or export
+              </span>
+              <input
+                type="checkbox"
+                checked={skipAccessibilityChecks}
+                onChange={onToggleSkipAccessibility}
+                className="h-4 w-4 shrink-0 accent-[#d9a45b]"
+              />
+            </label>
+          )}
 
           {error && (
             <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600 dark:text-red-300">

@@ -146,7 +146,7 @@ export function DeviceFileDialog({
         if (e.target === e.currentTarget && !busy) onClose();
       }}
     >
-      <div className="flex max-h-[90dvh] w-full max-w-md flex-col rounded-xl border border-neutral-200 dark:border-white/12 bg-white dark:bg-[#171b25] shadow-2xl overflow-hidden">
+      <div className="sf-panel flex max-h-[90dvh] w-full max-w-md flex-col rounded-xl border border-neutral-200 dark:border-white/12 bg-white dark:bg-[#171b25] shadow-2xl overflow-hidden">
         <div className="flex shrink-0 items-center justify-between border-b border-neutral-200/80 dark:border-white/[0.08] px-5 py-3.5">
           <div className="flex items-center gap-2 min-w-0">
             <HardDrive className="h-4 w-4 text-[#d9a45b] shrink-0" />

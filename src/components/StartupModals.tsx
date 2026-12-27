@@ -35,8 +35,8 @@ export function StartupModals({ mode, iconPresetId, onDone }: StartupModalsProps
             </div>
           </div>
 
-          <div className="rounded-xl border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] p-4 min-h-[112px]">
-            <span className="inline-block rounded bg-[#FFFC00] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#111318] mb-2">
+          <div className="sf-card rounded-xl border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-white/[0.04] p-4 min-h-[112px]">
+            <span className="inline-block rounded sf-accent-bg px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-[#111318] mb-2">
               {step.badge}
             </span>
             <p className="text-[13px] leading-relaxed text-neutral-700 dark:text-neutral-200">{step.body}</p>
@@ -49,8 +49,8 @@ export function StartupModals({ mode, iconPresetId, onDone }: StartupModalsProps
                 type="button"
                 aria-label={`Guide step ${i + 1}`}
                 onClick={() => setIndex(i)}
-                className={`h-1.5 rounded-full transition-all ${
-                  i === index ? 'w-6 bg-[#d9a45b] dark:bg-[#FFFC00]' : 'w-1.5 bg-neutral-300 dark:bg-white/20'
+                className={`h-2 rounded-full transition-all ${
+                  i === index ? 'w-7 sf-accent-bg' : 'w-2 bg-neutral-300 dark:bg-white/25 hover:bg-neutral-400 dark:hover:bg-white/40'
                 }`}
               />
             ))}
@@ -116,40 +116,47 @@ export function StartupModals({ mode, iconPresetId, onDone }: StartupModalsProps
               <h2 className="font-display text-lg font-bold leading-snug">{slide.title}</h2>
             </div>
           </div>
-          <span className="rounded bg-neutral-100 dark:bg-white/10 px-2 py-0.5 text-[10px] font-semibold">
+          <span className="sf-card shrink-0 whitespace-nowrap rounded-full bg-neutral-100 dark:bg-white/10 px-2.5 py-0.5 text-[10px] font-semibold">
             {index + 1} / {WHATS_NEW_SLIDES.length}
           </span>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr] items-stretch gap-2.5 mb-3">
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3">
+          <div className="sf-card rounded-xl border border-rose-500/30 bg-rose-500/10 p-3">
             <div className="text-[10px] font-bold uppercase tracking-wide text-rose-500 mb-1">Before</div>
             <p className="text-[12px] leading-snug">{slide.before}</p>
           </div>
           <div className="hidden sm:flex items-center justify-center text-neutral-400">
             <ArrowRight className="h-4 w-4" />
           </div>
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3">
+          <div className="sf-card rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3">
             <div className="text-[10px] font-bold uppercase tracking-wide text-emerald-500 mb-1">After</div>
             <p className="text-[12px] font-semibold leading-snug">{slide.after}</p>
           </div>
         </div>
 
-        <p className="text-[12.5px] leading-relaxed text-neutral-600 dark:text-neutral-300 mb-3">
+        <p className="text-[12.5px] leading-relaxed text-neutral-600 dark:text-neutral-300 mb-4">
           {slide.description}
         </p>
 
-        {/* Scrubbable slide bar */}
-        <input
-          type="range"
-          min={0}
-          max={WHATS_NEW_SLIDES.length - 1}
-          step={1}
-          value={index}
-          onChange={(e) => setIndex(Number(e.target.value))}
-          aria-label="Scrub What's New slides"
-          className="w-full accent-[#d9a45b] mb-4"
-        />
+        {/* Clickable dot slide indicators */}
+        <div className="mb-4 flex items-center justify-center gap-2" role="tablist" aria-label="What's New slides">
+          {WHATS_NEW_SLIDES.map((s, i) => (
+            <button
+              key={s.title}
+              type="button"
+              role="tab"
+              aria-selected={i === index}
+              aria-label={`Slide ${i + 1}: ${s.title}`}
+              onClick={() => setIndex(i)}
+              className={`h-2 rounded-full transition-all ${
+                i === index
+                  ? 'w-7 sf-accent-bg shadow-sm'
+                  : 'w-2 bg-neutral-300 dark:bg-white/25 hover:bg-neutral-400 dark:hover:bg-white/45'
+              }`}
+            />
+          ))}
+        </div>
 
         <div className="flex items-center justify-between gap-2">
           <button

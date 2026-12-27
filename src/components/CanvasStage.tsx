@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react';
 import {
   ArrowDown,
   ArrowDownToLine,
@@ -75,12 +75,15 @@ import {
   computeFitPageWidth,
   computePinchZoom,
   computeReadingPageWidth,
+  computeTightTextHeightPct,
   MAX_ZOOM,
   MIN_ZOOM,
   shouldPanInsteadOfDrag,
   type LayoutPreference,
   type LayoutProfile,
+  type VisiblePageRect,
 } from '../core/viewport';
+import { ProColorWheelModal } from './ProColorWheelModal';
 import {
   buildLayerTransform,
   buildLayerVisualStyle,
@@ -228,7 +231,13 @@ interface CanvasStageProps {
   onReorderLayerOrder?: (id: string, mode: 'front' | 'back' | 'up' | 'down') => void;
   onApproveOutOfBounds?: (id: string) => void;
   onRestoreSafeBounds?: (id: string) => void;
-  onInsertTextAt?: (variant: 'heading' | 'body', xPct: number, yPct: number) => void;
+  visibleRectGetterRef?: MutableRefObject<(() => VisiblePageRect | null) | null>;
+  onInsertTextAt?: (
+    variant: 'heading' | 'body',
+    xPct: number,
+    yPct: number,
+    visibleRect?: VisiblePageRect | null,
+  ) => void;
   onInsertStoryMention?: (
     layerId: string,
     match: StoryMentionMatch,
@@ -238,6 +247,7 @@ interface CanvasStageProps {
     layerId: string,
     match: StoryMentionMatch,
     name: string,
+    synopsis?: string,
   ) => void;
   onPickEyedropperColor?: (hex: string) => void;
   onCancelEyedropper?: () => void;
@@ -411,6 +421,7 @@ export function CanvasStage({
   showGizmo = true,
   onToggleGizmo,
   onSnapSelectedToPage,
+  visibleRectGetterRef,
 }: CanvasStageProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -510,6 +521,15 @@ export function CanvasStage({
   const [textSelection, setTextSelection] = useState<TextSelectionRange>({ start: 0, end: 0 });
   const [thumbMenuIndex, setThumbMenuIndex] = useState<number | null>(null);
   const [stripJumpDraft, setStripJumpDraft] = useState('');
+  const [canvasWheelTarget, setCanvasWheelTarget] = useState<'brush' | 'mesh-face' | null>(null);
+  const lastEditedIdRef = useRef<string | null>(null);
+  const [quickAddForm, setQuickAddForm] = useState<{
+    layerId: string;
+    match: StoryMentionMatch;
+    name: string;
+    synopsis: string;
+  } | null>(null);
+  const quickAddNameInputRef = useRef<HTMLInputElement | null>(null);
   const lastThumbTapRef = useRef<{ idx: number; time: number } | null>(null);
   const overflowNotifiedLenRef = useRef<Record<string, number>>({});
   const lastRestingWidthRef = useRef<number>(340);
@@ -846,14 +866,20 @@ export function CanvasStage({
   }, []);
 
   // Measure available stage area and compute crisp fit width.
+  // When zoomed in (> 105%), never snap page width to reading scale so the keyboard/editor cannot flash or push text!
   useEffect(() => {
     const updateSize = () => {
       if (!wrapRef.current) return;
       const rect = wrapRef.current.getBoundingClientRect();
       const lockReadingScale =
-        Boolean(editingTextId) || layoutProfile.isKeyboardOpen || focusTextEditing;
+        zoomRef.current <= 105 &&
+        (Boolean(editingTextId) || layoutProfile.isKeyboardOpen || focusTextEditing);
       if (lockReadingScale) {
         setCanvasWidth(computeReadingPageWidth(rect.width, lastRestingWidthRef.current, 6));
+        return;
+      }
+      if (zoomRef.current > 105 && (Boolean(editingTextId) || layoutProfile.isKeyboardOpen)) {
+        // Keep zoomed canvas dimensions locked rock-solid while typing
         return;
       }
       const fitW = computeFitPageWidth(
@@ -887,7 +913,46 @@ export function CanvasStage({
     }
   }, [selectedId, editingTextId, pageIndex, onEditingTextIdChange]);
 
-  // Scroll active text layer cleanly into view inside drafting desk
+  // Auto-hug text box height tightly when finishing inline edits so no dead space remains below text,
+  // and ensure a selected text box (e.g. newly added at 250% zoom) never clips its last wrapped line.
+  useEffect(() => {
+    const prevId = lastEditedIdRef.current;
+    lastEditedIdRef.current = editingTextId;
+    const targetId = prevId && editingTextId !== prevId ? prevId : !editingTextId ? selectedId : null;
+    if (!targetId) return;
+    const isExitEdit = Boolean(prevId && targetId === prevId && editingTextId !== prevId);
+    const layer = page.layers.find((l) => l.id === targetId && l.type === 'text');
+    if (!layer || !(layer.text || '').trim()) return;
+    const raf = window.requestAnimationFrame(() => {
+      const canvas = canvasRef.current;
+      const el = canvas?.querySelector(`[data-layer-id="${targetId}"]`) as HTMLElement | null;
+      if (!canvas || !el) return;
+      const canvasRect = canvas.getBoundingClientRect();
+      const boxRect = el.getBoundingClientRect();
+      const textNode = el.querySelector('[data-layer-text]') as HTMLElement | null;
+      let measured = 0;
+      if (textNode && textNode.childNodes.length > 0) {
+        const range = document.createRange();
+        range.selectNodeContents(textNode);
+        measured = range.getBoundingClientRect().height;
+      }
+      if (measured > 4 && canvasRect.height > 0) {
+        const tightH = computeTightTextHeightPct({
+          contentHeightPx: measured,
+          canvasHeightPx: canvasRect.height,
+          paddingPx: 14,
+          minHPct: 4,
+          maxHPct: 92,
+        });
+        if (isExitEdit ? Math.abs(tightH - layer.h) > 0.8 : measured + 8 > boxRect.height && tightH > layer.h + 0.4) {
+          onUpdateLayerRef.current(targetId, { h: tightH }, false);
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editingTextId, selectedId, page.layers]);
+
+  // Scroll active text layer cleanly into view only when genuinely outside the visible viewport
   useEffect(() => {
     if (!editingTextId) return;
     const scrollToActive = () => {
@@ -896,18 +961,24 @@ export function CanvasStage({
       if (!wrap || !(el instanceof HTMLElement)) return;
       const wr = wrap.getBoundingClientRect();
       const er = el.getBoundingClientRect();
+      const alreadyVisible =
+        er.top >= wr.top + 8 &&
+        er.bottom <= wr.bottom - 8 &&
+        er.left >= wr.left + 8 &&
+        er.right <= wr.right - 8;
+      if (alreadyVisible) return;
       const targetTop =
         wrap.scrollTop +
         (er.top - wr.top) -
-        Math.max(8, (wr.height - Math.min(er.height, wr.height)) * 0.25);
-      wrap.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+        Math.max(8, (wr.height - Math.min(er.height, wr.height)) * 0.28);
+      const targetLeft =
+        wrap.scrollLeft +
+        (er.left - wr.left) -
+        Math.max(8, (wr.width - Math.min(er.width, wr.width)) * 0.5);
+      wrap.scrollTo({ top: Math.max(0, targetTop), left: Math.max(0, targetLeft), behavior: 'smooth' });
     };
     const raf = window.requestAnimationFrame(scrollToActive);
-    const timer = window.setTimeout(scrollToActive, 180);
-    return () => {
-      window.cancelAnimationFrame(raf);
-      window.clearTimeout(timer);
-    };
+    return () => window.cancelAnimationFrame(raf);
   }, [editingTextId, layoutProfile.isKeyboardOpen, layoutProfile.isCompactLandscape, canvasWidth]);
 
   // Track active pointer drag / resize / rotate / drawing-node drag
@@ -1702,14 +1773,61 @@ export function CanvasStage({
     !activeSelectedLayer?.allowOutOfBounds &&
     Boolean(activeSelectedLayer && isLayerOutOfView(activeSelectedLayer));
 
+  const getVisiblePageRect = useCallback((): VisiblePageRect | null => {
+    const wrap = wrapRef.current;
+    const canvas = canvasRef.current;
+    if (!wrap || !canvas) return null;
+    const wrapRect = wrap.getBoundingClientRect();
+    const canvasRect = canvas.getBoundingClientRect();
+    if (canvasRect.width <= 0 || canvasRect.height <= 0) return null;
+    const leftPx = Math.max(canvasRect.left, wrapRect.left);
+    const topPx = Math.max(canvasRect.top, wrapRect.top);
+    const rightPx = Math.min(canvasRect.right, wrapRect.right);
+    const bottomPx = Math.min(canvasRect.bottom, wrapRect.bottom);
+    if (rightPx <= leftPx || bottomPx <= topPx) return null;
+    return {
+      leftPct: ((leftPx - canvasRect.left) / canvasRect.width) * 100,
+      topPct: ((topPx - canvasRect.top) / canvasRect.height) * 100,
+      widthPct: ((rightPx - leftPx) / canvasRect.width) * 100,
+      heightPct: ((bottomPx - topPx) / canvasRect.height) * 100,
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visibleRectGetterRef) return;
+    visibleRectGetterRef.current = getVisiblePageRect;
+    return () => {
+      visibleRectGetterRef.current = null;
+    };
+  }, [visibleRectGetterRef, getVisiblePageRect]);
+
+  useEffect(() => {
+    if (!editingTextId) {
+      setQuickAddForm(null);
+    } else {
+      setQuickAddForm((prev) => (prev && prev.layerId === editingTextId ? prev : null));
+    }
+  }, [editingTextId]);
+
+  useEffect(() => {
+    if (quickAddForm) {
+      window.setTimeout(() => quickAddNameInputRef.current?.focus(), 20);
+    }
+  }, [Boolean(quickAddForm)]);
+
   const mentionMatch = editingLayer
     ? detectStoryMentionQuery(editingLayer.text || '', textSelection.start)
     : null;
-  const mentionEntries = mentionMatch
-    ? filterStoryBibleEntries(storyBible, mentionMatch.category, mentionMatch.query)
+  const activeQuickAdd =
+    quickAddForm && editingLayer && quickAddForm.layerId === editingLayer.id
+      ? quickAddForm
+      : null;
+  const effectiveMentionMatch = activeQuickAdd ? activeQuickAdd.match : mentionMatch;
+  const mentionEntries = effectiveMentionMatch
+    ? filterStoryBibleEntries(storyBible, effectiveMentionMatch.category, effectiveMentionMatch.query)
     : [];
-  const mentionCatMeta = mentionMatch
-    ? STORY_BIBLE_CATEGORIES.find((c) => c.id === mentionMatch.category)
+  const mentionCatMeta = effectiveMentionMatch
+    ? STORY_BIBLE_CATEGORIES.find((c) => c.id === effectiveMentionMatch.category)
     : null;
 
   const stageTouchAction =
@@ -1993,64 +2111,150 @@ export function CanvasStage({
         />
       )}
 
-      {/* Story Bible @/ch Mention Autocomplete Picker */}
-      {editingLayer && mentionMatch && (
+      {/* Story Bible @/ch Mention Autocomplete Picker + Inline Quick-Add Form */}
+      {editingLayer && effectiveMentionMatch && (
         <div
           role="listbox"
           aria-label={`Story Bible ${mentionCatMeta?.label || ''}`}
-          className="z-40 flex flex-col gap-1 border-b border-[#d9a45b]/50 bg-white dark:bg-[#171b25] px-3 py-2 shadow-lg"
+          className="sf-panel z-40 flex flex-col gap-1.5 border-b border-[#d9a45b]/50 bg-white dark:bg-[#171b25] px-3 py-2 shadow-lg"
         >
           <div className="flex items-center justify-between text-[10px] font-semibold text-[#9a6b2b] dark:text-[#e5b874]">
             <span className="inline-flex items-center gap-1">
               <BookMarked className="h-3 w-3" />
-              {mentionCatMeta?.label || 'Story Bible'} ({mentionMatch.shortcut})
+              {mentionCatMeta?.label || 'Story Bible'} ({effectiveMentionMatch.shortcut})
             </span>
-            {mentionMatch.query && (
-              <span className="font-mono text-neutral-500">Filter: “{mentionMatch.query}”</span>
+            {effectiveMentionMatch.query && !activeQuickAdd && (
+              <span className="font-mono text-neutral-500">Filter: “{effectiveMentionMatch.query}”</span>
             )}
           </div>
-          {mentionEntries.length === 0 ? (
-            <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
-              No {mentionCatMeta?.label.toLowerCase()} match yet.
-            </p>
-          ) : (
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-              {mentionEntries.slice(0, 8).map((entry) => (
+
+          {activeQuickAdd ? (
+            <form
+              data-bible-quick-add-form=""
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmedName = activeQuickAdd.name.trim();
+                if (!trimmedName) {
+                  quickAddNameInputRef.current?.focus();
+                  return;
+                }
+                const trimmedSynopsis = activeQuickAdd.synopsis.trim();
+                const { layerId, match } = activeQuickAdd;
+                setQuickAddForm(null);
+                onQuickAddBibleEntry?.(layerId, match, trimmedName, trimmedSynopsis);
+              }}
+              className="flex flex-col gap-2 rounded-lg border border-[#d9a45b]/60 bg-[#d9a45b]/10 p-2.5"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                <input
+                  ref={quickAddNameInputRef}
+                  type="text"
+                  data-bible-quick-add-name=""
+                  value={activeQuickAdd.name}
+                  onChange={(e) =>
+                    setQuickAddForm((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setQuickAddForm(null);
+                    }
+                  }}
+                  placeholder={mentionCatMeta?.namePlaceholder || `New ${mentionCatMeta?.singular || 'entry'} name`}
+                  aria-label={`${mentionCatMeta?.singular || 'Entry'} name`}
+                  className="h-8 w-full rounded-md border border-neutral-300 dark:border-white/20 bg-white dark:bg-[#0f1116] px-2.5 text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:border-[#d9a45b] focus:outline-none"
+                />
+                <input
+                  type="text"
+                  data-bible-quick-add-synopsis=""
+                  value={activeQuickAdd.synopsis}
+                  onChange={(e) =>
+                    setQuickAddForm((prev) => (prev ? { ...prev, synopsis: e.target.value } : prev))
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setQuickAddForm(null);
+                    }
+                  }}
+                  placeholder={`Synopsis (optional)`}
+                  aria-label={`${mentionCatMeta?.singular || 'Entry'} synopsis (optional)`}
+                  className="h-8 w-full rounded-md border border-neutral-300 dark:border-white/20 bg-white dark:bg-[#0f1116] px-2.5 text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:border-[#d9a45b] focus:outline-none"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
                 <button
-                  key={entry.id}
                   type="button"
-                  role="option"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => onInsertStoryMention?.(editingLayer.id, mentionMatch, entry)}
-                  className="flex max-w-[200px] shrink-0 flex-col items-start rounded-md border border-neutral-200 dark:border-white/12 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1 text-left hover:border-[#d9a45b] hover:bg-[#d9a45b]/10 transition-colors"
+                  onClick={() => setQuickAddForm(null)}
+                  className="h-7 rounded-md border border-neutral-300 dark:border-white/15 px-2.5 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-white/10"
                 >
-                  <span className="truncate max-w-full text-xs font-bold text-neutral-900 dark:text-neutral-100">
-                    {entry.name}
-                  </span>
-                  {entry.synopsis && (
-                    <span className="truncate max-w-full text-[10px] text-neutral-500 dark:text-neutral-400">
-                      {entry.synopsis}
-                    </span>
-                  )}
+                  Cancel
                 </button>
-              ))}
-            </div>
-          )}
-          {onQuickAddBibleEntry && (
-            <div className="flex items-center pt-0.5">
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  const candidateName = (mentionMatch.query || '').trim() || `New ${mentionCatMeta?.singular || 'entry'}`;
-                  onQuickAddBibleEntry(editingLayer.id, mentionMatch, candidateName);
-                }}
-                className="inline-flex items-center gap-1 rounded-md border border-[#d9a45b]/70 bg-[#d9a45b]/15 px-2.5 py-1 text-[11px] font-semibold text-[#8c5d1c] dark:text-[#FFFC00] hover:bg-[#d9a45b]/25 transition-colors"
-              >
-                <Plus className="h-3 w-3" />
-                Add &ldquo;{mentionMatch.query.trim() || `New ${mentionCatMeta?.singular || 'entry'}`}&rdquo; to {mentionCatMeta?.singular || 'Bible'}
-              </button>
-            </div>
+                <button
+                  type="submit"
+                  data-bible-quick-add-submit=""
+                  disabled={!activeQuickAdd.name.trim()}
+                  className="h-7 rounded-md bg-[#d9a45b] px-3 text-[11px] font-bold text-[#111318] hover:bg-[#e5b46e] disabled:opacity-45"
+                >
+                  Save &amp; Insert
+                </button>
+              </div>
+            </form>
+          ) : (
+            <>
+              {mentionEntries.length === 0 ? (
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                  No {mentionCatMeta?.label.toLowerCase()} match yet.
+                </p>
+              ) : (
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {mentionEntries.slice(0, 8).map((entry) => (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      role="option"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => onInsertStoryMention?.(editingLayer.id, effectiveMentionMatch, entry)}
+                      className="flex max-w-[200px] shrink-0 flex-col items-start rounded-md border border-neutral-200 dark:border-white/12 bg-neutral-50 dark:bg-white/[0.04] px-2.5 py-1 text-left hover:border-[#d9a45b] hover:bg-[#d9a45b]/10 transition-colors"
+                    >
+                      <span className="truncate max-w-full text-xs font-bold text-neutral-900 dark:text-neutral-100">
+                        {entry.name}
+                      </span>
+                      {entry.synopsis && (
+                        <span className="truncate max-w-full text-[10px] text-neutral-500 dark:text-neutral-400">
+                          {entry.synopsis}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {onQuickAddBibleEntry && (
+                <div className="flex items-center pt-0.5">
+                  <button
+                    type="button"
+                    data-bible-quick-add-open=""
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setQuickAddForm({
+                        layerId: editingLayer.id,
+                        match: effectiveMentionMatch,
+                        name: (effectiveMentionMatch.query || '').trim(),
+                        synopsis: '',
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-[#d9a45b]/70 bg-[#d9a45b]/15 px-2.5 py-1 text-[11px] font-semibold text-[#8c5d1c] dark:text-[#FFFC00] hover:bg-[#d9a45b]/25 transition-colors"
+                  >
+                    <Plus className="h-3 w-3" />
+                    {effectiveMentionMatch.query.trim()
+                      ? `Add “${effectiveMentionMatch.query.trim()}” to ${mentionCatMeta?.singular || 'Bible'}`
+                      : `Add new ${mentionCatMeta?.singular || 'entry'}`}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
@@ -2082,14 +2286,16 @@ export function CanvasStage({
               <PenTool className="h-3.5 w-3.5 text-[#d9a45b]" />
               <span>{brush.eraser ? 'Eraser' : 'Draw'}</span>
             </div>
-            <input
-              type="color"
-              value={brush.color}
+            <button
+              type="button"
               disabled={brush.eraser}
-              onChange={(e) => onBrushChange({ ...brush, color: e.target.value, eraser: false })}
+              onClick={() => setCanvasWheelTarget('brush')}
               aria-label="Brush color"
-              className="h-6 w-7 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent disabled:opacity-40"
-            />
+              title="Open spin color wheel for brush"
+              className="h-6 w-7 shrink-0 cursor-pointer rounded border border-neutral-300 dark:border-white/25 p-0.5 bg-neutral-100 dark:bg-white/10 disabled:opacity-40"
+            >
+              <span style={{ backgroundColor: brush.color }} className="block h-full w-full rounded-[3px]" />
+            </button>
             <PrecisionHoldSlider
               compact
               label="Size"
@@ -2198,7 +2404,7 @@ export function CanvasStage({
         <div
           role="menu"
           aria-label={`Actions for ${menuLayer.name}`}
-          className="absolute left-1/2 top-14 z-50 w-max max-w-[94vw] -translate-x-1/2 rounded-xl border border-[#d9a45b]/60 bg-white/98 dark:bg-[#181c26]/98 shadow-2xl overflow-hidden"
+          className="sf-panel absolute left-1/2 top-14 z-50 w-max max-w-[94vw] -translate-x-1/2 rounded-xl border border-[#d9a45b]/60 bg-white/98 dark:bg-[#181c26]/98 shadow-2xl overflow-hidden"
         >
           <div className="flex items-center justify-between gap-4 border-b border-neutral-200/80 dark:border-white/10 px-3 py-1.5">
             <span className="max-w-[200px] truncate text-[11px] font-semibold text-neutral-700 dark:text-neutral-200">
@@ -2359,7 +2565,7 @@ export function CanvasStage({
         ref={wrapRef}
         data-testid="canvas-stage-wrapper"
         style={{ touchAction: stageTouchAction, overscrollBehavior: 'contain' }}
-        className={`studio-dot-grid relative flex flex-1 overflow-auto ${deskPadClass} ${
+        className={`sf-backdrop studio-dot-grid relative flex flex-1 overflow-auto ${deskPadClass} ${
           eyedropperTarget
             ? 'cursor-crosshair'
             : zoomMode
@@ -2675,7 +2881,7 @@ export function CanvasStage({
                       top: `${Math.max(6, Math.min(82, nodeMenu.yPct + 4))}%`,
                     }}
                     onPointerDown={(e) => e.stopPropagation()}
-                    className="pointer-events-auto absolute z-50 flex flex-col gap-0.5 rounded-lg border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1 text-xs shadow-2xl min-w-[140px]"
+                    className="sf-panel pointer-events-auto absolute z-50 flex flex-col gap-0.5 rounded-lg border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1 text-xs shadow-2xl min-w-[140px]"
                   >
                     <button
                       type="button"
@@ -2831,7 +3037,7 @@ export function CanvasStage({
                 top: `${emptyCanvasMenu.yPct}%`,
               }}
               onPointerDown={(e) => e.stopPropagation()}
-              className="absolute z-50 flex flex-col gap-1 rounded-xl border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1.5 shadow-2xl min-w-[164px]"
+              className="sf-panel absolute z-50 flex flex-col gap-1 rounded-xl border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1.5 shadow-2xl min-w-[164px]"
             >
               <button
                 type="button"
@@ -2839,7 +3045,7 @@ export function CanvasStage({
                 onClick={() => {
                   const { xPct, yPct } = emptyCanvasMenu;
                   setEmptyCanvasMenu(null);
-                  onInsertTextAt('heading', xPct, yPct);
+                  onInsertTextAt('heading', xPct, yPct, getVisiblePageRect());
                 }}
                 className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/20"
               >
@@ -2852,7 +3058,7 @@ export function CanvasStage({
                 onClick={() => {
                   const { xPct, yPct } = emptyCanvasMenu;
                   setEmptyCanvasMenu(null);
-                  onInsertTextAt('body', xPct, yPct);
+                  onInsertTextAt('body', xPct, yPct, getVisiblePageRect());
                 }}
                 className="flex items-center gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium text-neutral-800 dark:text-neutral-100 hover:bg-[#d9a45b]/20"
               >
@@ -2927,7 +3133,7 @@ export function CanvasStage({
             <div
               role="menu"
               aria-label={`Actions for Page ${thumbMenuIndex + 1}`}
-              className="absolute bottom-full left-3 z-50 mb-2 flex items-center gap-1 rounded-lg border border-[#d9a45b]/60 bg-white dark:bg-[#181c26] p-1.5 shadow-2xl"
+              className="sf-panel absolute bottom-full left-3 z-50 mb-2 flex items-center gap-1 rounded-lg border border-[#d9a45b]/60 bg-white dark:bg-[#181c26] p-1.5 shadow-2xl"
             >
               <span className="px-1.5 text-[10px] font-semibold text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
                 Page {thumbMenuIndex + 1}
@@ -3199,15 +3405,16 @@ export function CanvasStage({
             </div>
 
             <div className="flex items-center justify-between gap-2 pt-1 border-t border-neutral-200/80 dark:border-white/10">
-              <label className="flex items-center gap-1.5 text-[10px] font-medium text-neutral-600 dark:text-neutral-300">
-                <input
-                  type="color"
-                  value={meshFaceColor}
-                  onChange={(e) => recolorSelected(e.target.value)}
-                  className="h-6 w-7 cursor-pointer rounded border border-neutral-300 dark:border-white/15 bg-transparent"
-                />
+              <button
+                type="button"
+                onClick={() => setCanvasWheelTarget('mesh-face')}
+                className="flex items-center gap-1.5 text-[10px] font-medium text-neutral-600 dark:text-neutral-300"
+              >
+                <span className="h-6 w-7 rounded border border-neutral-300 dark:border-white/25 p-0.5 bg-neutral-100 dark:bg-white/10">
+                  <span style={{ backgroundColor: meshFaceColor }} className="block h-full w-full rounded-[3px]" />
+                </span>
                 <span>Color face</span>
-              </label>
+              </button>
               <button
                 type="button"
                 onClick={hideSelected}
@@ -3290,6 +3497,28 @@ export function CanvasStage({
           </div>
         );
       })()}
+
+      <ProColorWheelModal
+        open={canvasWheelTarget !== null}
+        label={canvasWheelTarget === 'mesh-face' ? '3D Face Color' : 'Brush Color'}
+        value={canvasWheelTarget === 'mesh-face' ? meshFaceColor : brush.color}
+        onApply={(hex) => {
+          if (canvasWheelTarget === 'mesh-face') {
+            setMeshFaceColor(hex);
+            if (meshEditLayerId) {
+              const target = page.layers.find((l) => l.id === meshEditLayerId && l.type === '3d');
+              if (target && target.selectedFaces?.length) {
+                const nextColors = { ...(target.faceColors || {}) };
+                for (const id of target.selectedFaces) nextColors[id] = hex;
+                onUpdateLayer(target.id, { faceColors: nextColors }, true);
+              }
+            }
+          } else if (canvasWheelTarget === 'brush') {
+            onBrushChange({ ...brush, color: hex, eraser: false });
+          }
+        }}
+        onClose={() => setCanvasWheelTarget(null)}
+      />
     </section>
   );
 }

@@ -1,5 +1,5 @@
 export const APP_NAME = 'SwindleForge';
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.0.2';
 export const GITHUB_REPO = 'prezzy636/Swindle';
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 export const GITHUB_PAGES_URL = 'https://prezzy636.github.io/Swindle/';
@@ -148,6 +148,8 @@ export interface AppPreferences {
   toolTabOrder: StudioToolTabId[];
   keepScreenAwake: boolean;
   showGizmo: boolean;
+  skipAccessibilityChecks: boolean;
+  ignoredAccessibilityIds: string[];
 }
 
 export const DEFAULT_APP_PREFERENCES: AppPreferences = {
@@ -157,6 +159,8 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   toolTabOrder: [...DEFAULT_TOOL_TAB_ORDER],
   keepScreenAwake: false,
   showGizmo: true,
+  skipAccessibilityChecks: false,
+  ignoredAccessibilityIds: [],
 };
 
 const PREFS_KEY = 'swindleforge-preferences-v1';
@@ -200,6 +204,10 @@ export function loadAppPreferences(): AppPreferences {
       toolTabOrder: normalizeToolTabOrder(parsed.toolTabOrder),
       keepScreenAwake: Boolean(parsed.keepScreenAwake),
       showGizmo: parsed.showGizmo !== false,
+      skipAccessibilityChecks: Boolean(parsed.skipAccessibilityChecks),
+      ignoredAccessibilityIds: Array.isArray(parsed.ignoredAccessibilityIds)
+        ? parsed.ignoredAccessibilityIds.filter((id): id is string => typeof id === 'string')
+        : [],
     };
   } catch {
     return { ...DEFAULT_APP_PREFERENCES };
@@ -340,3 +348,26 @@ export function hexToRgba(hex: string, alpha: number): string {
   const b = num & 255;
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
+
+/**
+ * Compare two semantic version strings (e.g. "v2.0.0" vs "1.0.6").
+ * Returns 1 if a > b, -1 if a < b, 0 if equal.
+ */
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string): [number, number, number] => {
+    const cleaned = String(raw || '').trim().replace(/^v/i, '').split('-')[0];
+    const parts = cleaned.split('.').map((p) => {
+      const n = Number.parseInt(p, 10);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    });
+    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] > pb[i]) return 1;
+    if (pa[i] < pb[i]) return -1;
+  }
+  return 0;
+}
+

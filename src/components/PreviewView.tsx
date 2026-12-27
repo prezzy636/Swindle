@@ -252,9 +252,9 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
   const pageWidth = Math.round(fitWidth * (zoom / 100));
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden bg-[#1a1d26] text-[#f2f0ec]">
+    <div className="sf-backdrop flex flex-1 flex-col overflow-hidden bg-[#1a1d26] text-[#f2f0ec]">
       {/* Reader toolbar */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#14171f] px-2.5 sm:px-6 overflow-x-auto">
+      <div className="sf-panel flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/[0.08] bg-[#14171f] px-2.5 sm:px-6 overflow-x-auto">
         <div className="flex items-center gap-2 min-w-0 shrink">
           <span className="max-w-[96px] sm:max-w-[200px] truncate text-xs sm:text-sm font-medium">{book.title}</span>
           <span className="hidden sm:inline text-xs font-mono tabular-nums text-neutral-400">
@@ -346,7 +346,7 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
           onClick={goPrev}
           disabled={index === 0}
           aria-label="Previous page"
-          className="fixed left-2 sm:left-4 top-1/2 z-20 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
+          className="sf-panel fixed left-2 sm:left-4 top-1/2 z-20 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
         >
           <ChevronLeft className="h-5 w-5" />
         </button>
@@ -361,7 +361,7 @@ export function PreviewView({ book, initialPageIndex, onNotify, onBackToStudio }
           onClick={goNext}
           disabled={index + step >= book.pages.length && !(spread && index === 0 && book.pages.length > 1)}
           aria-label="Next page"
-          className="fixed right-2 sm:right-4 top-1/2 z-20 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
+          className="sf-panel fixed right-2 sm:right-4 top-1/2 z-20 flex h-9 w-9 sm:h-11 sm:w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-[#14171f]/90 text-white hover:border-[#d9a45b] disabled:opacity-25 transition-colors"
         >
           <ChevronRight className="h-5 w-5" />
         </button>

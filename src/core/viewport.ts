@@ -137,3 +137,96 @@ export function shouldPanInsteadOfDrag(params: {
   }
   return false;
 }
+
+export interface VisiblePageRect {
+  leftPct: number;
+  topPct: number;
+  widthPct: number;
+  heightPct: number;
+}
+
+/**
+ * Compute a text box that fits comfortably inside the currently visible zoomed viewport
+ * and sits centered in the writer's view (even at 250% zoom).
+ */
+export function computeCenteredVisibleTextBox(params: {
+  variant: 'heading' | 'body';
+  visibleRect?: VisiblePageRect | null;
+  anchor?: { xPct: number; yPct: number } | null;
+}): { x: number; y: number; w: number; h: number } {
+  const isHeading = params.variant === 'heading';
+  const defaultW = params.anchor ? 60 : isHeading ? 72 : 66;
+  // Snug initial heights matching default text without excess bottom dead space
+  const defaultH = isHeading ? 7.5 : 9.5;
+
+  const rawRect = params.visibleRect;
+  const hasValidRect =
+    Boolean(rawRect) &&
+    Number.isFinite(rawRect!.widthPct) &&
+    Number.isFinite(rawRect!.heightPct) &&
+    rawRect!.widthPct > 8 &&
+    rawRect!.heightPct > 8;
+
+  if (!hasValidRect) {
+    const w = defaultW;
+    const h = defaultH;
+    const x = params.anchor
+      ? Math.max(2, Math.min(100 - w - 2, Math.round((params.anchor.xPct - w / 2) * 10) / 10))
+      : Math.round(((100 - w) / 2) * 10) / 10;
+    const y = params.anchor
+      ? Math.max(2, Math.min(100 - h - 2, Math.round((params.anchor.yPct - h / 2) * 10) / 10))
+      : isHeading
+        ? 16
+        : 36;
+    return { x, y, w, h };
+  }
+
+  const left = Math.max(0, Math.min(100, rawRect!.leftPct));
+  const top = Math.max(0, Math.min(100, rawRect!.topPct));
+  const right = Math.max(left, Math.min(100, left + rawRect!.widthPct));
+  const bottom = Math.max(top, Math.min(100, top + rawRect!.heightPct));
+  const visW = Math.max(12, right - left);
+  const visH = Math.max(12, bottom - top);
+
+  // Shrink width to leave breathing room on both sides of the visible zoomed viewport
+  const maxFitW = Math.max(18, Math.round(visW * 0.84 * 10) / 10);
+  const w = Math.min(defaultW, maxFitW);
+
+  // Hug content height tightly while never exceeding the visible viewport slice
+  const maxFitH = Math.max(6, Math.round(visH * 0.36 * 10) / 10);
+  const h = Math.min(defaultH, maxFitH);
+
+  // Always center cleanly inside the visible viewport so long-press and toolbar match
+  const centerX = left + visW / 2;
+  const centerY = top + visH / 2;
+  const targetCenterY =
+    params.anchor && visW >= 70
+      ? Math.max(top + h / 2 + 1, Math.min(bottom - h / 2 - 1, params.anchor.yPct))
+      : centerY;
+
+  const x = Math.max(2, Math.min(100 - w - 2, Math.round((centerX - w / 2) * 10) / 10));
+  const y = Math.max(2, Math.min(100 - h - 2, Math.round((targetCenterY - h / 2) * 10) / 10));
+
+  return { x, y, w, h };
+}
+
+/**
+ * Compute a tight page-percentage height that hugs measured text content
+ * with a small comfortable padding (eliminating excess empty space below text).
+ */
+export function computeTightTextHeightPct(params: {
+  contentHeightPx: number;
+  canvasHeightPx: number;
+  paddingPx?: number;
+  minHPct?: number;
+  maxHPct?: number;
+}): number {
+  const { contentHeightPx, canvasHeightPx, paddingPx = 8, minHPct = 4, maxHPct = 96 } = params;
+  if (!Number.isFinite(contentHeightPx) || !Number.isFinite(canvasHeightPx) || canvasHeightPx <= 0) {
+    return minHPct;
+  }
+  const pct = ((contentHeightPx + paddingPx) / canvasHeightPx) * 100;
+  return Math.max(minHPct, Math.min(maxHPct, Math.round(pct * 10) / 10));
+}
+
+

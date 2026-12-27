@@ -73,7 +73,7 @@ export function Gizmo3D({
         onClick={onToggleEnabled}
         title="Show 3D XYZ Gizmo (long-press to toggle)"
         data-gizmo-3d-toggle=""
-        className="absolute right-3 top-3 z-30 flex h-8 items-center gap-1 rounded-full border border-neutral-300/80 dark:border-white/15 bg-white/80 dark:bg-[#171b24]/85 px-2.5 text-[10px] font-semibold text-neutral-700 dark:text-neutral-200 backdrop-blur-md shadow-md hover:border-[#FFFC00]"
+        className="sf-panel absolute right-3 top-3 z-30 flex h-8 items-center gap-1 rounded-full border border-neutral-300/80 dark:border-white/15 bg-white/80 dark:bg-[#171b24]/85 px-2.5 text-[10px] font-semibold text-neutral-700 dark:text-neutral-200 backdrop-blur-md shadow-md hover:border-[#FFFC00]"
       >
         <span className="h-1.5 w-1.5 rounded-full bg-[#FE2C55]" />
         <span className="h-1.5 w-1.5 rounded-full bg-[#00E676]" />
@@ -143,7 +143,7 @@ export function Gizmo3D({
         setDragging(false);
       }}
       title="Drag to orbit 3D shape · Tap X/Y/Z to snap · Long-press to turn OFF"
-      className={`absolute right-3 top-3 z-30 flex flex-col items-center select-none touch-none rounded-2xl border border-neutral-300/60 dark:border-white/15 bg-white/75 dark:bg-[#141720]/80 backdrop-blur-md shadow-lg p-1 ${
+      className={`sf-panel absolute right-3 top-3 z-30 flex flex-col items-center select-none touch-none rounded-2xl border border-neutral-300/60 dark:border-white/15 bg-white/75 dark:bg-[#141720]/80 backdrop-blur-md shadow-lg p-1 ${
         dragging ? 'cursor-grabbing' : 'cursor-grab'
       }`}
       style={{ width: 80 }}

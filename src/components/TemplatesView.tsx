@@ -66,7 +66,7 @@ export function TemplatesView({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto bg-[#f4f2ee] dark:bg-[#0f1116]">
+    <div className="sf-backdrop flex-1 overflow-y-auto bg-[#f4f2ee] dark:bg-[#0f1116]">
       <div className="mx-auto max-w-6xl px-6 py-10 space-y-8">
         {/* Hero header */}
         <div className="flex flex-col gap-6 md:flex-row md:items-end md:justify-between">
@@ -126,7 +126,7 @@ export function TemplatesView({
 
         {/* Filter & Search bar */}
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-neutral-200/70 dark:bg-white/[0.05] p-1">
+          <div className="sf-card flex flex-wrap items-center gap-1 rounded-lg bg-neutral-200/70 dark:bg-white/[0.05] p-1">
             {TEMPLATE_CATEGORIES.map((cat) => {
               const active = category === cat;
               return (
@@ -167,7 +167,7 @@ export function TemplatesView({
               {filteredCustom.map((tpl) => (
                 <div
                   key={tpl.id}
-                  className="group flex flex-col overflow-hidden rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-white dark:bg-[#171a22]"
+                  className="sf-panel group flex flex-col overflow-hidden rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-white dark:bg-[#171a22]"
                 >
                   <button
                     type="button"
@@ -220,7 +220,7 @@ export function TemplatesView({
               key={spec.id}
               type="button"
               onClick={() => onStartBook(buildBookFromTemplate(spec))}
-              className="group flex flex-col overflow-hidden rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-white dark:bg-[#171a22] text-left hover:border-[#d9a45b] transition-colors"
+              className="sf-panel group flex flex-col overflow-hidden rounded-lg border border-neutral-200 dark:border-white/[0.08] bg-white dark:bg-[#171a22] text-left hover:border-[#d9a45b] transition-colors"
             >
               <div
                 style={{ background: spec.background }}
