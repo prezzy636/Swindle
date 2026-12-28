@@ -70,6 +70,7 @@ export function SettingsView({
   const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'ready' | 'error'>('idle');
   const [latestTag, setLatestTag] = useState<string>('');
   const [releaseNotes, setReleaseNotes] = useState<string>('');
+  const [releaseHtmlUrl, setReleaseHtmlUrl] = useState<string>(`${GITHUB_REPO_URL}/releases/latest`);
   const [downloadProgress, setDownloadProgress] = useState<number>(0);
   const [downloadBytes, setDownloadBytes] = useState<string>('');
   const [updateMessage, setUpdateMessage] = useState<string>('');
@@ -167,6 +168,7 @@ export function SettingsView({
       }
       const data = (await res.json()) as {
         tag_name?: string;
+        html_url?: string;
         body?: string;
         assets?: Array<{ name: string; browser_download_url: string; size?: number }>;
         tarball_url?: string;
@@ -174,7 +176,17 @@ export function SettingsView({
       const tag = String(data.tag_name || '').replace(/^v/i, '');
       const assets = Array.isArray(data.assets) ? data.assets : [];
       setLatestTag(tag || APP_VERSION);
-      setReleaseNotes(String(data.body || '').slice(0, 320));
+      if (data.html_url) {
+        setReleaseHtmlUrl(data.html_url);
+      }
+      const cleanNotes = String(data.body || '')
+        .replace(/^#{1,6}\s*/gm, '')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/\*([^*]+)\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .trim()
+        .slice(0, 360);
+      setReleaseNotes(cleanNotes);
       setReleaseAssets(
         assets.map((a) => ({
           name: a.name,
@@ -208,16 +220,57 @@ export function SettingsView({
     }
   };
 
-  const downloadUpdate = async () => {
-    if (!downloadUrl) {
-      window.location.href = GITHUB_REPO_URL;
+  const triggerNativeDownload = (url: string, filename: string) => {
+    const a = document.createElement('a');
+    a.href = url;
+    if (filename) a.download = filename;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const downloadUpdate = async (overrideUrl?: string, overrideName?: string) => {
+    const targetUrl = overrideUrl || downloadUrl;
+    const targetName =
+      overrideName ||
+      releaseAssets.find((a) => a.url === targetUrl)?.name ||
+      `SwindleForge-v${latestTag || APP_VERSION}.apk`;
+
+    if (!targetUrl) {
+      window.location.assign(releaseHtmlUrl || `${GITHUB_REPO_URL}/releases/latest`);
       return;
     }
+
+    // GitHub Release asset URLs redirect (302) to objects.githubusercontent.com without CORS
+    // headers, so browser/WebView fetch() is always blocked. Hand GitHub downloads directly
+    // to the browser / Android Download Manager instead!
+    const isGitHubReleaseAsset =
+      /github\.com\/.+\/releases\/download\//i.test(targetUrl) ||
+      /githubusercontent\.com/i.test(targetUrl);
+
+    if (isGitHubReleaseAsset) {
+      setUpdateState('downloading');
+      setDownloadProgress(100);
+      setDownloadBytes(targetName);
+      try {
+        triggerNativeDownload(targetUrl, targetName);
+        setUpdateState('ready');
+        setUpdateMessage(
+          `Started downloading ${targetName}. Check your phone's Downloads / notification bar, then tap the file to install.`,
+        );
+      } catch {
+        setUpdateState('error');
+        setUpdateMessage('Could not start direct download. Tap "Open Releases" to download manually.');
+      }
+      return;
+    }
+
     setUpdateState('downloading');
     setDownloadProgress(0);
     setDownloadBytes('Starting stream…');
     try {
-      const res = await fetch(downloadUrl);
+      const res = await fetch(targetUrl);
       if (!res.ok || !res.body) {
         throw new Error('stream unavailable');
       }
@@ -239,22 +292,18 @@ export function SettingsView({
       setDownloadProgress(100);
       setDownloadBytes(formatBytes(loaded));
       setUpdateState('ready');
-      setUpdateMessage(`Update v${latestTag || APP_VERSION} downloaded (${formatBytes(loaded)}). Tap Refresh to load.`);
-      // Trigger save if APK blob
+      setUpdateMessage(`Update v${latestTag || APP_VERSION} downloaded (${formatBytes(loaded)}).`);
       const blob = new Blob(chunks as BlobPart[]);
-      if (downloadUrl.toLowerCase().endsWith('.apk')) {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `SwindleForge-v${latestTag || APP_VERSION}.apk`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-      }
+      const blobUrl = URL.createObjectURL(blob);
+      triggerNativeDownload(blobUrl, targetName);
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
     } catch {
-      setUpdateState('error');
-      setUpdateMessage('Browser blocked direct stream download — you can open the GitHub release page.');
+      // Seamless fallback to native browser/Android downloader
+      triggerNativeDownload(targetUrl, targetName);
+      setUpdateState('ready');
+      setUpdateMessage(
+        `Opened ${targetName} via your device downloader. Check your Downloads folder to install.`,
+      );
     }
   };
 
@@ -373,16 +422,15 @@ export function SettingsView({
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#FFFC00] px-3.5 text-[12px] font-bold text-[#111318]"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                Refresh to Updated App
+                Refresh App
               </button>
             )}
             <a
-              href={GITHUB_REPO_URL}
-              target="_blank"
-              rel="noreferrer"
+              href={releaseHtmlUrl || `${GITHUB_REPO_URL}/releases/latest`}
+              rel="noopener noreferrer"
               className="inline-flex h-9 items-center rounded-lg border border-neutral-300 dark:border-white/15 px-3 text-[12px] font-medium hover:bg-neutral-100 dark:hover:bg-white/10"
             >
-              Open GitHub
+              Open Releases
             </a>
           </div>
 
@@ -407,7 +455,7 @@ export function SettingsView({
             </div>
           )}
           {releaseNotes && (
-            <pre className="min-w-0 w-full max-w-full overflow-hidden whitespace-pre-wrap break-all rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-black/25 p-2.5 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+            <pre className="min-w-0 w-full max-w-full overflow-hidden whitespace-pre-wrap break-words rounded-lg border border-neutral-200 dark:border-white/10 bg-neutral-50 dark:bg-black/25 p-2.5 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300 font-sans">
               {releaseNotes}
             </pre>
           )}
@@ -423,16 +471,15 @@ export function SettingsView({
                   .map((asset) => {
                     const label = formatReleaseAssetLabel(asset.name);
                     return (
-                      <a
+                      <button
                         key={asset.name}
-                        href={asset.url}
-                        target="_blank"
-                        rel="noreferrer"
+                        type="button"
+                        onClick={() => void downloadUpdate(asset.url, asset.name)}
                         className="inline-flex items-center gap-1 rounded-lg border border-neutral-300 dark:border-white/15 px-2.5 py-1 text-[11px] font-medium hover:bg-neutral-100 dark:hover:bg-white/10 max-w-full truncate"
                       >
                         <Download className="h-3 w-3 shrink-0" />
                         <span className="truncate">{label}</span>
-                      </a>
+                      </button>
                     );
                   })}
               </div>
