@@ -6,17 +6,20 @@ import {
   applyListModeToText,
   computeMinTextBoxCapacity,
   getNextListPrefix,
+  insertListContinuation,
   isDefaultPlaceholderText,
   PLACEHOLDER_BODY_TEXT,
   PLACEHOLDER_HEADING_TEXT,
 } from './richText';
 import { computePushPullOffsets } from './shapes3d';
+import { probeNetworkOnline } from './network';
 import {
   alignLayer,
   bringLayerBackToPage,
   buildDrawingLayerBounds,
   buildPathFromNodes,
   computeSmartGuides,
+  computeStripDropIndex,
   getLayerAbsNodes,
   insertNodeNearestSegment,
   isCornerHandle,
@@ -1449,6 +1452,62 @@ test('computePushPullOffsets extrudes selected 3D cube face along outward normal
     Math.abs(firstOffset.x) + Math.abs(firstOffset.y) + Math.abs(firstOffset.z) > 0,
     'expected non-zero displacement',
   );
+});
+
+test('probeNetworkOnline detects real offline state even when navigator.onLine lies true', async () => {
+  const offlineViaNav = await probeNetworkOnline({
+    navigatorOnline: false,
+    fetchFn: async () => new Response('ok'),
+  });
+  assert.equal(offlineViaNav, false);
+
+  const offlineViaFailedFetch = await probeNetworkOnline({
+    navigatorOnline: true,
+    probeUrls: ['https://example.invalid/ping'],
+    fetchFn: async () => {
+      throw new TypeError('Failed to fetch');
+    },
+  });
+  assert.equal(offlineViaFailedFetch, false);
+
+  const onlineViaProbe = await probeNetworkOnline({
+    navigatorOnline: true,
+    probeUrls: ['https://example.invalid/ping'],
+    fetchFn: async () => new Response(null, { status: 204 }),
+  });
+  assert.equal(onlineViaProbe, true);
+});
+
+test('computeStripDropIndex picks nearest thumbnail center including gaps and edges', () => {
+  const centers = [
+    { idx: 0, cx: 40 },
+    { idx: 1, cx: 110 },
+    { idx: 2, cx: 180 },
+    { idx: 3, cx: 250 },
+  ];
+  assert.equal(computeStripDropIndex(-50, centers, 2), 0);
+  assert.equal(computeStripDropIndex(95, centers, 0), 1);
+  assert.equal(computeStripDropIndex(146, centers, 0), 2);
+  assert.equal(computeStripDropIndex(999, centers, 0), 3);
+  assert.equal(computeStripDropIndex(100, [], 2), 2);
+});
+
+test('insertListContinuation preserves every character before Enter across multi-line lists', () => {
+  const text = '• first line\n• second line\n• eyes of you';
+  const res = insertListContinuation(text, text.length, text.length, 'bullet');
+  assert.ok(res);
+  assert.equal(res.nextText, '• first line\n• second line\n• eyes of you\n• ');
+  assert.equal(res.nextCaret, res.nextText.length);
+
+  const numText = '1. Alpha\n2. Beta';
+  const numRes = insertListContinuation(numText, numText.length, numText.length, 'number');
+  assert.ok(numRes);
+  assert.equal(numRes.nextText, '1. Alpha\n2. Beta\n3. ');
+
+  const alphaText = 'a. One\nb. Two';
+  const alphaRes = insertListContinuation(alphaText, alphaText.length, alphaText.length, 'alpha');
+  assert.ok(alphaRes);
+  assert.equal(alphaRes.nextText, 'a. One\nb. Two\nc. ');
 });
 
 

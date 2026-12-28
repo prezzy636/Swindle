@@ -596,3 +596,26 @@ export function buildDrawingLayerBounds(points: Array<[number, number]>): {
 export function getLayerTransform(layer: Layer): LayerTransform {
   return { x: layer.x, y: layer.y, w: layer.w, h: layer.h };
 }
+
+/**
+ * Compute the nearest drop slot index in a horizontal page strip from pointer X
+ * and cached thumbnail center positions (zero DOM hit-testing during drag frames).
+ */
+export function computeStripDropIndex(
+  pointerX: number,
+  centers: ReadonlyArray<{ idx: number; cx: number }>,
+  fallbackIdx: number,
+): number {
+  if (centers.length === 0) return fallbackIdx;
+  let bestIdx = centers[0].idx;
+  let bestDist = Math.abs(pointerX - centers[0].cx);
+  for (let i = 1; i < centers.length; i++) {
+    const d = Math.abs(pointerX - centers[i].cx);
+    if (d < bestDist) {
+      bestDist = d;
+      bestIdx = centers[i].idx;
+    }
+  }
+  return bestIdx;
+}
+

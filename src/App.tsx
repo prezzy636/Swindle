@@ -215,6 +215,59 @@ async function detachFileToBlob(file: File, fallbackMime?: string): Promise<Blob
   return file;
 }
 
+async function readFileAsTextResilient(file: File): Promise<string> {
+  // Strategy 1: FileReader.readAsText started synchronously inside the change event turn
+  // (Android WebView content:// URI grants can expire if we await before reading!).
+  const viaFileReader = () =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error || new Error('FileReader could not read file.'));
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.readAsText(file, 'utf-8');
+    });
+
+  try {
+    const txt = await viaFileReader();
+    if (txt.trim().length > 0) return txt;
+  } catch {
+    // Fall through to alternative readers
+  }
+
+  try {
+    const txt = await file.text();
+    if (txt.trim().length > 0) return txt;
+  } catch {
+    // Fall through
+  }
+
+  try {
+    const buf = await file.arrayBuffer();
+    if (buf.byteLength > 0) {
+      return new TextDecoder('utf-8').decode(buf);
+    }
+  } catch {
+    // Fall through
+  }
+
+  try {
+    const dataUrl = await blobToDataUrl(file);
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx !== -1) {
+      const b64 = dataUrl.slice(commaIdx + 1);
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+  } catch {
+    // Fall through
+  }
+
+  throw new Error(
+    'Android blocked direct access to this SVG. Save the .svg file to your phone’s Downloads folder and pick it from Files → Downloads.',
+  );
+}
+
 async function compressImageFile(file: File): Promise<string> {
   const looksLikeImage = file.type.startsWith('image/') || IMAGE_EXT_RE.test(file.name);
   if (!looksLikeImage) {
@@ -225,12 +278,13 @@ async function compressImageFile(file: File): Promise<string> {
   }
 
   const mime = inferImageMime(file);
-  const blob = await detachFileToBlob(file, mime);
 
   if (mime === 'image/svg+xml') {
-    const svgText = await blob.text();
+    const svgText = await readFileAsTextResilient(file);
     return svgMarkupToDataUrl(svgText);
   }
+
+  const blob = await detachFileToBlob(file, mime);
 
   let objectUrl: string | null = null;
   let dataUrlFallback: string | null = null;
@@ -994,6 +1048,7 @@ export default function App() {
     const layer: Layer = {
       id: createId(),
       type: 'text',
+      isSymbol: true,
       name: `Symbol ${symbol}`,
       x: 42,
       y: 42,
@@ -1606,8 +1661,11 @@ export default function App() {
       return;
     }
     try {
-      const blob = await detachFileToBlob(file, 'image/svg+xml');
-      const rawSvg = await blob.text();
+      // Kick off resilient read immediately before clearing input or yielding
+      const rawSvg = await readFileAsTextResilient(file);
+      if (!/<svg[\s>]/i.test(rawSvg)) {
+        throw new Error('That file does not contain valid SVG vector artwork (<svg> tag missing).');
+      }
       const dataUrl = svgMarkupToDataUrl(rawSvg);
       const cleanName = file.name.replace(/\.[^.]+$/, '') || 'Vector artwork';
       commitImageDataUrl(dataUrl, cleanName);
@@ -2211,6 +2269,24 @@ export default function App() {
               setSelectedId(null);
               notify('Cleared all layers from this page.');
             }}
+            drawMode={drawMode}
+            brush={brush}
+            onActivateDrawingTool={(tool) => {
+              setEyedropperTarget(null);
+              setDrawMode(true);
+              setBrush((prev) => ({
+                ...prev,
+                eraser: tool === 'erase',
+                knife: tool === 'knife',
+              }));
+              notify(
+                tool === 'erase'
+                  ? 'Eraser active — rub over the drawing stroke to erase smoothly.'
+                  : tool === 'knife'
+                    ? 'Knife active — swipe across the drawing to split it into pieces.'
+                    : 'Drawing brush active — drag on the page to draw.',
+              );
+            }}
           />
         </main>
       )}
@@ -2553,7 +2629,7 @@ export default function App() {
       <input
         ref={svgInputRef}
         type="file"
-        accept=".svg,image/svg+xml"
+        accept=".svg,image/svg+xml,text/xml,application/xml,*/*"
         onChange={handleSvgFile}
         className="hidden"
       />

@@ -29,6 +29,7 @@ import {
 } from '../core/branding';
 import { SwindleForgeLogo } from './SwindleForgeLogo';
 import { ProColorWheelModal } from './ProColorWheelModal';
+import { probeNetworkOnline } from '../core/network';
 
 interface SettingsViewProps {
   prefs: AppPreferences;
@@ -64,7 +65,8 @@ export function SettingsView({
   onOpenWhatsNew,
   onClearCache,
 }: SettingsViewProps) {
-  const [online, setOnline] = useState<boolean>(typeof navigator !== 'undefined' ? navigator.onLine : false);
+  const [online, setOnline] = useState<boolean>(false);
+  const [checkingConn, setCheckingConn] = useState<boolean>(true);
   const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'ready' | 'error'>('idle');
   const [latestTag, setLatestTag] = useState<string>('');
   const [releaseNotes, setReleaseNotes] = useState<string>('');
@@ -85,14 +87,43 @@ export function SettingsView({
   const [dragTabIdx, setDragTabIdx] = useState<number | null>(null);
   const [accentPickerOpen, setAccentPickerOpen] = useState(false);
 
+  const verifyConnectivity = useCallback(async () => {
+    setCheckingConn(true);
+    const reachable = await probeNetworkOnline();
+    setOnline(reachable);
+    setCheckingConn(false);
+    return reachable;
+  }, []);
+
   useEffect(() => {
-    const onOnline = () => setOnline(true);
-    const onOffline = () => setOnline(false);
-    window.addEventListener('online', onOnline);
+    let active = true;
+    const runProbe = () => {
+      void probeNetworkOnline().then((reachable) => {
+        if (!active) return;
+        setOnline(reachable);
+        setCheckingConn(false);
+      });
+    };
+    const onOffline = () => {
+      setOnline(false);
+      setCheckingConn(false);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') runProbe();
+    };
+    runProbe();
+    window.addEventListener('online', runProbe);
     window.addEventListener('offline', onOffline);
+    window.addEventListener('focus', runProbe);
+    document.addEventListener('visibilitychange', onVisible);
+    const interval = window.setInterval(runProbe, 15000);
     return () => {
-      window.removeEventListener('online', onOnline);
+      active = false;
+      window.removeEventListener('online', runProbe);
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('focus', runProbe);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.clearInterval(interval);
     };
   }, []);
 
@@ -119,13 +150,14 @@ export function SettingsView({
   }, [refreshStorage]);
 
   const checkForUpdates = async () => {
-    if (!navigator.onLine) {
+    setUpdateState('checking');
+    setUpdateMessage('Checking connection & GitHub releases…');
+    const reachable = await verifyConnectivity();
+    if (!reachable) {
       setUpdateState('error');
       setUpdateMessage('Offline right now. SwindleForge keeps working offline — connect to check GitHub.');
       return;
     }
-    setUpdateState('checking');
-    setUpdateMessage('Checking GitHub releases…');
     try {
       const res = await fetch(GITHUB_RELEASES_API, {
         headers: { Accept: 'application/vnd.github+json' },
@@ -165,8 +197,14 @@ export function SettingsView({
         );
       }
     } catch {
-      setUpdateState('up-to-date');
-      setUpdateMessage(`No newer GitHub release found yet. Current build is v${APP_VERSION}.`);
+      const stillOnline = await verifyConnectivity();
+      if (!stillOnline) {
+        setUpdateState('error');
+        setUpdateMessage('Offline right now. SwindleForge keeps working offline — connect to check GitHub.');
+      } else {
+        setUpdateState('up-to-date');
+        setUpdateMessage(`No newer GitHub release found yet. Current build is v${APP_VERSION}.`);
+      }
     }
   };
 
@@ -284,16 +322,28 @@ export function SettingsView({
                 Checks GitHub only when you have internet. Offline editing is never interrupted.
               </p>
             </div>
-            <span
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] font-semibold ${
-                online
-                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
-                  : 'bg-neutral-500/15 text-neutral-500'
+            <button
+              type="button"
+              data-connectivity-badge=""
+              onClick={() => void verifyConnectivity()}
+              title="Tap to re-check internet connection"
+              className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[10.5px] font-semibold transition-colors ${
+                checkingConn
+                  ? 'bg-neutral-500/15 text-neutral-500 dark:text-neutral-300'
+                  : online
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-red-500/15 text-red-600 dark:text-red-400'
               }`}
             >
-              {online ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
-              {online ? 'Online' : 'Offline'}
-            </span>
+              {checkingConn ? (
+                <RefreshCw className="h-3 w-3 animate-spin" />
+              ) : online ? (
+                <Wifi className="h-3 w-3" />
+              ) : (
+                <WifiOff className="h-3 w-3" />
+              )}
+              {checkingConn ? 'Checking' : online ? 'Online' : 'Offline'}
+            </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

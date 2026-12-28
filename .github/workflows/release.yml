@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag (e.g. v2.0.2)"
+        description: "Release version tag (e.g. v2.0.3)"
         required: false
-        default: "v2.0.2"
+        default: "v2.0.3"
 
 permissions:
   contents: write
@@ -36,7 +36,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           else
             APP_VER="$(grep -oE "APP_VERSION = '[^']+'" src/core/branding.ts | head -n1 | cut -d"'" -f2)"
-            APP_VER="${APP_VER:-2.0.2}"
+            APP_VER="${APP_VER:-2.0.3}"
             TAG="v${APP_VER}"
           fi
           SAFE_TAG="${TAG//\//-}"
@@ -114,7 +114,7 @@ jobs:
           IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${CLEAN_VER%%-*}"
           V_MAJ="${V_MAJ:-2}"
           V_MIN="${V_MIN:-0}"
-          V_PAT="${V_PAT:-2}"
+          V_PAT="${V_PAT:-3}"
           VER_CODE=$(( V_MAJ * 10000 + V_MIN * 100 + V_PAT ))
           echo "Patching Android versionCode=${VER_CODE}, versionName=${CLEAN_VER}"
           sed -i -E "s/versionCode[[:space:]]+[0-9]+/versionCode ${VER_CODE}/" android/app/build.gradle
@@ -184,7 +184,7 @@ jobs:
           {
             "name": "swindleforge-desktop",
             "productName": "SwindleForge",
-            "version": "2.0.2",
+            "version": "2.0.3",
             "main": "electron/main.cjs",
             "description": "SwindleForge Offline Book Studio",
             "author": "SwindleForge",
@@ -244,7 +244,7 @@ jobs:
           {
             "name": "swindleforge-desktop",
             "productName": "SwindleForge",
-            "version": "2.0.2",
+            "version": "2.0.3",
             "main": "electron/main.cjs",
             "description": "SwindleForge Offline Book Studio",
             "author": "SwindleForge",

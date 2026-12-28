@@ -1,5 +1,5 @@
 export const APP_NAME = 'SwindleForge';
-export const APP_VERSION = '2.0.2';
+export const APP_VERSION = '2.0.3';
 export const GITHUB_REPO = 'prezzy636/Swindle';
 export const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 export const GITHUB_PAGES_URL = 'https://prezzy636.github.io/Swindle/';

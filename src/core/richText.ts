@@ -556,6 +556,27 @@ export function getNextListPrefix(
   return null;
 }
 
+/**
+ * Pure helper to compute the next text and caret position when Enter is pressed
+ * inside a list-enabled text box. Never cuts characters before the caret.
+ */
+export function insertListContinuation(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  listMode: ListModeType | undefined,
+): { nextText: string; nextCaret: number; prefix: string } | null {
+  const safeStart = Math.max(0, Math.min(text.length, Math.min(selStart, selEnd)));
+  const safeEnd = Math.max(safeStart, Math.min(text.length, Math.max(selStart, selEnd)));
+  const prefix = getNextListPrefix(listMode, text, safeStart);
+  if (!prefix) return null;
+  const before = text.slice(0, safeStart);
+  const after = text.slice(safeEnd);
+  const nextText = `${before}\n${prefix}${after}`;
+  const nextCaret = before.length + 1 + prefix.length;
+  return { nextText, nextCaret, prefix };
+}
+
 /** Toggle or apply a list prefix style across all non-empty lines in `text`. */
 export function applyListModeToText(text: string, mode: ListModeType): string {
   const lines = String(text ?? '').split('\n');

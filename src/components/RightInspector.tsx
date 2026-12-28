@@ -13,11 +13,14 @@ import {
   ArrowUp,
   Bold,
   Copy,
+  Eraser,
   FlipHorizontal2,
   FlipVertical2,
   ImagePlus,
   Italic,
+  PenTool,
   RemoveFormatting,
+  Scissors,
   Trash2,
   Type,
   Underline,
@@ -71,6 +74,9 @@ interface RightInspectorProps {
   onQuickAddText: () => void;
   onQuickAddImage: () => void;
   onClearPage: () => void;
+  drawMode?: boolean;
+  brush?: { color: string; width: number; style: BrushStyle; eraser: boolean; knife?: boolean };
+  onActivateDrawingTool?: (tool: 'draw' | 'erase' | 'knife') => void;
 }
 
 const BLEND_MODES: BlendMode[] = ['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten'];
@@ -97,6 +103,9 @@ export const RightInspector = memo(function RightInspector({
   onQuickAddText,
   onQuickAddImage,
   onClearPage,
+  drawMode = false,
+  brush,
+  onActivateDrawingTool,
 }: RightInspectorProps) {
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const textSelRef = useRef<{ start: number; end: number }>({ start: 0, end: 0 });
@@ -1182,35 +1191,94 @@ export const RightInspector = memo(function RightInspector({
                 )}
 
                 {selectedLayer.type === 'drawing' && (
-                  <div className="space-y-1.5">
-                    <span className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
-                      Brush style
-                    </span>
-                    <div className="grid grid-cols-4 gap-1">
-                      {BRUSH_STYLE_OPTIONS.map((opt) => {
-                        const active = (selectedLayer.brushStyle || 'ink') === opt.id;
-                        return (
+                  <div className="space-y-2.5">
+                    {onActivateDrawingTool && (
+                      <div className="space-y-1.5" data-inspector-freehand-tools="">
+                        <span className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
+                          Freehand tools
+                        </span>
+                        <div className="grid grid-cols-3 gap-1.5">
                           <button
-                            key={opt.id}
                             type="button"
-                            title={opt.desc}
-                            onClick={() =>
-                              onUpdateLayer(
-                                selectedLayer.id,
-                                { brushStyle: opt.id as BrushStyle },
-                                true,
-                              )
-                            }
-                            className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
-                              active
-                                ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
-                                : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]'
+                            data-inspector-draw-btn=""
+                            onClick={() => {
+                              onActivateDrawingTool('draw');
+                              onCloseMobile();
+                            }}
+                            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                              drawMode && !brush?.eraser && !brush?.knife
+                                ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#FFFC00]'
+                                : 'border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]'
                             }`}
                           >
-                            {opt.label}
+                            <PenTool className="h-3.5 w-3.5" />
+                            <span>Draw</span>
                           </button>
-                        );
-                      })}
+                          <button
+                            type="button"
+                            data-inspector-erase-btn=""
+                            onClick={() => {
+                              onActivateDrawingTool('erase');
+                              onCloseMobile();
+                            }}
+                            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                              drawMode && brush?.eraser && !brush?.knife
+                                ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#FFFC00]'
+                                : 'border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-[#d9a45b]'
+                            }`}
+                          >
+                            <Eraser className="h-3.5 w-3.5" />
+                            <span>Erase</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-inspector-knife-btn=""
+                            onClick={() => {
+                              onActivateDrawingTool('knife');
+                              onCloseMobile();
+                            }}
+                            className={`flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                              drawMode && brush?.knife
+                                ? 'border-red-400 bg-red-500/20 text-red-600 dark:text-red-300'
+                                : 'border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:border-red-400'
+                            }`}
+                          >
+                            <Scissors className="h-3.5 w-3.5" />
+                            <span>Knife</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <div className="space-y-1.5">
+                      <span className="text-[10px] font-medium text-neutral-500 dark:text-neutral-400">
+                        Brush style
+                      </span>
+                      <div className="grid grid-cols-4 gap-1">
+                        {BRUSH_STYLE_OPTIONS.map((opt) => {
+                          const active = (selectedLayer.brushStyle || 'ink') === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              title={opt.desc}
+                              onClick={() =>
+                                onUpdateLayer(
+                                  selectedLayer.id,
+                                  { brushStyle: opt.id as BrushStyle },
+                                  true,
+                                )
+                              }
+                              className={`rounded border px-1.5 py-1 text-[10px] font-medium transition-colors ${
+                                active
+                                  ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#e5b874]'
+                                  : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </div>
                   </div>
                 )}

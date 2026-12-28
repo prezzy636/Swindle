@@ -52,6 +52,7 @@ import { sampleRenderedPageColorAt } from '../core/export';
 import {
   buildDrawingLayerBounds,
   computeSmartGuides,
+  computeStripDropIndex,
   getLayerAbsNodes,
   insertNodeNearestSegment,
   isCornerHandle,
@@ -114,7 +115,7 @@ interface StripThumbProps {
   isDropTarget?: boolean;
   onSelect: (idx: number) => void;
   onOpenMenu: (idx: number) => void;
-  onHoldDragStart?: (e: React.PointerEvent<HTMLButtonElement>, idx: number) => void;
+  onHoldDragStart?: (clientX: number, clientY: number, el: HTMLButtonElement, startIdx: number, isTouch: boolean) => void;
   lastTapRef: React.MutableRefObject<{ idx: number; time: number } | null>;
 }
 
@@ -135,9 +136,20 @@ const StripPageThumbnail = memo(function StripPageThumbnail({
   return (
     <button
       type="button"
+      draggable={false}
       data-strip-page-idx={idx}
       title="Hold & drag to reorder · Double-tap for page actions"
-      onPointerDown={(e) => onHoldDragStart?.(e, idx)}
+      onPointerDown={(e) => {
+        if (e.pointerType === 'touch') return;
+        if (e.button !== 0) return;
+        onHoldDragStart?.(e.clientX, e.clientY, e.currentTarget, idx, false);
+      }}
+      onTouchStart={(e) => {
+        if (e.touches.length !== 1) return;
+        const t = e.touches[0];
+        onHoldDragStart?.(t.clientX, t.clientY, e.currentTarget, idx, true);
+      }}
+      onContextMenu={(e) => e.preventDefault()}
       onClick={() => {
         const now = Date.now();
         const prev = lastTapRef.current;
@@ -155,9 +167,16 @@ const StripPageThumbnail = memo(function StripPageThumbnail({
         onSelect(idx);
         onOpenMenu(idx);
       }}
-      className={`group flex shrink-0 flex-col items-center gap-1 focus-visible:outline-none transition-transform select-none ${
-        isDragging ? 'scale-105 opacity-70 z-20 cursor-grabbing' : ''
-      } ${isDropTarget ? 'ring-2 ring-[#d9a45b] rounded-md px-0.5' : ''}`}
+      style={{
+        WebkitTouchCallout: 'none',
+        WebkitUserSelect: 'none',
+        ...(isDragging ? { touchAction: 'none' } : undefined),
+      }}
+      className={`group flex shrink-0 flex-col items-center gap-1 focus-visible:outline-none select-none ${
+        isDragging
+          ? 'z-30 cursor-grabbing ring-2 ring-[#d9a45b] rounded-md px-0.5 shadow-xl opacity-95'
+          : 'transition-transform duration-150'
+      } ${isDropTarget ? 'border-l-4 border-l-[#d9a45b] pl-1.5 rounded-sm' : ''}`}
     >
       <div
         style={{
@@ -565,11 +584,197 @@ export function CanvasStage({
   const [canvasWheelTarget, setCanvasWheelTarget] = useState<'brush' | 'mesh-face' | null>(null);
   const [eraserCursor, setEraserCursor] = useState<{ x: number; y: number } | null>(null);
   const [stripDrag, setStripDrag] = useState<{ fromIdx: number; overIdx: number } | null>(null);
-  const stripHoldRef = useRef<{ timer: number; idx: number; startX: number; active: boolean } | null>(null);
+  const stripDragRef = useRef<{ fromIdx: number; overIdx: number } | null>(null);
+  const suppressStripClickRef = useRef<boolean>(false);
+  const stripHoldRef = useRef<{
+    timer: number;
+    idx: number;
+    startX: number;
+    startY: number;
+    el: HTMLButtonElement;
+    active: boolean;
+    isTouch: boolean;
+    startScrollLeft: number;
+  } | null>(null);
+  const stripCentersRef = useRef<Array<{ idx: number; cx: number }>>([]);
+  const stripLastPointerXRef = useRef<number>(0);
+  const stripRafRef = useRef<number | null>(null);
   const stripContainerRef = useRef<HTMLDivElement | null>(null);
-  const drawBarDrag = useDraggablePopup();
-  const meshPanelDrag = useDraggablePopup();
-  const layerMenuDrag = useDraggablePopup();
+  const onMovePageToIndexRef = useRef(onMovePageToIndex);
+  onMovePageToIndexRef.current = onMovePageToIndex;
+  const pageLayersRef = useRef<Layer[]>([]);
+
+  const refreshStripCenters = useCallback(() => {
+    const scroller = stripContainerRef.current;
+    if (!scroller) return;
+    const nodes = scroller.querySelectorAll<HTMLElement>('[data-strip-page-idx]');
+    const next: Array<{ idx: number; cx: number }> = [];
+    nodes.forEach((node) => {
+      const idx = Number(node.dataset.stripPageIdx);
+      if (!Number.isFinite(idx)) return;
+      const r = node.getBoundingClientRect();
+      next.push({ idx, cx: r.left + r.width / 2 });
+    });
+    stripCentersRef.current = next;
+  }, []);
+
+  const applyStripDragFrame = useCallback(() => {
+    stripRafRef.current = null;
+    const hold = stripHoldRef.current;
+    const cur = stripDragRef.current;
+    if (!hold || !hold.active || !cur) return;
+    const scroller = stripContainerRef.current;
+    const pointerX = stripLastPointerXRef.current;
+
+    if (scroller) {
+      const rect = scroller.getBoundingClientRect();
+      const edge = 56;
+      const prevScroll = scroller.scrollLeft;
+      if (pointerX < rect.left + edge) {
+        const strength = Math.max(0.35, 1 - (pointerX - rect.left) / edge);
+        scroller.scrollLeft -= Math.round(16 * strength);
+      } else if (pointerX > rect.right - edge) {
+        const strength = Math.max(0.35, 1 - (rect.right - pointerX) / edge);
+        scroller.scrollLeft += Math.round(16 * strength);
+      }
+      if (scroller.scrollLeft !== prevScroll) {
+        refreshStripCenters();
+        stripRafRef.current = window.requestAnimationFrame(applyStripDragFrame);
+      }
+    }
+
+    const scrollDelta = scroller ? scroller.scrollLeft - hold.startScrollLeft : 0;
+    const dx = pointerX - hold.startX + scrollDelta;
+    hold.el.style.transform = `translate3d(${dx}px, -6px, 0) scale(1.07)`;
+
+    const overIdx = computeStripDropIndex(pointerX, stripCentersRef.current, cur.overIdx);
+    if (overIdx !== cur.overIdx) {
+      const next = { fromIdx: cur.fromIdx, overIdx };
+      stripDragRef.current = next;
+      setStripDrag(next);
+    }
+  }, [refreshStripCenters]);
+
+  const beginStripHold = useCallback(
+    (clientX: number, clientY: number, el: HTMLButtonElement, startIdx: number, isTouch: boolean) => {
+      if (!onMovePageToIndexRef.current || book.pages.length < 2) return;
+      if (stripHoldRef.current) window.clearTimeout(stripHoldRef.current.timer);
+      stripLastPointerXRef.current = clientX;
+      const startScrollLeft = stripContainerRef.current?.scrollLeft ?? 0;
+      const timer = window.setTimeout(() => {
+        const hold = stripHoldRef.current;
+        if (!hold) return;
+        hold.active = true;
+        hold.startScrollLeft = stripContainerRef.current?.scrollLeft ?? 0;
+        refreshStripCenters();
+        hold.el.style.transition = 'none';
+        hold.el.style.willChange = 'transform';
+        hold.el.style.zIndex = '40';
+        hold.el.style.transform = 'translate3d(0px, -6px, 0) scale(1.07)';
+        try {
+          navigator.vibrate?.(18);
+        } catch {
+          // ignore
+        }
+        const initial = { fromIdx: startIdx, overIdx: startIdx };
+        stripDragRef.current = initial;
+        setStripDrag(initial);
+      }, 220);
+      stripHoldRef.current = {
+        timer,
+        idx: startIdx,
+        startX: clientX,
+        startY: clientY,
+        el,
+        active: false,
+        isTouch,
+        startScrollLeft,
+      };
+    },
+    [book.pages.length, refreshStripCenters],
+  );
+
+  useEffect(() => {
+    const cancelHold = () => {
+      if (stripRafRef.current !== null) {
+        window.cancelAnimationFrame(stripRafRef.current);
+        stripRafRef.current = null;
+      }
+      if (stripHoldRef.current) {
+        window.clearTimeout(stripHoldRef.current.timer);
+        const el = stripHoldRef.current.el;
+        el.style.transform = '';
+        el.style.transition = '';
+        el.style.willChange = '';
+        el.style.zIndex = '';
+        stripHoldRef.current = null;
+      }
+    };
+    const handleMove = (clientX: number, clientY: number, preventDefault?: () => void) => {
+      const hold = stripHoldRef.current;
+      if (!hold) return;
+      if (!hold.active) {
+        if (Math.hypot(clientX - hold.startX, clientY - hold.startY) > 10) {
+          cancelHold();
+        }
+        return;
+      }
+      preventDefault?.();
+      stripLastPointerXRef.current = clientX;
+      if (stripRafRef.current === null) {
+        stripRafRef.current = window.requestAnimationFrame(applyStripDragFrame);
+      }
+    };
+    const handleWinPointerMove = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
+      handleMove(e.clientX, e.clientY, () => {
+        if (e.cancelable) e.preventDefault();
+      });
+    };
+    const handleWinTouchMove = (e: TouchEvent) => {
+      const hold = stripHoldRef.current;
+      if (!hold || e.touches.length !== 1) return;
+      const t = e.touches[0];
+      handleMove(t.clientX, t.clientY, () => {
+        if (e.cancelable) e.preventDefault();
+      });
+    };
+    const finishDrag = () => {
+      const cur = stripDragRef.current;
+      cancelHold();
+      if (cur) {
+        suppressStripClickRef.current = true;
+        window.setTimeout(() => {
+          suppressStripClickRef.current = false;
+        }, 160);
+        if (cur.fromIdx !== cur.overIdx) {
+          onMovePageToIndexRef.current?.(cur.fromIdx, cur.overIdx);
+        }
+        stripDragRef.current = null;
+        setStripDrag(null);
+      }
+    };
+    window.addEventListener('pointermove', handleWinPointerMove, { passive: false });
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    window.addEventListener('touchmove', handleWinTouchMove, { passive: false });
+    window.addEventListener('touchend', finishDrag);
+    window.addEventListener('touchcancel', finishDrag);
+    return () => {
+      cancelHold();
+      window.removeEventListener('pointermove', handleWinPointerMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      window.removeEventListener('touchmove', handleWinTouchMove);
+      window.removeEventListener('touchend', finishDrag);
+      window.removeEventListener('touchcancel', finishDrag);
+    };
+  }, [applyStripDragFrame]);
+
+  const drawBarDrag = useDraggablePopup('draw-bar');
+  const meshPanelDrag = useDraggablePopup('mesh-panel');
+  const layerMenuDrag = useDraggablePopup('layer-menu');
+  const emptyMenuDrag = useDraggablePopup('empty-menu');
   const lastEditedIdRef = useRef<string | null>(null);
   const [quickAddForm, setQuickAddForm] = useState<{
     layerId: string;
@@ -608,6 +813,7 @@ export function CanvasStage({
   eyedropperRef.current = eyedropperTarget;
   canvasWidthRef.current = canvasWidth;
   activeSelectedLayerRef.current = activeSelectedLayer;
+  pageLayersRef.current = page.layers;
 
   const cancelEmptyLongPress = () => {
     if (emptyLongPressRef.current) {
@@ -686,8 +892,8 @@ export function CanvasStage({
         currentDistance: currentDist,
         layerType: gesture.layer.type,
         origFontSize: gesture.layer.type === 'text' ? gesture.layer.fontSize ?? 24 : undefined,
-        minSize: 3,
-        maxScale: 5,
+        minSize: 2,
+        maxScale: 8,
       });
 
       const layerEl = getLayerEl(gesture.layer.id);
@@ -795,12 +1001,21 @@ export function CanvasStage({
         const startDist = getTouchDist(e.touches);
         if (startDist <= 0) return;
 
-        // Whenever ANY layer is already selected (even tiny objects or 3D shapes with hidden bounding box),
-        // pinching anywhere on screen scales ONLY that selected item while locking page zoom!
+        // Whenever ANY layer is already selected (or was just active right before finger 1 touched
+        // empty space), pinching anywhere on screen scales ONLY that selected item while locking page zoom!
+        const fallbackLayer =
+          !activeSelectedLayerRef.current && preTouchSelectedIdRef.current
+            ? pageLayersRef.current.find(
+                (l) =>
+                  l.id === preTouchSelectedIdRef.current &&
+                  l.visible !== false &&
+                  !l.locked,
+              ) || null
+            : null;
         const targetLayer =
           zoomModeRef.current || eyedropperRef.current
             ? null
-            : activeSelectedLayerRef.current;
+            : activeSelectedLayerRef.current || fallbackLayer;
 
         if (
           targetLayer &&
@@ -809,6 +1024,10 @@ export function CanvasStage({
           !targetLayer.locked &&
           targetLayer.visible !== false
         ) {
+          if (fallbackLayer) {
+            activeSelectedLayerRef.current = fallbackLayer;
+            onSelectLayerRef.current(fallbackLayer.id);
+          }
           const startTextScale = (canvasWidthRef.current * (zoomRef.current / 100)) / 620;
           pinchRef.current = {
             mode: 'layer',
@@ -889,19 +1108,19 @@ export function CanvasStage({
       scheduleZoom(nextZoom);
     };
 
-    el.addEventListener('touchstart', onTouchStart, { passive: false });
-    el.addEventListener('touchmove', onTouchMove, { passive: false });
-    el.addEventListener('touchend', onTouchEnd, { passive: true });
-    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    el.addEventListener('touchstart', onTouchStart, { passive: false, capture: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true, capture: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true, capture: true });
     el.addEventListener('gesturestart', onGestureBlock, { passive: false });
     el.addEventListener('gesturechange', onGestureBlock, { passive: false });
     el.addEventListener('wheel', onWheel, { passive: false });
 
     return () => {
-      el.removeEventListener('touchstart', onTouchStart);
-      el.removeEventListener('touchmove', onTouchMove);
-      el.removeEventListener('touchend', onTouchEnd);
-      el.removeEventListener('touchcancel', onTouchEnd);
+      el.removeEventListener('touchstart', onTouchStart, true);
+      el.removeEventListener('touchmove', onTouchMove, true);
+      el.removeEventListener('touchend', onTouchEnd, true);
+      el.removeEventListener('touchcancel', onTouchEnd, true);
       el.removeEventListener('gesturestart', onGestureBlock);
       el.removeEventListener('gesturechange', onGestureBlock);
       el.removeEventListener('wheel', onWheel);
@@ -1402,9 +1621,26 @@ export function CanvasStage({
     }
 
     if (e.target === e.currentTarget) {
-      onSelectLayer(null);
-      onEditingTextIdChange(null);
-      setLayerMenuId(null);
+      if (e.pointerType === 'touch' && activeSelectedLayerRef.current) {
+        // Delay deselection slightly so if a 2nd finger lands anywhere to pinch-scale
+        // the selected item, we never lose the selection before onTouchStart fires!
+        preTouchSelectedIdRef.current = activeSelectedLayerRef.current.id;
+        if (pendingDeselectTimerRef.current !== null) {
+          window.clearTimeout(pendingDeselectTimerRef.current);
+        }
+        pendingDeselectTimerRef.current = window.setTimeout(() => {
+          pendingDeselectTimerRef.current = null;
+          if (!multiTouchActiveRef.current && !pinchRef.current) {
+            onSelectLayerRef.current(null);
+            onEditingTextIdChangeRef.current(null);
+            setLayerMenuId(null);
+          }
+        }, 200);
+      } else {
+        onSelectLayer(null);
+        onEditingTextIdChange(null);
+        setLayerMenuId(null);
+      }
 
       // Long-press empty canvas -> quick "Add heading / body text here" popup
       const pt = toCanvasPercent(e.clientX, e.clientY);
@@ -1498,6 +1734,13 @@ export function CanvasStage({
 
   const handleStagePointerUp = () => {
     cancelEmptyLongPress();
+    if (pendingDeselectTimerRef.current !== null && !multiTouchActiveRef.current && !pinchRef.current) {
+      window.clearTimeout(pendingDeselectTimerRef.current);
+      pendingDeselectTimerRef.current = null;
+      onSelectLayer(null);
+      onEditingTextIdChange(null);
+      setLayerMenuId(null);
+    }
     if (!drawMode) return;
     if (brush.eraser || brush.knife) {
       erasedInDragRef.current = new Set();
@@ -1688,7 +1931,7 @@ export function CanvasStage({
         window.clearTimeout(pendingDeselectTimerRef.current);
         pendingDeselectTimerRef.current = null;
       }
-      if (layer.type === 'text' && !layer.locked) {
+      if (layer.type === 'text' && !layer.isSymbol && !layer.locked) {
         if (pendingEditTapTimerRef.current !== null) {
           window.clearTimeout(pendingEditTapTimerRef.current);
         }
@@ -1943,7 +2186,7 @@ export function CanvasStage({
   const stageTouchAction =
     zoomMode
       ? 'pan-x pan-y'
-      : drawMode || eyedropperTarget || (activeSelectedLayer && zoom <= 100)
+      : drawMode || eyedropperTarget || activeSelectedLayer
         ? 'none'
         : 'pan-x pan-y';
   const effectiveShowStrip = showStrip && !layoutProfile.isKeyboardOpen && !focusTextEditing;
@@ -2398,11 +2641,13 @@ export function CanvasStage({
         >
           <div
             {...drawBarDrag.handleProps}
-            title="Drag bar to reposition"
-            className="flex flex-wrap items-center justify-between gap-2 cursor-move select-none"
+            title={drawBarDrag.locked ? 'Bar locked in place — tap lock icon to move' : 'Drag empty header area to reposition'}
+            className={`flex flex-wrap items-center justify-between gap-2 select-none ${
+              drawBarDrag.locked ? 'cursor-default' : 'cursor-move'
+            }`}
           >
             <div className="flex items-center gap-1 text-xs font-semibold text-neutral-800 dark:text-neutral-100 whitespace-nowrap">
-              <GripVertical className="h-3.5 w-3.5 opacity-45" />
+              <GripVertical className={`h-3.5 w-3.5 ${drawBarDrag.locked ? 'opacity-20' : 'opacity-50'}`} />
               <PenTool className="h-3.5 w-3.5 text-[#d9a45b]" />
               <span>{brush.knife ? 'Knife' : brush.eraser ? 'Eraser' : 'Draw'}</span>
             </div>
@@ -2457,6 +2702,21 @@ export function CanvasStage({
             >
               <Scissors className="h-3.5 w-3.5" />
               <span>Knife</span>
+            </button>
+            <button
+              type="button"
+              data-popup-lock="draw-bar"
+              aria-pressed={drawBarDrag.locked}
+              aria-label={drawBarDrag.locked ? 'Unlock toolbar position' : 'Lock toolbar position'}
+              title={drawBarDrag.locked ? 'Unlock toolbar so you can move it' : 'Lock toolbar in this spot'}
+              onClick={drawBarDrag.toggleLock}
+              className={`inline-flex h-7 w-7 items-center justify-center rounded border transition-colors ${
+                drawBarDrag.locked
+                  ? 'border-[#d9a45b] bg-[#d9a45b]/20 text-[#9a6b2b] dark:text-[#FFFC00]'
+                  : 'border-neutral-200 dark:border-white/15 text-neutral-600 dark:text-neutral-300 hover:border-[#d9a45b]'
+              }`}
+            >
+              {drawBarDrag.locked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
             </button>
             <button
               type="button"
@@ -2550,26 +2810,45 @@ export function CanvasStage({
         >
           <div
             {...layerMenuDrag.handleProps}
-            title="Drag menu to reposition"
-            className="flex items-center justify-between gap-4 border-b border-neutral-200/80 dark:border-white/10 px-3 py-1.5 cursor-move select-none"
+            title={layerMenuDrag.locked ? 'Menu locked in place' : 'Drag menu to reposition'}
+            className={`flex items-center justify-between gap-4 border-b border-neutral-200/80 dark:border-white/10 px-3 py-1.5 select-none ${
+              layerMenuDrag.locked ? 'cursor-default' : 'cursor-move'
+            }`}
           >
             <div className="flex items-center gap-1 min-w-0">
-              <GripVertical className="h-3 w-3 opacity-45 shrink-0" />
+              <GripVertical className={`h-3 w-3 shrink-0 ${layerMenuDrag.locked ? 'opacity-20' : 'opacity-50'}`} />
               <span className="max-w-[200px] truncate text-[11px] font-semibold text-neutral-700 dark:text-neutral-200">
                 {menuLayer.name}
               </span>
             </div>
-            <button
-              type="button"
-              aria-label="Close layer menu"
-              onClick={() => setLayerMenuId(null)}
-              className="flex h-5 w-5 items-center justify-center rounded text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-white/10"
-            >
-              <X className="h-3 w-3" />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-popup-lock="layer-menu"
+                aria-pressed={layerMenuDrag.locked}
+                aria-label={layerMenuDrag.locked ? 'Unlock menu position' : 'Lock menu position'}
+                title={layerMenuDrag.locked ? 'Unlock menu so you can move it' : 'Lock menu in this spot'}
+                onClick={layerMenuDrag.toggleLock}
+                className={`flex h-5 w-5 items-center justify-center rounded ${
+                  layerMenuDrag.locked
+                    ? 'bg-[#d9a45b]/25 text-[#9a6b2b] dark:text-[#FFFC00]'
+                    : 'text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-white/10'
+                }`}
+              >
+                {layerMenuDrag.locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+              </button>
+              <button
+                type="button"
+                aria-label="Close layer menu"
+                onClick={() => setLayerMenuId(null)}
+                className="flex h-5 w-5 items-center justify-center rounded text-neutral-500 hover:bg-neutral-200/70 dark:hover:bg-white/10"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-0.5 p-1.5">
-            {menuLayer.type === 'text' && !menuLayer.locked && (
+            {menuLayer.type === 'text' && !menuLayer.isSymbol && !menuLayer.locked && (
               <button
                 type="button"
                 role="menuitem"
@@ -2732,11 +3011,28 @@ export function CanvasStage({
             return;
           }
           if (e.target === e.currentTarget && !drawMode) {
-            onSelectLayer(null);
-            onEditingTextIdChange(null);
-            setLayerMenuId(null);
-            setNodeMenu(null);
-            setEmptyCanvasMenu(null);
+            if (e.pointerType === 'touch' && activeSelectedLayerRef.current) {
+              preTouchSelectedIdRef.current = activeSelectedLayerRef.current.id;
+              if (pendingDeselectTimerRef.current !== null) {
+                window.clearTimeout(pendingDeselectTimerRef.current);
+              }
+              pendingDeselectTimerRef.current = window.setTimeout(() => {
+                pendingDeselectTimerRef.current = null;
+                if (!multiTouchActiveRef.current && !pinchRef.current) {
+                  onSelectLayerRef.current(null);
+                  onEditingTextIdChangeRef.current(null);
+                  setLayerMenuId(null);
+                  setNodeMenu(null);
+                  setEmptyCanvasMenu(null);
+                }
+              }, 200);
+            } else {
+              onSelectLayer(null);
+              onEditingTextIdChange(null);
+              setLayerMenuId(null);
+              setNodeMenu(null);
+              setEmptyCanvasMenu(null);
+            }
           }
         }}
         onPointerMove={(e) => {
@@ -2748,6 +3044,15 @@ export function CanvasStage({
         }}
         onPointerUp={() => {
           panDragRef.current = null;
+          if (pendingDeselectTimerRef.current !== null && !multiTouchActiveRef.current && !pinchRef.current) {
+            window.clearTimeout(pendingDeselectTimerRef.current);
+            pendingDeselectTimerRef.current = null;
+            onSelectLayer(null);
+            onEditingTextIdChange(null);
+            setLayerMenuId(null);
+            setNodeMenu(null);
+            setEmptyCanvasMenu(null);
+          }
         }}
         onPointerCancel={() => {
           panDragRef.current = null;
@@ -2833,7 +3138,7 @@ export function CanvasStage({
                     ) {
                       return;
                     }
-                    if (layer.type === 'text' && !layer.locked) {
+                    if (layer.type === 'text' && !layer.isSymbol && !layer.locked) {
                       e.stopPropagation();
                       if (pendingEditTapTimerRef.current === null) {
                         onSelectLayer(layer.id);
@@ -3128,6 +3433,48 @@ export function CanvasStage({
                 : null;
             if (!sel || sel.type === 'drawing' || editingTextId === sel.id || zoomMode) return null;
             const isInteracting = interaction?.id === sel.id;
+            // Symbols behave like freehand drawings: NO rectangular bounding box or 8 box handles!
+            if (sel.isSymbol) {
+              return (
+                <div
+                  data-selection-overlay=""
+                  data-symbol-freehand="true"
+                  style={{
+                    left: `${sel.x}%`,
+                    top: `${sel.y}%`,
+                    width: `${sel.w}%`,
+                    height: `${sel.h}%`,
+                  }}
+                  className="pointer-events-none absolute z-30"
+                >
+                  {!sel.locked && (
+                    <div className="pointer-events-auto absolute -top-6 left-1/2 -translate-x-1/2 inline-flex items-center gap-1 rounded bg-[#14171f]/90 px-2 py-0.5 text-[10px] font-semibold text-[#f2d09a] ring-1 ring-[#d9a45b]/70 shadow-md whitespace-nowrap">
+                      <button
+                        type="button"
+                        aria-label={`Move ${sel.name}`}
+                        style={{ touchAction: 'none' }}
+                        onPointerDown={(e) => startDrawingMove(e, sel)}
+                        className="inline-flex items-center gap-1 hover:text-white cursor-grab active:cursor-grabbing"
+                      >
+                        <Move className="h-2.5 w-2.5 text-[#d9a45b]" />
+                        <span>{sel.name}</span>
+                      </button>
+                      <span className="opacity-35">|</span>
+                      <button
+                        type="button"
+                        aria-label={`Rotate ${sel.name}`}
+                        style={{ touchAction: 'none' }}
+                        onPointerDown={(e) => startLayerRotate(e, sel)}
+                        className="inline-flex items-center gap-0.5 hover:text-white cursor-grab active:cursor-grabbing"
+                        title="Drag to rotate symbol"
+                      >
+                        <RotateCw className="h-2.5 w-2.5 text-[#d9a45b]" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            }
             const hide3DBox = is3DLayer(sel) && !show3DBoundingBox;
             if (hide3DBox) {
               return (
@@ -3251,18 +3598,56 @@ export function CanvasStage({
             );
           })()}
 
-          {/* Long-press empty canvas popup ("Add Heading / Body Text Here") */}
+          {/* Long-press empty canvas popup ("Add Heading / Body Text Here") — draggable & lockable */}
           {emptyCanvasMenu && onInsertTextAt && (
             <div
               role="menu"
+              data-empty-canvas-menu=""
               aria-label="Insert text at point"
               style={{
                 left: `${emptyCanvasMenu.xPct}%`,
                 top: `${emptyCanvasMenu.yPct}%`,
+                transform: `translate3d(${emptyMenuDrag.offset.x}px, ${emptyMenuDrag.offset.y}px, 0)`,
               }}
               onPointerDown={(e) => e.stopPropagation()}
-              className="sf-panel absolute z-50 flex flex-col gap-1 rounded-xl border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1.5 shadow-2xl min-w-[164px]"
+              className="sf-panel absolute z-50 flex flex-col gap-1 rounded-xl border border-[#d9a45b]/70 bg-white dark:bg-[#181c26] p-1.5 shadow-2xl min-w-[178px]"
             >
+              <div
+                {...emptyMenuDrag.handleProps}
+                className={`flex items-center justify-between gap-1.5 rounded-lg border-b border-neutral-200/80 dark:border-white/10 px-1.5 pb-1 text-[10px] font-semibold text-neutral-500 dark:text-neutral-400 select-none ${
+                  emptyMenuDrag.locked ? 'cursor-default' : 'cursor-move'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1">
+                  <GripVertical className={`h-3 w-3 ${emptyMenuDrag.locked ? 'opacity-30' : 'text-[#d9a45b]'}`} />
+                  <span>Quick insert</span>
+                </span>
+                <span className="inline-flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-popup-lock="empty-menu"
+                    aria-pressed={emptyMenuDrag.locked}
+                    aria-label={emptyMenuDrag.locked ? 'Unlock popup position' : 'Lock popup position'}
+                    title={emptyMenuDrag.locked ? 'Unlock popup' : 'Lock popup in place'}
+                    onClick={emptyMenuDrag.toggleLock}
+                    className={`flex h-5 w-5 items-center justify-center rounded transition-colors ${
+                      emptyMenuDrag.locked
+                        ? 'bg-[#d9a45b]/25 text-[#9a6b2b] dark:text-[#FFFC00]'
+                        : 'hover:bg-neutral-200/70 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {emptyMenuDrag.locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Close quick insert menu"
+                    onClick={() => setEmptyCanvasMenu(null)}
+                    className="flex h-5 w-5 items-center justify-center rounded hover:bg-neutral-200/70 dark:hover:bg-white/10"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              </div>
               <button
                 type="button"
                 role="menuitem"
@@ -3433,46 +3818,17 @@ export function CanvasStage({
             </div>
           )}
 
+          {stripDrag && (
+            <div className="pointer-events-none absolute -top-7 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[#14171f]/95 px-3 py-1 text-[10px] font-semibold text-[#f2d09a] ring-1 ring-[#d9a45b]/70 shadow-lg whitespace-nowrap">
+              Moving Page {stripDrag.fromIdx + 1} → Position {stripDrag.overIdx + 1}
+            </div>
+          )}
+
           <div
             ref={stripContainerRef}
-            onPointerMove={(e) => {
-              const hold = stripHoldRef.current;
-              if (!hold) return;
-              if (!hold.active) {
-                if (Math.abs(e.clientX - hold.startX) > 10) {
-                  window.clearTimeout(hold.timer);
-                  stripHoldRef.current = null;
-                }
-                return;
-              }
-              const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-strip-page-idx]') as HTMLElement | null;
-              if (el) {
-                const overIdx = Number(el.dataset.stripPageIdx);
-                if (Number.isFinite(overIdx)) {
-                  setStripDrag((prev) => (prev && prev.overIdx !== overIdx ? { ...prev, overIdx } : prev));
-                }
-              }
-            }}
-            onPointerUp={() => {
-              const hold = stripHoldRef.current;
-              if (hold) {
-                window.clearTimeout(hold.timer);
-                stripHoldRef.current = null;
-              }
-              if (stripDrag && stripDrag.fromIdx !== stripDrag.overIdx) {
-                onMovePageToIndex?.(stripDrag.fromIdx, stripDrag.overIdx);
-              }
-              setStripDrag(null);
-            }}
-            onPointerCancel={() => {
-              const hold = stripHoldRef.current;
-              if (hold) {
-                window.clearTimeout(hold.timer);
-                stripHoldRef.current = null;
-              }
-              setStripDrag(null);
-            }}
-            className={`flex shrink-0 items-center gap-2.5 sm:gap-3 overflow-x-auto border-t border-neutral-200/80 dark:border-white/[0.06] bg-white/85 dark:bg-[#12151d]/90 px-3 sm:px-4 ${
+            className={`flex shrink-0 items-center gap-2.5 sm:gap-3 border-t border-neutral-200/80 dark:border-white/[0.06] bg-white/85 dark:bg-[#12151d]/90 px-3 sm:px-4 ${
+              stripDrag ? 'overflow-x-hidden touch-none' : 'overflow-x-auto'
+            } ${
               layoutProfile.isCompactLandscape
                 ? 'h-[78px] py-1'
                 : layoutProfile.isCompactPortrait
@@ -3529,23 +3885,9 @@ export function CanvasStage({
                   isDragging={stripDrag?.fromIdx === idx}
                   isDropTarget={stripDrag !== null && stripDrag.overIdx === idx && stripDrag.fromIdx !== idx}
                   lastTapRef={lastThumbTapRef}
-                  onHoldDragStart={(e, startIdx) => {
-                    if (!onMovePageToIndex) return;
-                    if (stripHoldRef.current) window.clearTimeout(stripHoldRef.current.timer);
-                    const startX = e.clientX;
-                    const timer = window.setTimeout(() => {
-                      if (stripHoldRef.current) stripHoldRef.current.active = true;
-                      try {
-                        navigator.vibrate?.(18);
-                      } catch {
-                        // ignore
-                      }
-                      setStripDrag({ fromIdx: startIdx, overIdx: startIdx });
-                    }, 340);
-                    stripHoldRef.current = { timer, idx: startIdx, startX, active: false };
-                  }}
+                  onHoldDragStart={beginStripHold}
                   onSelect={(i) => {
-                    if (stripDrag) return;
+                    if (stripDragRef.current || suppressStripClickRef.current) return;
                     setThumbMenuIndex(null);
                     onSelectPage(i);
                   }}
@@ -3646,22 +3988,41 @@ export function CanvasStage({
           >
             <div
               {...meshPanelDrag.handleProps}
-              title="Drag panel to reposition"
-              className="flex items-center justify-between gap-2 cursor-move select-none"
+              title={meshPanelDrag.locked ? 'Panel locked in place — tap lock icon to move' : 'Drag panel to reposition'}
+              className={`flex items-center justify-between gap-2 select-none ${
+                meshPanelDrag.locked ? 'cursor-default' : 'cursor-move'
+              }`}
             >
               <div className="flex items-center gap-1 font-semibold text-neutral-900 dark:text-neutral-100">
-                <GripVertical className="h-3.5 w-3.5 opacity-45 shrink-0" />
+                <GripVertical className={`h-3.5 w-3.5 shrink-0 ${meshPanelDrag.locked ? 'opacity-20' : 'opacity-50'}`} />
                 <Box className="h-3.5 w-3.5 text-[#d9a45b]" />
-                <span className="truncate max-w-[140px]">3D Edit · {edit3D.name}</span>
+                <span className="truncate max-w-[120px]">3D Edit · {edit3D.name}</span>
               </div>
-              <button
-                type="button"
-                aria-label="Close 3D edit panel"
-                onClick={() => setMeshEditLayerId(null)}
-                className="flex h-6 w-6 items-center justify-center rounded hover:bg-neutral-200/70 dark:hover:bg-white/10"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  data-popup-lock="mesh-panel"
+                  aria-pressed={meshPanelDrag.locked}
+                  aria-label={meshPanelDrag.locked ? 'Unlock panel position' : 'Lock panel position'}
+                  title={meshPanelDrag.locked ? 'Unlock panel so you can move it' : 'Lock panel in this spot'}
+                  onClick={meshPanelDrag.toggleLock}
+                  className={`flex h-6 w-6 items-center justify-center rounded ${
+                    meshPanelDrag.locked
+                      ? 'bg-[#d9a45b]/25 text-[#9a6b2b] dark:text-[#FFFC00]'
+                      : 'hover:bg-neutral-200/70 dark:hover:bg-white/10 text-neutral-500'
+                  }`}
+                >
+                  {meshPanelDrag.locked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Close 3D edit panel"
+                  onClick={() => setMeshEditLayerId(null)}
+                  className="flex h-6 w-6 items-center justify-center rounded hover:bg-neutral-200/70 dark:hover:bg-white/10"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-3 gap-1 rounded-lg bg-neutral-100 dark:bg-white/[0.06] p-0.5">

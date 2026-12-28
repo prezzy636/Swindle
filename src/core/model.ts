@@ -97,6 +97,7 @@ export interface Layer {
   // Text properties
   text?: string;
   isPlaceholder?: boolean;
+  isSymbol?: boolean;
   listMode?: TextListMode;
   fontFamily?: string;
   fontSize?: number;

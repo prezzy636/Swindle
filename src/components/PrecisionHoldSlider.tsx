@@ -72,6 +72,7 @@ export function PrecisionHoldSlider({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
     activePointerRef.current = e.pointerId;
     startCoordRef.current = { x: e.clientX, y: e.clientY };
 
@@ -104,6 +105,7 @@ export function PrecisionHoldSlider({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (activePointerRef.current !== e.pointerId) return;
+    e.stopPropagation();
     if (!armedRef.current) {
       // Cancel arming if user is scrolling vertically or casually swiping across the track before hold completes
       if (startCoordRef.current) {
@@ -177,7 +179,11 @@ export function PrecisionHoldSlider({
 
   if (compact) {
     return (
-      <div className="flex items-center gap-1.5 whitespace-nowrap">
+      <div
+        data-precision-slider=""
+        onPointerDown={(e) => e.stopPropagation()}
+        className="flex items-center gap-1.5 whitespace-nowrap"
+      >
         <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
           {label}
         </span>
@@ -191,7 +197,11 @@ export function PrecisionHoldSlider({
   }
 
   return (
-    <div className="space-y-1.5">
+    <div
+      data-precision-slider=""
+      onPointerDown={(e) => e.stopPropagation()}
+      className="space-y-1.5"
+    >
       <div className="flex items-center justify-between gap-2 text-[10px]">
         <div className="flex items-center gap-1.5 text-neutral-600 dark:text-neutral-300 font-medium">
           <span>{label}</span>

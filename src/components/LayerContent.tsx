@@ -3,7 +3,7 @@ import { Image as ImageIcon } from 'lucide-react';
 import type { Layer, TextSpan } from '../core/model';
 import {
   buildStyledSegments,
-  getNextListPrefix,
+  insertListContinuation,
   isDefaultPlaceholderText,
   shiftSpansForTextEdit,
 } from '../core/richText';
@@ -63,56 +63,75 @@ function readEditablePlainText(root: HTMLElement): string {
   return parts.join('').replace(/\u00a0/g, ' ');
 }
 
-/** Read current native Selection offsets relative to plain text inside `root`. */
+/**
+ * Read current native Selection offsets relative to plain text inside `root`.
+ * Uses the exact same recursive walk as `readEditablePlainText` (counting <br> as 1 char
+ * and block <div>/<p> breaks accurately) because `Range.toString()` skips <br> elements
+ * and caused Enter in multi-line lists to slice characters off the previous line!
+ */
 function getSelectionOffsets(root: HTMLElement): TextSelectionRange | null {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return null;
   const range = sel.getRangeAt(0);
   if (!root.contains(range.commonAncestorContainer)) return null;
 
-  const measureOffset = (container: Node, offset: number): number => {
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  const measurePoint = (targetNode: Node, targetOffset: number): number => {
     let total = 0;
-    let node: Node | null = walker.nextNode();
-    while (node) {
-      if (node === container) {
-        if (node.nodeType === Node.TEXT_NODE) {
-          return total + offset;
-        }
-        return total;
+    let lastEndedWithNl = false;
+    let found = false;
+
+    const addText = (s: string) => {
+      if (!s) return;
+      total += s.length;
+      lastEndedWithNl = s.endsWith('\n');
+    };
+
+    const walk = (node: Node, isRoot: boolean) => {
+      if (found) return;
+      if (node === targetNode && node.nodeType === Node.TEXT_NODE) {
+        const val = node.nodeValue ?? '';
+        addText(val.slice(0, Math.min(targetOffset, val.length)));
+        found = true;
+        return;
       }
       if (node.nodeType === Node.TEXT_NODE) {
-        const len = (node.nodeValue ?? '').length;
-        if (range.startContainer === container || range.endContainer === container) {
-          // handled above if exact match
-        }
-        total += len;
-      } else if (node.nodeName.toLowerCase() === 'br') {
-        total += 1;
+        addText(node.nodeValue ?? '');
+        return;
       }
-      node = walker.nextNode();
-    }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'br') {
+        if (node === targetNode) {
+          found = true;
+          return;
+        }
+        addText('\n');
+        return;
+      }
+      const isBlock = !isRoot && (tag === 'div' || tag === 'p');
+      if (isBlock && total > 0 && !lastEndedWithNl) {
+        addText('\n');
+      }
+      if (node === targetNode) {
+        const limit = Math.min(targetOffset, el.childNodes.length);
+        for (let i = 0; i < limit && !found; i++) {
+          walk(el.childNodes[i], false);
+        }
+        found = true;
+        return;
+      }
+      for (let i = 0; i < el.childNodes.length && !found; i++) {
+        walk(el.childNodes[i], false);
+      }
+    };
+
+    walk(root, true);
     return total;
   };
 
-  try {
-    const rStart = range.cloneRange();
-    rStart.selectNodeContents(root);
-    rStart.setEnd(range.startContainer, range.startOffset);
-    const start = rStart.toString().length;
-    const rEnd = range.cloneRange();
-    rEnd.selectNodeContents(root);
-    rEnd.setEnd(range.endContainer, range.endOffset);
-    const end = rEnd.toString().length;
-    if (Number.isFinite(start) && Number.isFinite(end)) {
-      return { start: Math.min(start, end), end: Math.max(start, end) };
-    }
-  } catch {
-    // Fallback walker measurement
-  }
-
-  const start = measureOffset(range.startContainer, range.startOffset);
-  const end = measureOffset(range.endContainer, range.endOffset);
+  const start = measurePoint(range.startContainer, range.startOffset);
+  const end = measurePoint(range.endContainer, range.endOffset);
   return { start: Math.min(start, end), end: Math.max(start, end) };
 }
 
@@ -221,29 +240,54 @@ function InlineCanvasEditor({
   const editRef = useRef<HTMLDivElement | null>(null);
   const lastTextRef = useRef<string>(layer.text ?? '');
   const lastSpansJsonRef = useRef<string>(JSON.stringify(layer.textSpans || []));
+  const lastListModeRef = useRef<string>(layer.listMode || 'none');
   const lastLayerIdRef = useRef<string>(layer.id);
+  const isComposingRef = useRef<boolean>(false);
+  const didClearPlaceholderRef = useRef<boolean>(false);
+  const lastLocalInputAtRef = useRef<number>(0);
+  const pendingLocalQueueRef = useRef<string[]>([]);
   const selectionRangeRef = useRef<TextSelectionRange | null>(selectionRange ?? null);
   selectionRangeRef.current = selectionRange ?? null;
 
   const isPlaceholderInitial =
     Boolean(layer.isPlaceholder) || isDefaultPlaceholderText(layer.text);
 
+  const trackLocalEmit = (text: string, spansJson: string) => {
+    lastTextRef.current = text;
+    lastSpansJsonRef.current = spansJson;
+    lastLocalInputAtRef.current = Date.now();
+    didClearPlaceholderRef.current = false;
+    const q = pendingLocalQueueRef.current;
+    q.push(text);
+    // Large FIFO cap handles fast keyboard bursts even on slower mobile WebViews
+    if (q.length > 300) {
+      q.splice(0, q.length - 300);
+    }
+  };
+
   // Populate initial content and focus directly inside the book page canvas
   useEffect(() => {
     const el = editRef.current;
     if (!el) return;
+    pendingLocalQueueRef.current = [];
+    isComposingRef.current = false;
+    lastLocalInputAtRef.current = 0;
+    lastListModeRef.current = layer.listMode || 'none';
+    lastLayerIdRef.current = layer.id;
+
     if (isPlaceholderInitial) {
       el.innerHTML = '';
       lastTextRef.current = '';
       lastSpansJsonRef.current = '[]';
-      lastLayerIdRef.current = layer.id;
+      didClearPlaceholderRef.current = true;
       el.focus();
+      setSelectionOffsets(el, 0, 0);
       onSelectionChange?.({ start: 0, end: 0 });
     } else {
       el.innerHTML = buildInlineRichHtml(layer);
       lastTextRef.current = layer.text ?? '';
       lastSpansJsonRef.current = JSON.stringify(layer.textSpans || []);
-      lastLayerIdRef.current = layer.id;
+      didClearPlaceholderRef.current = false;
 
       el.focus();
       const len = (layer.text ?? '').length;
@@ -253,34 +297,111 @@ function InlineCanvasEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer.id]);
 
-  // Sync external changes (toolbar formatting spans, Story Bible mention insert, undo/redo, or overflow split)
+  // Sync genuinely external changes (toolbar list mode toggle, formatting spans, Story Bible
+  // mention insert, undo/redo, or overflow split) WITHOUT clobbering active IME composition,
+  // re-injecting cleared placeholder text, or rewinding fast local keystrokes!
   useEffect(() => {
     const el = editRef.current;
     if (!el) return;
+    if (lastLayerIdRef.current !== layer.id) return;
+
     const incomingText = layer.text ?? '';
     const incomingSpansJson = JSON.stringify(layer.textSpans || []);
-    const sameId = lastLayerIdRef.current === layer.id;
-    if (!sameId) return;
+    const incomingListMode = layer.listMode || 'none';
+    const hasPendingCaret = typeof pendingCaretPos === 'number' && Number.isFinite(pendingCaretPos);
+    const listModeChanged = incomingListMode !== lastListModeRef.current;
+    lastListModeRef.current = incomingListMode;
 
-    const textChangedExternally = incomingText !== lastTextRef.current;
+    // Never re-inject the default placeholder right after mount cleared it for typing
+    if (
+      didClearPlaceholderRef.current &&
+      !listModeChanged &&
+      !hasPendingCaret &&
+      (Boolean(layer.isPlaceholder) || isDefaultPlaceholderText(incomingText))
+    ) {
+      return;
+    }
+
+    // Never fight active IME composition unless an explicit external command demands it
+    if (isComposingRef.current && !hasPendingCaret && !listModeChanged) {
+      return;
+    }
+
+    // Consume FIFO echoes of our own rapid typing without touching innerHTML or caret
+    if (!hasPendingCaret && !listModeChanged) {
+      const q = pendingLocalQueueRef.current;
+      const echoIdx = q.indexOf(incomingText);
+      if (echoIdx !== -1) {
+        q.splice(0, echoIdx + 1);
+        const spansChanged =
+          incomingText === lastTextRef.current && incomingSpansJson !== lastSpansJsonRef.current;
+        if (!spansChanged) return;
+      }
+
+      // Extra burst-protection: while focused and actively typing, never yank innerHTML
+      // out from under the user for a stale text prop update.
+      const recentlyTyped = Date.now() - lastLocalInputAtRef.current < 800;
+      const spansChangedOnly =
+        incomingText === lastTextRef.current && incomingSpansJson !== lastSpansJsonRef.current;
+      if (recentlyTyped && document.activeElement === el && !spansChangedOnly) {
+        return;
+      }
+    }
+
+    const domText = readEditablePlainText(el);
+    const textChangedExternally = incomingText !== lastTextRef.current || incomingText !== domText;
     const spansChangedExternally = incomingSpansJson !== lastSpansJsonRef.current;
-    if (!textChangedExternally && !spansChangedExternally) return;
+    if (!textChangedExternally && !spansChangedExternally && !hasPendingCaret) return;
 
+    const prevTextLen = domText.length;
     const savedSel = getSelectionOffsets(el) || selectionRangeRef.current;
-    el.innerHTML = buildInlineRichHtml(layer);
+    const shouldFocusAfter = listModeChanged || hasPendingCaret || document.activeElement === el;
+
+    // If only the DOM already matches incoming text & no spans changed, skip DOM rewrite
+    if (textChangedExternally || spansChangedExternally) {
+      el.innerHTML = buildInlineRichHtml(layer);
+    }
+    pendingLocalQueueRef.current = [];
     lastTextRef.current = incomingText;
     lastSpansJsonRef.current = incomingSpansJson;
+    if (!isDefaultPlaceholderText(incomingText)) {
+      didClearPlaceholderRef.current = false;
+    }
 
     const maxLen = incomingText.length;
-    if (typeof pendingCaretPos === 'number' && Number.isFinite(pendingCaretPos)) {
-      const clamped = Math.max(0, Math.min(maxLen, pendingCaretPos));
+    if (hasPendingCaret) {
+      const clamped = Math.max(0, Math.min(maxLen, pendingCaretPos!));
       el.focus();
       setSelectionOffsets(el, clamped, clamped);
       onSelectionChange?.({ start: clamped, end: clamped });
+    } else if (listModeChanged) {
+      // Shift caret forward by newly added list prefix (e.g. '• ' on empty/placeholder text)
+      const delta = maxLen - prevTextLen;
+      const targetPos =
+        prevTextLen === 0 || !savedSel
+          ? maxLen
+          : Math.max(0, Math.min(maxLen, savedSel.end + (delta > 0 ? delta : 0)));
+      if (shouldFocusAfter) el.focus();
+      setSelectionOffsets(el, targetPos, targetPos);
+      onSelectionChange?.({ start: targetPos, end: targetPos });
     } else if (savedSel) {
+      if (shouldFocusAfter) el.focus();
       setSelectionOffsets(el, Math.min(savedSel.start, maxLen), Math.min(savedSel.end, maxLen));
     }
-  }, [layer, layer.text, layer.textSpans, layer.fill, layer.bold, layer.italic, layer.underline, layer.fontFamily, pendingCaretPos, onSelectionChange]);
+  }, [
+    layer,
+    layer.text,
+    layer.textSpans,
+    layer.listMode,
+    layer.isPlaceholder,
+    layer.fill,
+    layer.bold,
+    layer.italic,
+    layer.underline,
+    layer.fontFamily,
+    pendingCaretPos,
+    onSelectionChange,
+  ]);
 
   // Listen to native selectionchange while editing inside the canvas page
   useEffect(() => {
@@ -339,12 +460,26 @@ function InlineCanvasEditor({
         const offsets = getSelectionOffsets(el);
         if (offsets) onSelectionChange?.(offsets);
       }}
+      onCompositionStart={() => {
+        isComposingRef.current = true;
+        lastLocalInputAtRef.current = Date.now();
+      }}
+      onCompositionEnd={(e) => {
+        isComposingRef.current = false;
+        const el = e.currentTarget;
+        const nextText = readEditablePlainText(el);
+        const shiftedSpans = shiftSpansForTextEdit(lastTextRef.current, nextText, layer.textSpans);
+        trackLocalEmit(nextText, JSON.stringify(shiftedSpans));
+        onTextChange(nextText, shiftedSpans);
+        const offsets = getSelectionOffsets(el);
+        if (offsets) onSelectionChange?.(offsets);
+        emitOverflowCheck(el, nextText);
+      }}
       onInput={(e) => {
         const el = e.currentTarget;
         const nextText = readEditablePlainText(el);
         const shiftedSpans = shiftSpansForTextEdit(lastTextRef.current, nextText, layer.textSpans);
-        lastTextRef.current = nextText;
-        lastSpansJsonRef.current = JSON.stringify(shiftedSpans);
+        trackLocalEmit(nextText, JSON.stringify(shiftedSpans));
         onTextChange(nextText, shiftedSpans);
         const offsets = getSelectionOffsets(el);
         if (offsets) onSelectionChange?.(offsets);
@@ -373,8 +508,7 @@ function InlineCanvasEditor({
         const el = e.currentTarget;
         const nextText = readEditablePlainText(el);
         const shiftedSpans = shiftSpansForTextEdit(lastTextRef.current, nextText, layer.textSpans);
-        lastTextRef.current = nextText;
-        lastSpansJsonRef.current = JSON.stringify(shiftedSpans);
+        trackLocalEmit(nextText, JSON.stringify(shiftedSpans));
         onTextChange(nextText, shiftedSpans);
         emitOverflowCheck(el, nextText);
       }}
@@ -384,27 +518,52 @@ function InlineCanvasEditor({
           onFinishEdit?.();
           return;
         }
-        if (e.key === 'Enter' && !e.shiftKey && layer.listMode && layer.listMode !== 'none') {
+        if (
+          e.key === 'Enter' &&
+          !e.shiftKey &&
+          !isComposingRef.current &&
+          layer.listMode &&
+          layer.listMode !== 'none'
+        ) {
           const el = editRef.current;
           if (!el) return;
-          const offsets = getSelectionOffsets(el) || { start: lastTextRef.current.length, end: lastTextRef.current.length };
           const curText = readEditablePlainText(el);
-          const prefix = getNextListPrefix(layer.listMode, curText, offsets.start);
-          if (prefix) {
+          const offsets = getSelectionOffsets(el) || { start: curText.length, end: curText.length };
+          const result = insertListContinuation(curText, offsets.start, offsets.end, layer.listMode);
+          if (result) {
             e.preventDefault();
             e.stopPropagation();
-            const before = curText.slice(0, offsets.start);
-            const after = curText.slice(offsets.end);
-            const nextText = `${before}\n${prefix}${after}`;
-            const nextCaret = before.length + 1 + prefix.length;
-            const shiftedSpans = shiftSpansForTextEdit(lastTextRef.current, nextText, layer.textSpans);
-            lastTextRef.current = nextText;
-            lastSpansJsonRef.current = JSON.stringify(shiftedSpans);
-            el.innerHTML = escapeHtml(nextText).replace(/\n/g, '<br>');
-            setSelectionOffsets(el, nextCaret, nextCaret);
-            onTextChange(nextText, shiftedSpans);
-            onSelectionChange?.({ start: nextCaret, end: nextCaret });
-            emitOverflowCheck(el, nextText);
+            const sel = window.getSelection();
+            let insertedInPlace = false;
+            if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+              try {
+                const range = sel.getRangeAt(0);
+                range.deleteContents();
+                const br = document.createElement('br');
+                const textNode = document.createTextNode(result.prefix);
+                range.insertNode(textNode);
+                range.insertNode(br);
+                const afterRange = document.createRange();
+                afterRange.setStart(textNode, textNode.length);
+                afterRange.collapse(true);
+                sel.removeAllRanges();
+                sel.addRange(afterRange);
+                insertedInPlace = true;
+              } catch {
+                insertedInPlace = false;
+              }
+            }
+            if (!insertedInPlace) {
+              el.innerHTML = escapeHtml(result.nextText).replace(/\n/g, '<br>');
+              setSelectionOffsets(el, result.nextCaret, result.nextCaret);
+            }
+            const actualText = readEditablePlainText(el);
+            const shiftedSpans = shiftSpansForTextEdit(lastTextRef.current, actualText, layer.textSpans);
+            trackLocalEmit(actualText, JSON.stringify(shiftedSpans));
+            onTextChange(actualText, shiftedSpans);
+            const actualSel = getSelectionOffsets(el) || { start: result.nextCaret, end: result.nextCaret };
+            onSelectionChange?.(actualSel);
+            emitOverflowCheck(el, actualText);
           }
         }
       }}
