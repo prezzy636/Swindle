@@ -19,6 +19,7 @@ import {
   Heading1,
   ImagePlus,
   Layers,
+  Link2,
   Lock,
   PenTool,
   Plus,
@@ -862,11 +863,18 @@ export const LeftSidebar = memo(function LeftSidebar({
                               }}
                               className="min-w-0 flex-1 text-left"
                             >
-                              <div className="truncate text-xs font-medium text-neutral-900 dark:text-neutral-100">
-                                {layer.name}
+                              <div className="flex items-center gap-1 text-xs font-medium text-neutral-900 dark:text-neutral-100">
+                                <span className="truncate">{layer.name}</span>
+                                {layer.linkedChainId && (
+                                  <Link2
+                                    className="h-3 w-3 shrink-0 text-[#d9a45b]"
+                                    aria-label="Linked text container"
+                                  />
+                                )}
                               </div>
                               <div className="text-[10px] text-neutral-500 dark:text-neutral-400 capitalize">
                                 {layer.type}
+                                {layer.linkedChainId ? ' · linked' : ''}
                               </div>
                             </button>
                             <button

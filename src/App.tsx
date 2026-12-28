@@ -457,6 +457,7 @@ export default function App() {
     layerId: string;
     text: string;
     visibleFraction: number;
+    minCapacity: number;
   } | null>(null);
   const [customTemplates, setCustomTemplates] = useState<CustomTemplate[]>(loadCustomTemplates);
   const [uploadedAssets, setUploadedAssets] = useState<StarterAsset[]>([]);
@@ -2142,9 +2143,11 @@ export default function App() {
             onQuickAddBibleEntry={handleQuickAddBibleEntry}
             onPickEyedropperColor={handlePickEyedropperColor}
             onCancelEyedropper={() => setEyedropperTarget(null)}
-            onTextOverflow={(layerId, text, visibleFraction) => {
+            onTextOverflow={(layerId, text, visibleFraction, minCapacity) => {
               setOverflowPrompt((prev) =>
-                prev && prev.layerId === layerId ? prev : { layerId, text, visibleFraction },
+                prev && prev.layerId === layerId
+                  ? prev
+                  : { layerId, text, visibleFraction, minCapacity },
               );
             }}
             onBeginInteraction={pushHistory}
@@ -2449,8 +2452,17 @@ export default function App() {
       {overflowPrompt && (() => {
         const targetLayer = page.layers.find((l) => l.id === overflowPrompt.layerId && l.type === 'text');
         if (!targetLayer) return null;
-        const preferredSplit = Math.round(
-          overflowPrompt.text.length * Math.max(0.25, Math.min(0.85, overflowPrompt.visibleFraction)),
+        const preferredSplit = Math.max(
+          1,
+          Math.min(
+            overflowPrompt.text.length - 1,
+            overflowPrompt.minCapacity > 0 && overflowPrompt.text.length > overflowPrompt.minCapacity
+              ? overflowPrompt.minCapacity
+              : Math.round(
+                  overflowPrompt.text.length *
+                    Math.max(0.25, Math.min(0.85, overflowPrompt.visibleFraction)),
+                ),
+          ),
         );
         const handleContinueOnNewPage = () => {
           const split = splitTextAtBoundary(overflowPrompt.text, targetLayer.textSpans, preferredSplit);
@@ -2461,15 +2473,17 @@ export default function App() {
           pushHistory();
           const chainId = targetLayer.linkedChainId || createId();
           const newPageId = createId();
+          const contWidth = Math.min(92, Math.max(targetLayer.w, 80));
+          const contX = Math.max(4, Math.min(targetLayer.x, 100 - contWidth - 4));
           const contLayer: Layer = {
             ...cloneValue(targetLayer),
             id: createId(),
             linkedChainId: chainId,
-            name: `${targetLayer.name} (cont.)`,
-            x: 10,
-            y: 10,
-            w: 80,
-            h: 80,
+            name: targetLayer.name,
+            x: contX,
+            y: 6,
+            w: contWidth,
+            h: 88,
             text: split.restText,
             textSpans: split.restSpans,
           };
@@ -2496,7 +2510,7 @@ export default function App() {
           setSelectedId(contLayer.id);
           setEditingTextId(contLayer.id);
           setOverflowPrompt(null);
-          notify('Moved overflowing text onto a linked new page.');
+          notify(`Continued "${targetLayer.name}" on a new linked page.`);
         };
 
         const handleSplitSamePage = () => {
@@ -2560,7 +2574,12 @@ export default function App() {
                 Text is longer than this box
               </h3>
               <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-300">
-                Choose how to fit the extra text cleanly in your book:
+                This box reached its page character limit (
+                <span className="font-mono font-semibold">
+                  {overflowPrompt.text.length.toLocaleString()} /{' '}
+                  {overflowPrompt.minCapacity.toLocaleString()}
+                </span>{' '}
+                characters). Choose how to continue cleanly in your book:
               </p>
               <div className="space-y-2 pt-1">
                 <button

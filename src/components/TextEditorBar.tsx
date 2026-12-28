@@ -35,6 +35,7 @@ interface TextEditorBarProps {
   layer: Layer;
   compact: boolean;
   selection: TextSelectionRange;
+  minCharCapacity?: number;
   uploadedFonts: UploadedFont[];
   onTriggerFontUpload: () => void;
   onUpdate: (patch: Partial<Layer>, recordUndo?: boolean) => void;
@@ -58,6 +59,7 @@ export function TextEditorBar({
   layer,
   compact,
   selection,
+  minCharCapacity,
   uploadedFonts,
   onTriggerFontUpload,
   onUpdate,
@@ -238,6 +240,26 @@ export function TextEditorBar({
             <span className="hidden min-[380px]:inline">List</span>
           </button>
         </div>
+
+        {typeof minCharCapacity === 'number' && minCharCapacity > 0 && (() => {
+          const count = isDefaultPlaceholderText(text) ? 0 : text.length;
+          const ratio = count / minCharCapacity;
+          const tone =
+            ratio > 1
+              ? 'text-red-500 dark:text-red-400 font-semibold'
+              : ratio >= 0.9
+                ? 'text-amber-600 dark:text-amber-400 font-medium'
+                : 'text-neutral-500 dark:text-neutral-400';
+          return (
+            <span
+              data-text-char-count=""
+              title={`Page text capacity: ${count} / ${minCharCapacity} characters`}
+              className={`shrink-0 font-mono text-[10px] tabular-nums whitespace-nowrap ${tone}`}
+            >
+              {count}/{minCharCapacity}
+            </span>
+          );
+        })()}
 
         <button
           type="button"

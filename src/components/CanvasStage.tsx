@@ -292,7 +292,12 @@ interface CanvasStageProps {
   ) => void;
   onPickEyedropperColor?: (hex: string) => void;
   onCancelEyedropper?: () => void;
-  onTextOverflow: (layerId: string, text: string, visibleFraction: number) => void;
+  onTextOverflow: (
+    layerId: string,
+    text: string,
+    visibleFraction: number,
+    minCapacity: number,
+  ) => void;
   onBeginInteraction: () => void;
   onUpdateLayer: (id: string, patch: Partial<Layer>, recordUndo?: boolean) => void;
   onCommitDrawing: (layerData: {
@@ -2457,6 +2462,13 @@ export function CanvasStage({
           layer={editingLayer}
           compact={layoutProfile.chromeCompact || layoutProfile.isKeyboardOpen || focusTextEditing}
           selection={textSelection}
+          minCharCapacity={computeMinTextBoxCapacity({
+            pageWidthPx: 620,
+            pageHeightPx: 620 / Math.max(0.2, aspect),
+            boxWidthPct: editingLayer.w,
+            fontSize: editingLayer.fontSize ?? 15,
+            lineHeight: editingLayer.lineHeight ?? 1.5,
+          })}
           uploadedFonts={uploadedFonts}
           onTriggerFontUpload={onTriggerFontUpload}
           onUpdate={(patch, rec) => onUpdateLayer(editingLayer.id, patch, rec)}
@@ -3207,29 +3219,33 @@ export function CanvasStage({
                       );
                     }}
                     onOverflowCheck={({ scrollHeight, clientHeight, text }) => {
+                      // Use canonical unzoomed page dimensions so every text box has a fixed,
+                      // consistent minimum character limit regardless of zoom or phone screen size.
                       const minCap = computeMinTextBoxCapacity({
-                        pageWidthPx: renderedWidth,
-                        pageHeightPx: renderedWidth / Math.max(0.2, aspect),
+                        pageWidthPx: 620,
+                        pageHeightPx: 620 / Math.max(0.2, aspect),
                         boxWidthPct: layer.w,
-                        fontSize: (layer.fontSize ?? 15) * textScale,
+                        fontSize: layer.fontSize ?? 15,
                         lineHeight: layer.lineHeight ?? 1.5,
                       });
                       if (text.length <= minCap) {
                         overflowNotifiedLenRef.current[layer.id] = 0;
                         return;
                       }
-                      if (scrollHeight > clientHeight + 10) {
-                        const prevLen = overflowNotifiedLenRef.current[layer.id] ?? 0;
-                        if (text.length - prevLen >= 12 || prevLen === 0) {
-                          overflowNotifiedLenRef.current[layer.id] = text.length;
-                          const visibleFraction = Math.max(
-                            0.2,
-                            Math.min(0.92, clientHeight / Math.max(1, scrollHeight)),
-                          );
-                          onTextOverflow(layer.id, text, visibleFraction);
-                        }
-                      } else if (scrollHeight <= clientHeight + 4) {
-                        overflowNotifiedLenRef.current[layer.id] = 0;
+                      const prevLen = overflowNotifiedLenRef.current[layer.id] ?? 0;
+                      const rePromptGap = Math.max(40, Math.round(minCap * 0.1));
+                      if (prevLen === 0 || text.length - prevLen >= rePromptGap) {
+                        overflowNotifiedLenRef.current[layer.id] = text.length;
+                        const visibleFraction = Math.max(
+                          0.2,
+                          Math.min(
+                            0.95,
+                            scrollHeight > clientHeight + 4
+                              ? clientHeight / Math.max(1, scrollHeight)
+                              : minCap / Math.max(1, text.length),
+                          ),
+                        );
+                        onTextOverflow(layer.id, text, visibleFraction, minCap);
                       }
                     }}
                     onFinishEdit={() => onEditingTextIdChange(null)}

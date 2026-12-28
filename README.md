@@ -4,7 +4,21 @@
 
 Write chapters, sketch freehand ink, pose real 3D shapes with a Blender-style XYZ gizmo, track your cast in the Story Bible, and save directly to real folders on your device (internal storage or SD card) as compressed `.sfz` archives, PDF, EPUB, SVG, HTML, RTF, Markdown, or plain text.
 
-> **Version:** `v2.0.0` · **Repository:** [`prezzy636/Swindle`](https://github.com/prezzy636/Swindle) · **Web App:** [prezzy636.github.io/Swindle](https://prezzy636.github.io/Swindle/)
+> **Version:** `v2.0.3` · **Repository:** [`prezzy636/Swindle`](https://github.com/prezzy636/Swindle) · **Releases:** [Download Latest APK & Desktop Builds](https://github.com/prezzy636/Swindle/releases) · **Web App:** [prezzy636.github.io/Swindle](https://prezzy636.github.io/Swindle/)
+
+---
+
+## Downloads & Manual Release Guide
+
+- **All Releases (APK, Windows, macOS, iOS unsigned IPA, Web bundle):** [`https://github.com/prezzy636/Swindle/releases`](https://github.com/prezzy636/Swindle/releases)
+- **Latest Release Shortcut:** [`https://github.com/prezzy636/Swindle/releases/latest`](https://github.com/prezzy636/Swindle/releases/latest)
+- **Build & Publish Workflow (GitHub Actions):** [`https://github.com/prezzy636/Swindle/actions/workflows/release.yml`](https://github.com/prezzy636/Swindle/actions/workflows/release.yml)
+
+### How to publish a release manually (if it isn't listed yet)
+1. Push your latest changes to `main` (this automatically triggers **Build & Publish Multi-Platform Release** — wait ~5–8 minutes for Android, Windows, macOS, and iOS builds to finish).
+2. Or run it manually anytime: open the [Actions workflow page](https://github.com/prezzy636/Swindle/actions/workflows/release.yml), click **Run workflow**, enter the version tag (for example `v2.0.3`), and click **Run workflow**.
+3. Once all builds turn green, the published release (non-draft, marked **Latest**) appears on the [Releases page](https://github.com/prezzy636/Swindle/releases) with `SwindleForge-v2.0.3.apk` attached.
+4. Keep your existing Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) in **Settings → Secrets and variables → Actions** so future APKs install right over older ones without uninstalling.
 
 ---
 
@@ -22,7 +36,16 @@ Every copy of SwindleForge ships with **The Ember Cat**, a 4-page 2.5D animated-
 
 ---
 
-## What's New in v2.0.0
+## What's New in v2.0.3
+
+- **Fixed Fast Typing & Multi-Line List Enter** — Typing quickly no longer scrambles letters or brings back placeholder text, and pressing Enter inside bullet (`•`), numbered (`1. 2. 3.`), or lettered (`a. b. c.`) lists preserves every word before the cursor.
+- **Fixed Page Character Limit & Linked Overflow** — Every text box uses a consistent full-page minimum character limit (independent of zoom or phone size) with a live `count / limit` badge while editing. Passing that limit immediately offers to continue at the top of a new blank page with the **exact same name and link** across pages (and a refreshed counter on the new page).
+- **Movable & Lockable Quick Insert Popup** — Long-pressing empty canvas opens a draggable `"Quick insert"` menu with a persistent Lock/Unlock button.
+- **Resilient Android SVG Import** — Reads SVG files immediately inside the file-picker event with multi-step fallbacks and a wider file filter so Android WebView can import SVGs reliably.
+- **Real Offline Detection & Smooth Page Strip Reorder** — Live reachability checks show accurate `Offline` status inside the APK, and the bottom page strip drags smoothly with GPU translation and a drop bar.
+- **Freehand Inspector Erase/Knife & Two-Finger Pinch Anywhere** — Erase and Knife tools live right inside the freehand drawing Inspector, and pinching anywhere rescales the selected item without zooming the page.
+
+## Previously in v2.0.0
 
 - **Rebrand to SwindleForge** — Signature chromatic yellow (`#FFFC00`) logo with red (`#FE2C55`) and green (`#00E676`) edge glow, plus **7 switchable app icons** in Settings that update both the header badge and browser favicon live.
 - **Projects & Folders Side Drawer** — Tap the SwindleForge logo or wordmark anytime to inspect your saved projects, device folder binding, custom templates, New Blank Project, Open `.sfz`/`.json`, and safe cache cleanup.
@@ -114,6 +137,7 @@ When offline, SwindleForge skips automatic checks quietly and never blocks readi
 | **v1.0.x** | Initial illustrated book studio, `.ttf` font upload, basic canvas & PDF/EPUB export. |
 | **v1.5.x** | Mobile portrait/landscape scaling, Zoom & Pan mode, Story Bible `@/` shortcuts, compressed `.sfz` archive deduplication, device folder sync & auto-resume. |
 | **v2.0.0** | SwindleForge rebrand, 7 app icons, Projects drawer, real 3D shapes & fixed XYZ gizmo, edge-by-edge eraser & direct-stroke hit-test, faithful thumbnails, free text scaling & linked overflow, always-visible Bible search & inline add, Settings tab with Glass styles & GitHub updater, *The Ember Cat* 2.5D story template, and separate Guide vs What's New modals. |
+| **v2.0.3** | Fast-typing & list Enter fix, fixed full-page character limit with live counter & same-name linked continuation at top of new page, movable/lockable Quick Insert popup, resilient Android SVG import, real offline detection, smooth page strip drag-reorder, freehand Inspector Erase/Knife tools, and anywhere two-finger pinch resize. |
 
 ---
 
